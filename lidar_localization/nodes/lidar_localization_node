@@ -1,0 +1,336 @@
+#!/usr/bin/env python3
+"""lidar_localization node (ROS1 rospy; Python 3.8 robot / 3.12 RoboStack): localization of the Husky in the prior UMH
+map. Thin wrapper around lidar_localization.localizer.Localizer (all algorithms live there, no ROS).
+
+In:  /Odometry (FAST-LIO, camera_init -> body = os_imu), /cloud_registered (FAST-LIO deskewed scan, camera_init frame;
+     or /cloud_registered_body with ~cloud_in_world false), /ouster/imu, /odometry/wheel_fixed, /gnss/fix,
+     /initialpose (operator prior, map frame), TF odom -> base_link (robot_localization ekf_se_odom) and the static
+     base_link -> os_imu / gps_link.
+Out: TF map -> odom (the only publisher of it), computed from the map pose of base_link and the EKF's odom -> base_link
+     at the same stamp; ~pose (PoseWithCovarianceStamped, base_link in map), ~odometry (nav_msgs/Odometry map ->
+     base_link, same content), ~status (diagnostic_msgs/DiagnosticStatus: message OK / DEGRADED / OUT_OF_MAP / LOST,
+     level 0 / 1 / 1 / 2, values with the reason, sigmas, lock state), /diagnostics, ~events (std_msgs/String, JSON).
+Services: ~relocalize (std_srvs/Trigger): drop the lock and relocalize (GNSS / Scan Context).
+FAST-LIO restart: on a divergence the node kills ~fastlio_node (its launch respawns it) when ~restart_fastlio is true.
+"""
+import json
+import math
+import os
+import threading
+import time
+
+import numpy as np
+import rosnode
+import rospy
+import tf2_ros
+from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
+from geometry_msgs.msg import PoseWithCovarianceStamped, TransformStamped
+from nav_msgs.msg import Odometry
+from sensor_msgs.msg import Imu, NavSatFix, PointCloud2
+from std_msgs.msg import String
+from std_srvs.srv import Trigger, TriggerResponse
+
+from lidar_localization import __version__
+from lidar_localization.localizer import STATUS_LEVEL, Localizer
+from lidar_localization.maps import MapVersion, PlaceDB, resolve_version
+from map_session_logger.geometry import inv, matrix_to_tq, pose_matrix, transform
+from map_session_logger.pointcloud2 import cloud_to_arrays, xyz_of
+
+
+def tf_matrix(tr):
+    t, q = tr.transform.translation, tr.transform.rotation
+    return pose_matrix(np.array([t.x, t.y, t.z]), np.array([q.x, q.y, q.z, q.w]))
+
+
+def odom_matrix(msg):
+    p, q = msg.pose.pose.position, msg.pose.pose.orientation
+    return pose_matrix(np.array([p.x, p.y, p.z]), np.array([q.x, q.y, q.z, q.w]))
+
+
+def fill_pose(pose, T):
+    t, q = matrix_to_tq(T)
+    pose.position.x, pose.position.y, pose.position.z = t
+    pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w = q
+
+
+def ros_covariance(C):
+    """[rot, trans] 6x6 -> ROS order (x, y, z, rx, ry, rz), row-major list."""
+    P = np.zeros((6, 6))
+    idx = [3, 4, 5, 0, 1, 2]
+    P[:, :] = np.asarray(C)[np.ix_(idx, idx)]
+    return [float(v) for v in P.reshape(-1)]
+
+
+class LocalizationNode(object):
+    def __init__(self):
+        gp = rospy.get_param
+        self.map_frame = gp("~map_frame", "map")
+        self.odom_frame = gp("~odom_frame", "odom")
+        self.base_frame = gp("~base_frame", "base_link")
+        self.body_frame = gp("~body_frame", "os_imu")
+        self.gnss_frame = gp("~gnss_frame", "gps_link")
+        self.publish_tf = bool(gp("~publish_tf", True))
+        self.tf_tolerance = float(gp("~transform_tolerance", 0.1))
+        self.cloud_in_world = bool(gp("~cloud_in_world", True))
+        self.fastlio_node = gp("~fastlio_node", "/laserMapping")
+        self.lock = threading.RLock()
+        # ---------------------------------------------------------------- map
+        map_root = os.path.expanduser(gp("~map_root", "/media/administrator/data/maps/umh"))
+        version = resolve_version(map_root, gp("~map_version", "LATEST"))
+        db_path = gp("~place_db", "") or os.path.join(map_root, "cache", "lidar_localization", "%s_placedb.npz" % version)
+        t0 = rospy.get_time()
+        self.map = MapVersion(map_root, version, log=rospy.loginfo)
+        try:
+            db = PlaceDB.load_or_build(db_path, self.map, log=rospy.loginfo)
+        except Exception as e:  # no sessions / caches: GNSS and operator priors only
+            rospy.logwarn("place database unavailable (%s): global relocalization needs a GNSS or operator prior", e)
+            db = None
+        rospy.loginfo("map %s ready (%.1f s)", version, rospy.get_time() - t0)
+        # ---------------------------------------------------------------- tf
+        self.tf_buf = tf2_ros.Buffer(cache_time=rospy.Duration(60.0))
+        self.tf_listener = tf2_ros.TransformListener(self.tf_buf)
+        self.tf_pub = tf2_ros.TransformBroadcaster()
+        # URDF values (2026-11-30) until tf provides the static transforms (looked up by the worker: blocking here
+        # would deadlock a replay that waits for our subscribers before publishing the clock)
+        self.fallback = {self.body_frame: gp("~T_base_body", [0.012453, -0.011775, 0.832645, 0, 0, 0, 1]),
+                         self.gnss_frame: gp("~antenna_in_base", [0.5249, 0.0, 0.4964, 0, 0, 0, 1])}
+        T_base_body = pose_matrix(np.array(self.fallback[self.body_frame][:3], float), np.array(self.fallback[self.body_frame][3:], float))
+        T_base_gnss = pose_matrix(np.array(self.fallback[self.gnss_frame][:3], float), np.array(self.fallback[self.gnss_frame][3:], float))
+        self.statics_pending = {self.body_frame, self.gnss_frame}
+        self.statics_since = None
+        params = {k: v for k, v in rospy.get_param("~").items() if not isinstance(v, dict)}
+        self.loc = Localizer(self.map, db, params, T_base_body=T_base_body, antenna_base=T_base_gnss[:3, 3],
+                             lookup_odom_base=self.lookup_odom_base, restart_cb=self.restart_fastlio,
+                             log=lambda s: rospy.loginfo("lidar_localization %s", s))
+        self.n_events = 0
+        self.pending = {}       # stamp ns -> world-frame cloud waiting for its odometry
+        self.odom_T = {}        # stamp ns -> T_ci_body (recent), to pair clouds
+        # ---------------------------------------------------------------- io
+        self.pub_pose = rospy.Publisher("~pose", PoseWithCovarianceStamped, queue_size=10)
+        self.pub_odom = rospy.Publisher("~odometry", Odometry, queue_size=10)
+        self.pub_status = rospy.Publisher("~status", DiagnosticStatus, queue_size=5, latch=True)
+        self.pub_diag = rospy.Publisher("/diagnostics", DiagnosticArray, queue_size=5)
+        self.pub_events = rospy.Publisher("~events", String, queue_size=50)
+        rospy.Subscriber(gp("~odometry_topic", "/Odometry"), Odometry, self.on_odometry, queue_size=50)
+        rospy.Subscriber(gp("~cloud_topic", "/cloud_registered"), PointCloud2, self.on_cloud, queue_size=5,
+                         buff_size=2 ** 25)
+        rospy.Subscriber(gp("~imu_topic", "/ouster/imu"), Imu, self.on_imu, queue_size=400)
+        rospy.Subscriber(gp("~wheel_topic", "/odometry/wheel_fixed"), Odometry, self.on_wheel, queue_size=50)
+        rospy.Subscriber(gp("~gnss_topic", "/gnss/fix"), NavSatFix, self.on_gnss, queue_size=10)
+        rospy.Subscriber(gp("~initialpose_topic", "/initialpose"), PoseWithCovarianceStamped, self.on_initialpose,
+                         queue_size=2)
+        rospy.Service("~relocalize", Trigger, self.srv_relocalize)
+        self.last_status_pub = 0.0
+        self.last_tf_pub = 0.0
+        self.last_diag_pub = 0.0
+        self.worker = threading.Thread(target=self.work, name="localization_worker")
+        self.worker.daemon = True
+        self.worker.start()
+        rospy.loginfo("lidar_localization %s: map %s (%d points, %d keyframes, place db %s)", __version__, version,
+                      self.map.n_points, len(self.map.kf_T), "%d" % len(db) if db is not None else "none")
+
+    # -------------------------------------------------------------------- helpers
+    def update_statics(self):
+        """Static base_link -> os_imu / gps_link from tf, once available (non-blocking; warns after 30 s)."""
+        now = rospy.get_time()
+        if self.statics_since is None:
+            self.statics_since = now
+        for child in list(self.statics_pending):
+            try:
+                T = tf_matrix(self.tf_buf.lookup_transform(self.base_frame, child, rospy.Time(0)))
+            except (tf2_ros.LookupException, tf2_ros.ExtrapolationException, tf2_ros.ConnectivityException):
+                if now - self.statics_since > 30.0:
+                    rospy.logwarn("no tf %s -> %s: keeping the parameter %s", self.base_frame, child, self.fallback[child])
+                    self.statics_pending.discard(child)
+                continue
+            with self.lock:
+                if child == self.body_frame:
+                    self.loc.T_base_body = T
+                    self.loc.T_body_base = inv(T)
+                else:
+                    self.loc.antenna_body = transform(self.loc.T_body_base, T[:3, 3][None])[0]
+            rospy.loginfo("lidar_localization: tf %s -> %s = %s", self.base_frame, child, np.round(T[:3, 3], 4))
+            self.statics_pending.discard(child)
+
+    def lookup_odom_base(self, t):
+        """EKF odom -> base_link at exactly t (interpolated by tf2), or None."""
+        try:
+            return tf_matrix(self.tf_buf.lookup_transform(self.odom_frame, self.base_frame, rospy.Time.from_sec(t)))
+        except (tf2_ros.LookupException, tf2_ros.ExtrapolationException, tf2_ros.ConnectivityException):
+            return None
+
+    def restart_fastlio(self, reason):
+        def kill():
+            try:
+                rosnode.kill_nodes([self.fastlio_node])
+                rospy.logwarn("lidar_localization: killed %s (%s); its launch respawns it", self.fastlio_node, reason)
+            except Exception as e:
+                rospy.logerr("lidar_localization: could not restart %s: %s", self.fastlio_node, e)
+        threading.Thread(target=kill).start()
+
+    # -------------------------------------------------------------------- callbacks
+    def on_odometry(self, msg):
+        t = msg.header.stamp.to_sec()
+        T = odom_matrix(msg)
+        key = msg.header.stamp.to_nsec()
+        with self.lock:
+            self.loc.on_odometry(t, T)
+            self.odom_T[key] = T
+            if len(self.odom_T) > 100:
+                for k in sorted(self.odom_T)[:50]:
+                    del self.odom_T[k]
+            pts = self.pending.pop(key, None)
+            if pts is not None:
+                self._scan(t, T, pts)
+            self.publish(t, msg.header.stamp)
+
+    def on_cloud(self, msg):
+        pts = xyz_of(cloud_to_arrays(msg, fields=()))
+        key = msg.header.stamp.to_nsec()
+        with self.lock:
+            T = self.odom_T.get(key)
+            if T is None:
+                self.pending[key] = pts
+                if len(self.pending) > 20:
+                    del self.pending[min(self.pending)]
+            else:
+                self._scan(msg.header.stamp.to_sec(), T, pts)
+
+    def _scan(self, t, T, pts):
+        if self.cloud_in_world:
+            pts = transform(inv(T), pts)
+        self.loc.on_scan(t, pts)
+
+    def on_imu(self, msg):
+        a = msg.linear_acceleration
+        with self.lock:
+            self.loc.on_imu(msg.header.stamp.to_sec(), (a.x, a.y, a.z))
+
+    def on_wheel(self, msg):
+        with self.lock:
+            self.loc.on_wheel(msg.header.stamp.to_sec(), msg.twist.twist.linear.x)
+
+    def on_gnss(self, msg):
+        c = msg.position_covariance
+        with self.lock:
+            self.loc.on_gnss(msg.header.stamp.to_sec(), msg.latitude, msg.longitude, msg.status.status, c[0], c[4])
+
+    def on_initialpose(self, msg):
+        if msg.header.frame_id.lstrip("/") != self.map_frame:
+            rospy.logwarn("initialpose in frame %s ignored (expected %s)", msg.header.frame_id, self.map_frame)
+            return
+        T = odom_matrix(msg)
+        C = np.array(msg.pose.covariance).reshape(6, 6)
+        sxy = math.sqrt(max(C[0, 0], C[1, 1], 0.25))
+        syaw = math.sqrt(max(C[5, 5], math.radians(5) ** 2))
+        stamp = msg.header.stamp.to_sec() or rospy.get_time()
+        with self.lock:
+            self.loc.set_prior(stamp, T, sxy, syaw)
+
+    def srv_relocalize(self, req):
+        with self.lock:
+            self.loc.request_relocalization(rospy.get_time(), "service request")
+        return TriggerResponse(success=True, message="relocalization requested")
+
+    # -------------------------------------------------------------------- outputs
+    def publish(self, t, stamp):
+        loc = self.loc
+        Tmo = loc.T_map_odom(t)
+        if Tmo is None and loc.lock is not None:
+            # the EKF's odom -> base_link at this stamp is not there yet: use its latest stamp instead (same instant
+            # for both transforms)
+            try:
+                tr = self.tf_buf.lookup_transform(self.odom_frame, self.base_frame, rospy.Time(0))
+                to = tr.header.stamp.to_sec()
+                if abs(to - t) < 0.3:
+                    Tb = loc.T_map_base(to)
+                    if Tb is not None:
+                        Tmo = Tb @ inv(tf_matrix(tr))
+            except (tf2_ros.LookupException, tf2_ros.ExtrapolationException, tf2_ros.ConnectivityException):
+                pass
+        if Tmo is not None:
+            self.send_map_odom(Tmo, stamp)
+        Tb = loc.T_map_base(t) if loc.lock is not None else None
+        C = loc.covariance_base(t)
+        if Tb is not None and C is not None:
+            pm = PoseWithCovarianceStamped()
+            pm.header.stamp, pm.header.frame_id = stamp, self.map_frame
+            fill_pose(pm.pose.pose, Tb)
+            pm.pose.covariance = ros_covariance(C)
+            self.pub_pose.publish(pm)
+            om = Odometry()
+            om.header = pm.header
+            om.child_frame_id = self.base_frame
+            om.pose = pm.pose
+            self.pub_odom.publish(om)
+
+    def send_map_odom(self, Tmo, stamp):
+        if not self.publish_tf:
+            return
+        m = TransformStamped()
+        m.header.stamp = stamp + rospy.Duration(self.tf_tolerance)
+        m.header.frame_id, m.child_frame_id = self.map_frame, self.odom_frame
+        tt, q = matrix_to_tq(Tmo)
+        m.transform.translation.x, m.transform.translation.y, m.transform.translation.z = tt
+        m.transform.rotation.x, m.transform.rotation.y, m.transform.rotation.z, m.transform.rotation.w = q
+        self.tf_pub.sendTransform(m)
+        self.last_tf_pub = rospy.get_time()
+
+    def publish_status(self, force=False):
+        loc = self.loc
+        now = rospy.get_time()
+        info = loc.info()
+        changed = getattr(self, "_last_status", None) != loc.status
+        if force or changed or now - self.last_status_pub >= 0.5:
+            st = DiagnosticStatus(level=STATUS_LEVEL[loc.status], name="lidar_localization", message=loc.status,
+                                  hardware_id=self.map.version)
+            st.values = [KeyValue(key=k, value=("%.3f" % v) if isinstance(v, float) else str(v)) for k, v in info.items()]
+            self.pub_status.publish(st)
+            self.last_status_pub = now
+            self._last_status = loc.status
+            if now - self.last_diag_pub >= 1.0:
+                da = DiagnosticArray()
+                da.header.stamp = rospy.Time.now()
+                da.status = [st]
+                self.pub_diag.publish(da)
+                self.last_diag_pub = now
+        while self.n_events < len(loc.events):
+            e = loc.events[self.n_events]
+            self.pub_events.publish(String(data=json.dumps(e, default=float)))
+            self.n_events += 1
+        if len(loc.events) > 1000:
+            with self.lock:
+                drop = len(loc.events) - 500
+                del loc.events[:drop]
+                self.n_events -= drop
+                del loc.registrations[:-500]
+
+    def work(self):
+        rate = rospy.Rate(10)
+        while not rospy.is_shutdown():
+            try:
+                if self.statics_pending:
+                    self.update_statics()
+                with self.lock:
+                    if self.loc.now is not None:
+                        self.loc.step(max(rospy.get_time(), self.loc.now))
+                    # FAST-LIO silent (failed / restarting): keep the frozen map -> odom alive on the clock
+                    now = rospy.get_time()
+                    if self.loc.lock is None and self.loc.frozen is not None and now - self.last_tf_pub > 0.2:
+                        self.send_map_odom(self.loc.frozen[0], rospy.Time.from_sec(now))
+                    self.publish_status()
+            except Exception as e:  # keep the node alive; the status shows what happened
+                rospy.logerr("lidar_localization step failed: %s", e)
+                import traceback
+                rospy.logerr(traceback.format_exc())
+            time.sleep(0.02)   # let the message callbacks take the lock (Python locks are not fair)
+            try:
+                rate.sleep()
+            except rospy.ROSInterruptException:
+                break
+
+
+if __name__ == "__main__":
+    rospy.init_node("lidar_localization")
+    LocalizationNode()
+    rospy.spin()

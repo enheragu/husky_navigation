@@ -1,0 +1,126 @@
+<launch>
+  <!-- husky_navigation on the Husky: ONE bringup with modes, started BY HAND on top of the running husky_manager
+       services (roscore, husky_base = controller + twist_mux + teleop, sensors = Ouster / UM7 / GNSS, localization =
+       ekf_se_odom / ekf_se_map / navsat_transform). It starts none of their nodes: no Ouster driver, no EKF named
+       ekf_se_*, no twist_mux, no move_base (never run husky_manager's old nav.launch with mode:=nav). Run
+       deploy/check_robot.sh first (docs/robot_runbook.md).
+
+       mode:=record    FAST-LIO (/Odometry, respawn) + wheel_odom_fix (/odometry/wheel_fixed) + the proposed EKF as
+                       a second EKF (/ekf_proposed/odometry, no TF) + map_session_logger (one session per run in
+                       sessions_root): on every outing, it grows the lifelong map.
+       mode:=localize  record + lidar_localization (the only map -> odom, /localization/status, /localization/pose)
+                       + the black box (nav_blackbox: light rosbag of the navigation topics split every 5 min into
+                       blackbox_root/light, RAM ring of the Ouster packets, one folder per incident in
+                       blackbox_root/incidents; blackbox:=false leaves it out; docs/robot_runbook.md "Black box").
+       mode:=nav       localize + nav_bringup (live traversability layer, move_base_flex + TEB, route manager, cmd_gate).
+                       DRY RUN unless armed:=true: the gate publishes /nav/cmd_vel_dryrun, which nothing listens to
+                       (shadow:=true: also ignore the joystick, to compare with the operator's driving).
+                       armed:=true publishes to armed_topic (/cmd_vel = twist_mux "external", priority 1, today) and
+                       needs an autonomy dead-man: deadman_axis:=2 (default: the DS4's L2 trigger held, ds4drv layout
+                       measured in the 2026-11-30 bags, docs/nav_gui.md; the whole safety control on the left hand:
+                       L2 held = autonomy, L1 + left stick = takeover) or deadman_button:=N, or no_deadman:=true.
+                       allow_arm:=true: arm / disarm at run time from the GUI (/nav/cmd_gate/set_armed; same dead-man
+                       rule, never while a route is driven). stop_button / resume_button: optional joystick STOP latch
+                       and resume (proposal: 14 = d-pad down, 13 = d-pad up held 1 s; verify with rostopic echo
+                       /joy_teleop/joy).
+
+       roslaunch husky_nav_robot robot.launch mode:=localize
+       roslaunch husky_nav_robot robot.launch mode:=nav                                     (dry run)
+       roslaunch husky_nav_robot robot.launch mode:=nav armed:=true max_speed:=0.2           (L2 held = autonomy)
+       roslaunch husky_nav_robot robot.launch mode:=nav allow_arm:=true                       (arm from the GUI) -->
+  <arg name="mode" default="record" doc="record | localize | nav"/>
+  <arg name="map_root" default="/media/administrator/data/maps/umh"/>
+  <arg name="map_version" default="LATEST"/>
+  <arg name="sessions_root" default="/media/administrator/data/map_sessions"/>
+  <arg name="logger" default="true" doc="map_session_logger (every mode)"/>
+  <arg name="session_scan_source" default="ouster_raw"
+       doc="ouster_raw: /ouster/points deskewed with FAST-LIO (all points + reflectivity, os_sensor frame, like the
+            sessions of the current map); fastlio_body: FAST-LIO's own deskewed scan (every 4th point, no reflectivity,
+            less CPU)"/>
+  <arg name="ekf_proposed" default="true"
+       doc="second EKF with the proposed ekf_se_odom config (/ekf_proposed/odometry, no TF) for comparison; false
+            once husky_manager's ekf_se_odom runs that config (docs/husky_manager_integration.md)"/>
+  <arg name="wheel_odom_fix" default="true"
+       doc="false once husky_manager starts wheel_odom_fix itself (with its ekf_se_odom switch)"/>
+  <arg name="transform_tolerance" default="0.3" doc="lidar_localization map -> odom future-dating (>= 0.3 s for TEB)"/>
+  <arg name="max_speed" default="0.2" doc="autonomy speed cap m/s (route manager, TEB, gate; >= 0.79 rejected)"/>
+  <arg name="near_speed" default="0.3" doc="speed cap while a live obstacle the static map does not explain (people) is
+       within near_slow_m of the footprint, ahead or to the sides (route manager; 0: off)"/>
+  <arg name="near_slow_m" default="3.0"/>
+  <arg name="armed" default="false"/>
+  <arg name="armed_topic" default="/cmd_vel"
+       doc="twist_mux input when armed: /cmd_vel today; /nav/cmd_vel once the twist_mux proposal is applied"/>
+  <arg name="deadman_button" default="-1" doc="/joy_teleop/joy button index that must be held for autonomy"/>
+  <arg name="deadman_axis" default="2"
+       doc="/joy_teleop/joy axis that must be held for autonomy: 2 = DS4 L2 trigger (+1 released, -1 pressed); -1: none"/>
+  <arg name="deadman_axis_threshold" default="-0.5"/>
+  <arg name="no_deadman" default="false" doc="allow armed:=true without a dead-man button (not for the first tests)"/>
+  <arg name="allow_arm" default="false" doc="arm / disarm at run time (GUI, /nav/cmd_gate/set_armed)"/>
+  <arg name="stop_button" default="-1" doc="/joy_teleop/joy button that latches the autonomy STOP (proposal 14 = d-pad down)"/>
+  <arg name="resume_button" default="-1" doc="/joy_teleop/joy button held 1 s: release the STOP and resume (proposal 13 = d-pad up)"/>
+  <arg name="shadow" default="false"
+       doc="shadow run while the operator drives: the joystick is ignored by the route manager and the gate, which
+            publishes /nav/cmd_vel_shadow (never with armed)"/>
+  <arg name="blackbox" default="true" doc="black box in mode:=localize / nav (nav_blackbox, blackbox.launch)"/>
+  <arg name="blackbox_root" default="/media/administrator/data/blackbox"/>
+  <arg name="incident_button" default="-1"
+       doc="/joy_teleop/joy button held 1 s = black-box incident (-1: off; proposal 8 = PS after checking the layout)"/>
+  <!-- live layer: the reduced robot profile of docs/nav_bringup.md (3.3 Hz scans, 1.7 Hz classification, 20 m) -->
+  <arg name="live_process_every" default="3"/>
+  <arg name="live_update_every" default="2"/>
+  <arg name="live_window_m" default="20.0"/>
+
+  <!-- argument checks (a wrong value aborts the launch with the message) -->
+  <arg name="_mode_ok" value="$(eval mode in ('record', 'localize', 'nav') or int('mode must be record, localize or nav'))"/>
+  <arg name="_localize" value="$(eval mode in ('localize', 'nav'))"/>
+  <arg name="_nav" value="$(eval mode == 'nav')"/>
+
+  <!-- odometry: FAST-LIO (respawned; lidar_localization restarts it on divergence) -->
+  <include file="$(find lidar_localization)/launch/fastlio.launch">
+    <arg name="body_cloud" value="$(eval logger and session_scan_source == 'fastlio_body')"/>
+  </include>
+  <!-- wheel odometry from the wheel velocities + UM7 yaw, alone or with the proposed EKF next to ekf_se_odom -->
+  <include if="$(eval wheel_odom_fix and ekf_proposed)" file="$(find wheel_odom_fix)/launch/live_compare.launch"/>
+  <include if="$(eval wheel_odom_fix and not ekf_proposed)" file="$(find wheel_odom_fix)/launch/wheel_odom_fix.launch"/>
+
+  <!-- one map session per run -->
+  <include if="$(arg logger)" file="$(find map_session_logger)/launch/map_session_logger.launch">
+    <arg name="out_root" value="$(arg sessions_root)"/>
+    <arg name="scan_source" value="$(arg session_scan_source)"/>
+  </include>
+
+  <!-- localization in the prior map: the only map -> odom -->
+  <include if="$(arg _localize)" file="$(find lidar_localization)/launch/localization.launch">
+    <arg name="map_root" value="$(arg map_root)"/>
+    <arg name="map_version" value="$(arg map_version)"/>
+    <arg name="transform_tolerance" value="$(arg transform_tolerance)"/>
+  </include>
+
+  <!-- black box: light bag always on, heavy (Ouster packets) in RAM, dumped on incidents -->
+  <include if="$(eval blackbox and _localize)" file="$(find nav_blackbox)/launch/blackbox.launch">
+    <arg name="root" value="$(arg blackbox_root)"/>
+    <arg name="incident_button" value="$(arg incident_button)"/>
+  </include>
+
+  <!-- navigation: commands leave only through cmd_gate (move_base_flex is remapped to /nav/cmd_vel_raw) -->
+  <include if="$(arg _nav)" file="$(find nav_bringup)/launch/nav.launch">
+    <arg name="map_root" value="$(arg map_root)"/>
+    <arg name="map_version" value="$(arg map_version)"/>
+    <arg name="cmd_vel_out" value="$(arg armed_topic)"/>
+    <arg name="armed" value="$(arg armed)"/>
+    <arg name="allow_arm" value="$(arg allow_arm)"/>
+    <arg name="no_deadman" value="$(arg no_deadman)"/>
+    <arg name="shadow" value="$(arg shadow)"/>
+    <arg name="max_speed" value="$(arg max_speed)"/>
+    <arg name="near_speed" value="$(arg near_speed)"/>
+    <arg name="near_slow_m" value="$(arg near_slow_m)"/>
+    <arg name="deadman_button" value="$(arg deadman_button)"/>
+    <arg name="deadman_axis" value="$(arg deadman_axis)"/>
+    <arg name="deadman_axis_threshold" value="$(arg deadman_axis_threshold)"/>
+    <arg name="stop_button" value="$(arg stop_button)"/>
+    <arg name="resume_button" value="$(arg resume_button)"/>
+    <arg name="live_process_every" value="$(arg live_process_every)"/>
+    <arg name="live_update_every" value="$(arg live_update_every)"/>
+    <arg name="live_window_m" value="$(arg live_window_m)"/>
+  </include>
+</launch>

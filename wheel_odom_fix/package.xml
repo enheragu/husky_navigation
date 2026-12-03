@@ -1,0 +1,18 @@
+<?xml version="1.0"?>
+<package format="2">
+  <name>wheel_odom_fix</name>
+  <version>0.1.0</version>
+  <description>
+    Husky wheel odometry from /joint_states wheel velocities + UM7 heading (/odometry/wheel_fixed), independent of the
+    wheel encoder positions that husky_base drops at ~1 m/s.
+  </description>
+  <maintainer email="enrique.he.ag@gmail.com">quique</maintainer>
+  <license>TODO</license>
+  <buildtool_depend>catkin</buildtool_depend>
+  <exec_depend>rospy</exec_depend>
+  <exec_depend>nav_msgs</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>tf2_ros</exec_depend>
+  <test_depend>rosunit</test_depend>
+</package>

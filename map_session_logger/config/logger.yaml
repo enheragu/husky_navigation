@@ -1,0 +1,49 @@
+# map_session_logger node parameters (loaded into the node's private namespace by the launch file).
+out_root: /media/administrator/data/map_sessions   # one folder per run is created here
+robot: husky_a200
+scan_source: ouster_raw          # fastlio_body (/cloud_registered_body, needs fastlio.launch body_cloud:=true) | fastlio_world (/cloud_registered) | ouster_raw (/ouster/points)
+odom_topic: /Odometry
+cloud_body_topic: /cloud_registered_body
+cloud_world_topic: /cloud_registered
+points_topic: /ouster/points
+gnss_topic: /gnss/fix
+imu_topic: /ouster/imu
+wheel_topic: /odometry/wheel_fixed
+metadata_topic: /ouster/metadata
+odom_time_offset: 0.0            # added to /Odometry stamps (time the pose refers to)
+base_frame: base_link
+body_frame: os_imu               # FAST-LIO body frame (= its IMU) in tf
+sensor_frame: os_sensor
+gnss_frame: gps_link
+# fallbacks when tf is not available (URDF 2026-11-30 values)
+T_base_scan: [0.0124530, -0.011775, 0.8326450, 0, 0, 0, 1]      # base_link -> os_imu (os_sensor + metadata imu offset)
+gnss_antenna_in_base: [0.52487, 0.0, 0.49639]
+T_body_sensor: [-0.006253, 0.011775, -0.007645, 0, 0, 0, 1]   # os_sensor in os_imu (FAST-LIO extrinsic_T/R)
+min_free_gb: 2.0
+recorder:
+  kf_min_dist_m: 1.0
+  kf_min_angle_deg: 10.0
+  kf_max_interval_s: 10.0
+  kf_still_dist_m: 0.1
+  kf_still_angle_deg: 2.0
+  min_range_m: 1.0
+  max_range_m: 80.0             # range image (free-space / place recognition)
+  store_max_range_m: 40.0        # stored points
+  voxel_m: 0.2
+  novelty_window_m: 60.0         # 0 = store every keyframe's full voxelised scan
+  novelty_refine_ratio: 0.3
+  gnss_max_dt_s: 1.0
+  gnss_wait_s: 1.5
+  imu_window_s: 1.0
+  odom_rate_hz: 5.0
+  fsync_interval_s: 2.0
+  chunk_max_mb: 32
+  surface:                       # close-range surface stream (surface.bin): needs scan_source ouster_raw
+    enable: false
+    every_n_scans: 3             # every 3rd cloud while moving (decodes the ground rows only)
+  fine:                          # fine voxels of close points in fine-map zones (keyframe arrays fine_xyz)
+    enable: false
+    voxel_m: 0.1
+    max_range_m: 12.0
+fine_zones_file: ""              # <map_root>/<version>/products/zones.yaml (map frame, needs TF map -> os_sensor)
+map_frame: map

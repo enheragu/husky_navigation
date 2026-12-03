@@ -1,0 +1,96 @@
+# TEB for the Husky A200 (skid steer: differential-drive model, pivot turns allowed, no lateral motion)
+TebLocalPlannerROS: &teb
+  odom_topic: /odometry/wheel_fixed     # wheel_odom_fix: correct velocities despite the left-encoder fault
+  map_frame: odom
+  # trajectory
+  teb_autosize: true
+  dt_ref: 0.3
+  dt_hysteresis: 0.1
+  max_samples: 200
+  global_plan_overwrite_orientation: true
+  allow_init_with_backwards_motion: false
+  max_global_plan_lookahead_dist: 3.0
+  global_plan_viapoint_sep: 0.5
+  global_plan_prune_distance: 1.0
+  exact_arc_length: false
+  feasibility_check_no_poses: 4
+  publish_feedback: false
+  # robot (never above 0.5 m/s here; cmd_gate caps again)
+  max_vel_x: 0.5
+  max_vel_x_backwards: 0.2
+  max_vel_y: 0.0
+  max_vel_theta: 0.6
+  acc_lim_x: 0.5
+  acc_lim_theta: 0.8
+  min_turning_radius: 0.0
+  wheelbase: 0.0
+  footprint_model:
+    type: polygon
+    vertices: [[-0.495, -0.335], [-0.495, 0.335], [0.495, 0.335], [0.495, -0.335]]
+  is_footprint_dynamic: false
+  # goal
+  xy_goal_tolerance: 0.4
+  yaw_goal_tolerance: 3.1
+  free_goal_vel: false
+  complete_global_plan: true
+  # obstacles (cells of the local costmap; lethal only)
+  min_obstacle_dist: 0.20
+  inflation_dist: 0.6
+  include_costmap_obstacles: true
+  include_dynamic_obstacles: false
+  costmap_obstacles_behind_robot_dist: 1.0
+  obstacle_poses_affected: 15
+  legacy_obstacle_association: false
+  obstacle_association_force_inclusion_factor: 1.5
+  obstacle_association_cutoff_factor: 5.0
+  costmap_converter_plugin: ""
+  # optimization
+  no_inner_iterations: 4
+  no_outer_iterations: 3
+  optimization_activate: true
+  optimization_verbose: false
+  penalty_epsilon: 0.05
+  weight_max_vel_x: 2.0
+  weight_max_vel_theta: 1.0
+  weight_acc_lim_x: 1.0
+  weight_acc_lim_theta: 1.0
+  weight_kinematics_nh: 1000.0
+  weight_kinematics_forward_drive: 50.0
+  weight_kinematics_turning_radius: 0.0
+  weight_optimaltime: 1.0
+  weight_shortest_path: 0.0
+  weight_obstacle: 50.0
+  weight_inflation: 0.2
+  weight_viapoint: 5.0
+  weight_adapt_factor: 2.0
+  # homotopy classes off (CPU; detours come from the route manager)
+  enable_homotopy_class_planning: false
+  enable_multithreading: false
+  # recovery
+  shrink_horizon_backup: true
+  shrink_horizon_min_duration: 10.0
+  oscillation_recovery: true
+
+# The final turn in place at the goal (route manager "align" goals, mission ALIGNING): the same TEB with a tight yaw
+# goal tolerance (the route goals above ignore the orientation: yaw_goal_tolerance 3.1). mbf.yaml lists it as a second
+# controller; the route manager selects it with ~align_controller.
+TebAlign:
+  <<: *teb
+  yaw_goal_tolerance: 0.12
+  xy_goal_tolerance: 0.5
+
+# Narrow passages and doors (route manager "narrow" goals: mission narrow-passage mode / DOOR_CROSSING; route manager
+# ~narrow_controller): the same TEB keeping the footprint + 12 cm from the costmap obstacles instead of + 20 cm (the live
+# layer marks 0.2 m cells by points at +-5 cm of their centres: an obstacle's surface may be ~0.1 m nearer; with 8 cm the
+# simulated robot brushed a box in the lab corridor), slower,
+# following the free-space centreline more closely (denser via-points, higher weight); the route manager caps the speed
+# at 0.15-0.25 m/s from the side gap and never detours out of the passage.
+TebNarrow:
+  <<: *teb
+  max_vel_x: 0.25
+  max_vel_theta: 0.4
+  min_obstacle_dist: 0.12
+  inflation_dist: 0.2
+  global_plan_viapoint_sep: 0.25
+  weight_viapoint: 10.0
+  max_global_plan_lookahead_dist: 2.0

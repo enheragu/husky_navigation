@@ -1,0 +1,18 @@
+# Changelog
+
+Note: the version is defined in the `<version>` tag of each `package.xml` of this repository; the nine packages
+(including [deploy/husky_nav_robot](deploy/husky_nav_robot/package.xml)) carry the same number.
+
+Versioning note: semantic versioning. Minor releases mark visible feature jumps; patch releases cover bugfixes and maintenance updates, including docs/help polish that does not change behavior. Renamed packages, topics, services, launch arguments or session and map formats count as breaking changes. While in 0.x, a minor release may still break them; the entry says so.
+
+## [0.1.0](https://github.com/enheragu/husky_navigation/tree/v0.1.0) - 2026-12-04
+
+First release: mapping, localization and autonomous navigation for the Husky A200, developed and tested offline against recorded outings and in closed-loop simulation; not yet run on the robot.
+
+- Feature: lifelong campus map. The robot records one compact map session per run (also made from SLAM bags and multispectral captures); the PC merges sessions into versioned maps (loop closures, GNSS with per-session biases, moving objects removed) and builds the planner's products: elevation and traversability, global costmap, path graph and web map tiles.
+- Feature: LiDAR localization in the prior map: FAST-LIO odometry, relocalization, a divergence guard that restarts FAST-LIO, and a localization status (OK, DEGRADED, OUT_OF_MAP, LOST) that navigation obeys.
+- Feature: wheel odometry from the wheel velocities and the UM7 yaw, usable despite the left-encoder fault, with a proposed EKF configuration for husky_manager.
+- Feature: autonomous routes on the path graph: detours, re-routes, narrow passages, doors and the final heading, on move_base_flex + TEB with a live traversability layer (obstacles, curbs, slopes). Every command leaves through one velocity gate: dry run by default, dead-man trigger, STOP latch, slower near people, never 0.8 m/s or more.
+- Feature: navigation web GUI (port 5053, in Spanish) for phone and desktop: campus map, destinations and buildings, saved routes and marked points, STOP, relocalization, modes and arming.
+- Feature: black box on the robot: the navigation topics always recorded, the LiDAR packets kept in RAM and one folder per incident, replayable on the PC.
+- Feature: deployment as an overlay workspace that leaves the robot's own workspace untouched: push from the PC, an installer that needs no sudo, a read-only pre-flight check on the robot and a pre-deploy check on the PC (tests, map checks, simulation, replay of real outings).

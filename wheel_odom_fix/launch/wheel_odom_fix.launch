@@ -1,0 +1,9 @@
+<launch>
+  <!-- /joint_states velocities + /imu/data (UM7) -> /odometry/wheel_fixed. No TF unless publish_tf is set. -->
+  <arg name="config" default="$(find wheel_odom_fix)/config/wheel_odom_fix.yaml"/>
+  <arg name="publish_tf" default="false"/>
+  <node pkg="wheel_odom_fix" type="wheel_odom_fix_node" name="wheel_odom_fix" output="screen" respawn="true">
+    <rosparam command="load" file="$(arg config)"/>
+    <param name="publish_tf" value="$(arg publish_tf)"/>
+  </node>
+</launch>

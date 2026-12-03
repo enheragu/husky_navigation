@@ -1,0 +1,46 @@
+# lidar_localization parameters. Algorithm keys (flat) are shared by the node and tools/eval_offline.py; defaults
+# live in the modules (localizer.LOC_DEFAULTS, relocalization.RELOC_DEFAULTS, filter.FILTER_DEFAULTS,
+# guard.GUARD_DEFAULTS, buffers.BUFFER_DEFAULTS); only the values that matter on the Husky are repeated here.
+
+# ---- tracking: scan-to-map registration of the FAST-LIO local submap (last ~25 m) against the map tiles
+track_period_s: 1.0             # s between registrations while OK (0.5 s while confirming / degraded)
+track_idle_period_s: 5.0        # robot standing still
+track_target_radius_m: 60.0     # map points loaded around the robot (rebuilt every 15 m)
+submap_window_m: 25.0
+submap_voxel_m: 0.25
+
+# ---- status thresholds
+ok_sigma_xy_m: 0.5              # 1-sigma horizontal uncertainty above which the status is DEGRADED
+ok_sigma_yaw_deg: 2.0
+lost_sigma_xy_m: 15.0           # the lock is dropped (LOST, relocalization) above this
+out_of_map_m: 15.0              # farther than this from the map keyframes -> OUT_OF_MAP (back in below in_map_m)
+in_map_m: 10.0
+fail_to_degraded: 4             # consecutive failed registrations inside the map -> DEGRADED
+
+# ---- global relocalization (GNSS prior / Scan Context + verified registration)
+reloc_period_s: 2.0             # first retry interval while not localized (backs off to reloc_max_period_s)
+reloc_max_period_s: 20.0
+gnss_max_sigma_m: 15.0          # fixes with a larger 1-sigma (NavSatFix covariance) are not used as a prior
+confirm_registrations: 3        # a tentative lock needs this many agreeing registrations over confirm_dist_m of motion
+confirm_dist_m: 5.0             # (or confirm_time_s standing still, when no other place fitted the scan at all)
+confirm_time_s: 8.0
+# verification thresholds = umh_map_builder loop checks
+min_overlap: 0.35
+min_inlier_ratio: 0.6
+max_rmse_m: 0.10
+min_struct_points: 150
+min_overlap_struct: 0.3
+min_inlier_struct: 0.6
+min_eig_t: 0.03
+ambiguity_ratio: 1.25           # a lock needs its score >= 1.25 x the best distinct alternative that also fits
+min_lock_score: 0.7             # overlap x inlier ratio of the vertical structure
+
+# ---- divergence guard of FAST-LIO
+max_speed_mps: 2.5
+max_vz_mps: 0.5
+wheel_ratio: 1.6                # LiDAR speed > 1.6 x wheel speed + 0.6 m/s for 1.5 s -> failure
+wheel_margin_mps: 0.6
+imu_gap_fail_s: 1.0
+odom_gap_fail_s: 2.0
+restart_fastlio: true           # kill FAST-LIO on a failure (its launch respawns it); the new frame is re-anchored
+accel_bias: [0.24, 0.0, 0.0]    # Ouster IMU horizontal accelerometer bias (os_imu axes) for the gravity direction

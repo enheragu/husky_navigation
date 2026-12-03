@@ -1,0 +1,550 @@
+"""Route shaping (path_shape), the corridor from the static c-space, narrow-passage mode and doors (mission) on a
+synthetic scene (stdlib unittest; Python 3.8 and 3.12).
+
+  python -m unittest discover -s nav_bringup/test
+
+Scene (map frame, 0.2 m grid): a 6 m wide walkable corridor along x = 0 .. 60 (|y| <= 3) with
+- a pinch at x = 28 .. 32 only 1.1 m wide (|y| <= 0.55): a narrow passage;
+- an island (not walkable, r = 0.6 m) at (45, 1.4);
+- a wall across the corridor at x = 15 with a 1.1 m doorway (|y| <= 0.55) - the door scene only;
+- a parallel walkable strip 4 .. 7 m north, separated by non-walkable ground (corridor connectivity).
+The graph route zig-zags (+-1.2 m) like an operator's track, passes the pinch 0.25 m off its centre and the island on
+its south side."""
+import math
+import os
+import sys
+import unittest
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+from nav_bringup import mission as M  # noqa: E402
+from nav_bringup import path_shape as PS  # noqa: E402
+from nav_bringup import route_core as RC  # noqa: E402
+from umh_map_builder.elevation import GridSpec  # noqa: E402
+
+GEOREF = {"lat0_deg": 38.2765, "lon0_deg": -0.6880, "alt0_m": 100.0}
+GRID = GridSpec.covering((-6, -10), (66, 12), 0.2)
+
+
+def scene(door=False):
+    X, Y = GRID.centers()
+    W = (np.abs(Y) <= 3.0) & (X >= -5) & (X <= 65)
+    W[(X >= 28) & (X <= 32) & (np.abs(Y) > 0.55)] = False
+    W[np.hypot(X - 45, Y - 1.4) <= 0.6] = False
+    W |= (Y >= 4.0) & (Y <= 7.0) & (X >= 0) & (X <= 60)
+    wall = np.zeros(GRID.shape, bool)
+    if door:
+        wall = (np.abs(X - 15) <= 0.15) & (np.abs(Y) > 0.55) & (np.abs(Y) <= 3.2)
+        W &= ~wall
+    geo = ~W                                   # everything not walkable is an obstacle here
+    return W, geo, wall
+
+
+def track():
+    """The operator's zig-zag track from (0, 0) to (60, 0): +-1.2 m, 0.25 m off centre through the pinch."""
+    x = np.arange(0.0, 60.0001, 0.2)
+    y = 1.2 * np.sin(x / 2.0)
+    y[(x > 25) & (x < 35)] = 0.25
+    blend = (x >= 23) & (x <= 25)
+    y[blend] = np.interp(x[blend], [23, 25], [1.2 * math.sin(23 / 2.0), 0.25])
+    blend = (x >= 35) & (x <= 37)
+    y[blend] = np.interp(x[blend], [35, 37], [0.25, 1.2 * math.sin(37 / 2.0)])
+    y[(x > 42) & (x < 48)] = np.minimum(y[(x > 42) & (x < 48)], -0.6)          # south of the island
+    return np.c_[x, y, np.zeros(len(x))]
+
+
+def graph():
+    P = track()
+    nodes = [{"id": 0, "x": 0.0, "y": 0.0, "z": 0.0, "degree": 1, "kind": "end"},
+             {"id": 1, "x": 60.0, "y": float(P[-1, 1]), "z": 0.0, "degree": 1, "kind": "end"}]
+    L = float(np.sum(np.hypot(*np.diff(P[:, :2], axis=0).T)))
+    edges = [{"id": 0, "u": 0, "v": 1, "points": P, "length_m": L, "width_min_m": 1.1, "width_p10_m": 2.0,
+              "slope_p95_deg": 1.0, "driven": True, "inferred": False, "conflict_frac": 0.0, "indoor_frac": 0.0,
+              "surface": "paved", "sessions": 1}]
+    return {"nodes": nodes, "edges": edges, "georef": GEOREF, "version": "vTEST"}
+
+
+class TestShape(unittest.TestCase):
+    def setUp(self):
+        W, geo, _ = scene()
+        self.cs = PS.CSpace(GRID, W, geo)
+        self.router = RC.GraphRouter(graph())
+
+    def test_shaping_invariants(self):
+        r = self.router.plan_via([(0.0, 0.0), (60.0, 0.0)])
+        r2 = PS.shape_route(r, self.cs)
+        self.assertTrue(r2.shape_info["shaped"], r2.shape_info)
+        # ends kept
+        self.assertAlmostEqual(r2.x[0], r.x[0], delta=1e-6)
+        self.assertAlmostEqual(r2.x[-1], r.x[-1], delta=1e-6)
+        # shorter and smoother
+        m0, m1 = PS.path_metrics(r.x, r.y, self.cs), PS.path_metrics(r2.x, r2.y, self.cs)
+        self.assertLess(m1["length_m"], m0["length_m"] - 2.0)
+        self.assertLess(m1["turn_deg_per_10m"], 0.5 * m0["turn_deg_per_10m"])
+        # stays in the c-space: every point keeps min(clear_min, the graph route's clearance nearby) - tolerance
+        p = PS.merged({})
+        Q, _ = PS.resample(np.c_[r2.x, r2.y], 0.05)
+        d = self.cs.clear(Q)
+        d0 = self.cs.clear(np.c_[r.x, r.y])
+        tree_idx = np.argmin(np.hypot(Q[:, None, 0] - r.x[None], Q[:, None, 1] - r.y[None]), axis=1)
+        lim = np.array([min(p["clear_min_m"], d0[max(k - 8, 0):k + 9].min()) for k in tree_idx]) - 0.06
+        self.assertTrue(np.all(d >= lim), (d - lim).min())
+        self.assertGreaterEqual(d.min(), 0.4)                     # never closer than the pinch allows
+        # within the band of the graph route
+        dev = np.min(np.hypot(Q[:, None, 0] - r.x[None], Q[:, None, 1] - r.y[None]), axis=1)
+        self.assertLessEqual(dev.max(), p["band_m"] + 0.2)
+        # the pinch: on the free-space centreline (the track was 0.25 m off it)
+        pin = (r2.x > 29) & (r2.x < 31)
+        self.assertLess(np.abs(r2.y[pin]).max(), 0.12)
+        # topology kept: still south of the island
+        isl = np.abs(r2.x - 45) < 0.3
+        self.assertTrue(np.all(r2.y[isl] < 1.4 - 0.6 - 0.3), r2.y[isl])
+        # away from the walls where there is room (preferred clearance), e.g. x = 10 .. 20: |y| <= 3 - 0.7
+        wide = (r2.x > 8) & (r2.x < 20)
+        self.assertTrue(np.all(np.abs(r2.y[wide]) <= 3.0 - 0.7 + 0.05))
+
+    def test_waypoint_anchor_and_off(self):
+        r = self.router.plan_via([(0.0, 0.0), (10.0, 1.2 * math.sin(5.0)), (60.0, 0.0)])
+        self.assertEqual(len(r.anchors), 1)
+        k = r.anchors[0]
+        r2 = PS.shape_route(r, self.cs)
+        self.assertTrue(r2.shape_info["shaped"])
+        self.assertLess(np.min(np.hypot(r2.x - r.x[k], r2.y - r.y[k])), 0.15)
+        off = PS.shape_route(r, self.cs, {"enable": False})
+        np.testing.assert_allclose(off.x, r.x)
+        self.assertFalse(off.shape_info["shaped"])
+        none = PS.shape_route(r, None)
+        np.testing.assert_allclose(none.y, r.y)
+
+    def test_narrow_flags_and_corridor(self):
+        r2 = PS.shape_route(self.router.plan_via([(0.0, 0.0), (60.0, 0.0)]), self.cs)
+        iv = r2.narrow_intervals()
+        self.assertTrue(any(a < 28.0 - 1.0 and b > 32.0 + 1.0 for a, b in
+                            [(r2.x[r2.index_at(a)], r2.x[r2.index_at(b)]) for a, b in iv]), iv)
+        self.assertFalse(r2.narrow[(r2.x > 8) & (r2.x < 20)].any())
+        self.assertTrue(r2.narrow_at(r2.s[np.argmin(np.abs(r2.x - 30))]))
+        # corridor = walkable connected to the path within max_half + min_half around it; not the strip behind the wall
+        g = GridSpec.covering((0, -8), (40, 10), 0.2)
+        inner = PS.corridor_interior_grid(self.cs, r2, g, np.eye(4), 0.0, r2.length, 0.75, 4.0)
+        X, Y = g.centers()
+        self.assertTrue(inner[(np.abs(X - 10) < 0.1) & (np.abs(Y - 2.5) < 0.1)].all())     # walkable, 2-3 m away
+        self.assertFalse(inner[(np.abs(X - 10) < 0.1) & (np.abs(Y - 5.5) < 0.1)].any())    # parallel strip: not
+        self.assertFalse(inner[(np.abs(X - 30) < 0.1) & (np.abs(Y - 2.0) < 0.1)].any())    # beside the pinch: wall
+        gw, data = RC.corridor_wall_grid(r2, (20, 0), 40.0, 0.2, RC.merged({}), 0.0, cs=self.cs)
+        Xw, Yw = gw.centers()
+        self.assertEqual(int(data[(np.abs(Xw - 10) < 0.1) & (np.abs(Yw - 3.3) < 0.1)].max()), 100)
+        self.assertEqual(int(data[(np.abs(Xw - 10) < 0.1) & (np.abs(Yw) < 0.1)].max()), 0)
+
+    def test_door_perpendicular(self):
+        W, geo, _ = scene(door=True)
+        cs = PS.CSpace(GRID, W, geo)
+        door = {"id": "d1", "name": "Puerta", "x": 15.0, "y": 0.0, "heading_deg": 90.0, "width_m": 1.1, "door": "auto",
+                "glass": False}
+        r = self.router.plan_via([(0.0, 0.0), (60.0, 0.0)])
+        r2 = PS.shape_route(r, cs, {}, doors=[door])
+        self.assertTrue(r2.shape_info["shaped"], r2.shape_info)
+        self.assertEqual(len(r2.doors), 1)
+        sd = r2.doors[0]["s"]
+        m = np.abs(r2.s - sd) <= 1.2
+        self.assertLess(np.abs(r2.y[m]).max(), 0.05)                     # through the doorway centre ...
+        self.assertLess(np.abs(np.degrees(r2.yaw[np.abs(r2.s - sd) <= 0.8])).max(), 6.0)   # ... perpendicular
+        self.assertTrue(r2.narrow_at(sd))
+        # a door marked off the walkable ground is not forced
+        bad = dict(door, x=15.0, y=2.0)
+        r3 = PS.shape_route(r, cs, {}, doors=[bad])
+        self.assertFalse(r3.shape_info["doors"][0]["anchored"])
+
+    def test_plan_time_warnings_and_route_geojson(self):
+        """UX review 2026-12-03: a door on the route narrower than the robot + 2 x door_width_margin_m is reported when
+        the route is planned (message, feedback "warnings", route GeoJSON "warnings" / doors[].too_narrow), with its
+        name and width; the narrow stretches carry their smallest free width; driven <= route length once shaped
+        (before: the graph edges' length_m, "route 355 m (driven 391)")."""
+        W, geo, _ = scene(door=True)
+        enu = self.router.enu
+        for width, bad in ((1.1, False), (0.72, True)):
+            door = {"id": "d1", "name": "Entrada", "x": 15.0, "y": 0.0, "heading_deg": 90.0, "width_m": width,
+                    "door": "auto", "glass": False}
+            m = M.Mission(RC.GraphRouter(graph()), {}, log=lambda s: None)
+            m.set_cspace(PS.CSpace(GRID, W, geo), [door], [])
+            ok, msg, r = m.start(0.0, {"mode": "via", "points": [(60.0, 0.0)]}, robot_xy=(0.0, 0.0))
+            self.assertTrue(ok, msg)
+            need = m.rp["robot_width_m"] + 2 * m.p["door_width_margin_m"]
+            pr = r.geojson(enu)["features"][0]["properties"]
+            d = pr["doors"][0]
+            self.assertEqual((d["name"], d["width_m"], d["too_narrow"]), ("Entrada", width, bad))
+            self.assertAlmostEqual(d["need_m"], need, places=2)
+            self.assertEqual(len(d["latlon"]), 2)
+            self.assertEqual(bool(pr["warnings"]), bad)
+            self.assertEqual(m.feedback()["warnings"], pr["warnings"])
+            self.assertEqual("warning: door «Entrada» is 0.72 m wide" in msg, bad, msg)
+            if bad:
+                self.assertEqual(pr["warnings"][0]["kind"], "door_narrow")
+            # the pinch (1.1 m wide at x 28 .. 32) and the doorway are narrow stretches with their free width
+            ns = pr["narrow_stretches"]
+            self.assertEqual(len(ns), len(pr["narrow_m"]))
+            pinch = [q for q in ns if q["s0_m"] < r.s[np.argmin(np.abs(r.x - 30))] < q["s1_m"]]
+            self.assertEqual(len(pinch), 1, ns)
+            self.assertAlmostEqual(pinch[0]["free_width_min_m"], 1.1, delta=0.25)
+            self.assertTrue(all(len(q["latlon0"]) == 2 and len(q["latlon1"]) == 2 for q in ns))
+            # shaped: shorter than the zig-zag edge, driven measured along it
+            self.assertTrue(r.shape_info["shaped"])
+            self.assertLess(r.length, self.router.edges[0]["length_m"] - 2.0)
+            self.assertLessEqual(r.driven_length(), r.length + 1e-6)
+            self.assertLessEqual(pr["driven_length_m"], pr["length_m"])
+
+
+class TestIntrusions(unittest.TestCase):
+    def test_box_against_the_wall(self):
+        """Narrow passage 1.2 m wide (side extents 0.6 m): its walls do not block it, a box standing against a wall
+        and protruding 0.3 m into the free space does (the static-explanation rule with +0.2 m tolerance missed such a
+        box: sim lab corridor L3, 2026-12-03); a live wall shifted by less than narrow_intrude_m (localization, the odom
+        lattice) does not."""
+        x = np.arange(0.0, 12.0, 0.25)
+        r = RC.Route(x, np.zeros_like(x), np.zeros_like(x), np.zeros_like(x), np.full(len(x), 1.2), [])
+        r.side_l = np.full(len(x), 0.6)
+        r.side_r = np.full(len(x), 0.6)
+        live = Live()
+        X, Y = live.grid.centers()
+        p = RC.merged({})
+        walls = (np.abs(Y) > 0.65) & (np.abs(Y) < 1.0) & (X > 0) & (X < 12)
+        live.lethal[:] = walls
+        b, n = RC.intrusions_in_sweep(r, 1.0, 10.0, live.obs(0.0), p, -0.08, M.MISSION_DEFAULTS["narrow_intrude_m"])
+        self.assertIsNone(b)
+        live.lethal[(np.abs(X - 6.0) < 0.15) & (Y > 0.25) & (Y < 0.65)] = True          # box against the left wall
+        b, n = RC.intrusions_in_sweep(r, 1.0, 10.0, live.obs(0.0), p, -0.08, M.MISSION_DEFAULTS["narrow_intrude_m"])
+        self.assertIsNotNone(b)
+        self.assertAlmostEqual(b, 6.0 - 0.495, delta=0.4)
+        live.lethal[:] = walls | ((np.abs(Y) > 0.55) & (np.abs(Y) < 0.7) & (X > 0) & (X < 12))   # walls 0.1 m in
+        b, n = RC.intrusions_in_sweep(r, 1.0, 10.0, live.obs(0.0), p, -0.08, M.MISSION_DEFAULTS["narrow_intrude_m"])
+        self.assertIsNone(b)
+
+
+    def test_narrow_edge_no_crash_and_internal_error(self):
+        """A narrow pose within narrow_at's 0.13 m tolerance just past the look-ahead must not raise (zero-size .min():
+        the action callback died, 2026-12-03, testing agent's report / sim R2 / R3); a tick exception ends the route
+        FAILED with code internal_error (route_manager_node catches it)."""
+        m = M.Mission(RC.GraphRouter(graph()), {}, log=lambda s_: None)
+        x = np.arange(0.0, 12.0, 0.25)
+        r = RC.Route(x, np.zeros_like(x), np.zeros_like(x), np.zeros_like(x), np.full(len(x), 1.2), [])
+        r.narrow[np.argmin(np.abs(r.s - 6.1))] = True                  # 0.1 m past s + block_check_m (6 m)
+        m.route = r
+        live = Live()
+        self.assertIsNone(m._narrow_blocked(0.0, live.obs(0.0), None))
+        ok, msg, _ = m.start(0.0, {"mode": "via", "points": [(60.0, 0.0)]}, robot_xy=(0.0, 0.0))
+        cmds = m.fail_internal(1.0, "ValueError: test")
+        self.assertEqual((m.state, m.code), (M.FAILED, "internal_error"))
+        self.assertIn(("stop",), cmds)
+        self.assertTrue(any(c[0] == "done" for c in cmds))
+        self.assertEqual(m.fail_internal(2.0, "again"), [])
+
+
+class Robot(object):
+    """Kinematic stand-in: moves along the mission's route at its speed limit while the mission is active."""
+
+    def __init__(self, m):
+        self.m = m
+        self.s = 0.0
+        self.moving = False
+
+    def pose(self):
+        r = self.m.route
+        k = r.index_at(self.s)
+        return (float(r.x[k]), float(r.y[k]), float(r.yaw[k]))
+
+    def step(self, cmds, dt):
+        for c in cmds:
+            if c[0] == "stop":
+                self.moving = False
+            elif c[0] == "send_path":
+                self.moving = True
+        if self.moving and self.m.state in M.ACTIVE:
+            self.s = min(self.s + self.m.speed * dt, self.m.route.length)
+
+
+class Live(object):
+    def __init__(self):
+        self.grid = GridSpec.covering((-5, -6), (65, 8), 0.2)
+        self.lethal = np.zeros(self.grid.shape, bool)
+        self.unknown = np.zeros(self.grid.shape, bool)
+
+    def obs(self, t):
+        return {"grid": self.grid, "lethal": self.lethal, "unknown": self.unknown, "T_grid_map": np.eye(4), "t": t}
+
+
+class TestNarrowDoors(unittest.TestCase):
+    def mission(self, door=None, params=None):
+        W, geo, wall = scene(door=door is not None)
+        cs = PS.CSpace(GRID, W, geo)
+        m = M.Mission(RC.GraphRouter(graph()), dict({"blocked_wait_s": 3.0, "near_speed": 0.0}, **(params or {})),
+                      log=self.logs.append)
+        m.set_cspace(cs, [door] if door else [], [])
+        m.set_static_obstacles(GRID, geo, geo)            # the walls are the static map's obstacles
+        self.live = Live()
+        Xl, Yl = self.live.grid.centers()
+        i, j, ok = GRID.index(np.c_[Xl.ravel(), Yl.ravel()])
+        st = np.zeros(len(ok), bool)
+        st[ok] = (wall | ((~W) & (np.abs(GRID.centers()[1]) <= 3.4)))[j[ok], i[ok]]
+        self.live.lethal[:] = st.reshape(self.live.grid.shape)
+        return m
+
+    def setUp(self):
+        self.logs = []
+
+    def drive(self, m, rob, t0, t1, dt=0.2, presses=0, until=None):
+        cmds_all, t = [], t0
+        while t < t1 - 1e-9:
+            obs = {"pose": rob.pose(), "pose_t": t, "loc_status": "OK", "loc_t": t, "joy": False,
+                   "ctrl": {"state": "active"}, "ctrl_new": False, "live": self.live.obs(t),
+                   "deadman_presses": presses}
+            cmds = m.tick(t, obs)
+            rob.step(cmds, dt)
+            cmds_all += cmds
+            t += dt
+            if until is not None and until(m):
+                break
+        return cmds_all, t
+
+    def test_narrow_speed_and_controller(self):
+        m = self.mission()
+        ok, msg, route = m.start(0.0, {"mode": "via", "points": [(60.0, 0.0)]}, robot_xy=(0.0, 0.0))
+        self.assertTrue(ok, msg)
+        rob = Robot(m)
+        speeds, tags = [], []
+        t = 0.0
+        while t < 400 and m.state not in M.TERMINAL:
+            cmds, t = self.drive(m, rob, t, t + 0.2)
+            x = rob.pose()[0]
+            speeds.append((x, m.speed, m.state, m.feedback()["narrow"]))
+            tags += [(x, c[2]) for c in cmds if c[0] == "send_path"]
+        self.assertEqual(m.state, M.SUCCEEDED, self.logs[-5:])
+        inside = [v for x, v, st, nar in speeds if 29.0 < x < 31.0 and st in M.ACTIVE]
+        outside = [v for x, v, st, nar in speeds if 10.0 < x < 20.0 and st in M.ACTIVE]
+        self.assertTrue(inside and all(0.15 <= v <= 0.25 for v in inside), inside)
+        self.assertTrue(outside and max(outside) >= 0.45, outside)
+        self.assertTrue(any(tag == "narrow" and 20 < x < 30 for x, tag in tags), tags)
+        self.assertTrue(any(tag == "route" and x > 32 for x, tag in tags), tags)
+        # the speed scales with the side gap: the pinch (1.1 m wide: 0.215 m) is slower than a 1.3 m passage
+        p = m.p
+        self.assertAlmostEqual(min(inside), p["narrow_speed_min"] + (min(0.55 - 0.335, 0.3) - 0.05) / 0.25 * 0.1,
+                               delta=0.04)
+
+    def test_narrow_blocked_no_detour(self):
+        m = self.mission()
+        m.start(0.0, {"mode": "via", "points": [(60.0, 0.0)]}, robot_xy=(22.0, 0.0))
+        rob = Robot(m)
+        rob.s = route_s(m.route, 22.0)
+        X, Y = self.live.grid.centers()
+        box = (np.abs(X - 30.0) < 0.15) & (np.abs(Y - 0.42) < 0.12)        # a box in the pinch, against a wall
+        self.live.lethal[box] = True
+        cmds, t = self.drive(m, rob, 0.0, 30.0, until=lambda mm: mm.state == M.BLOCKED)
+        self.assertEqual(m.state, M.BLOCKED, self.logs[-4:])
+        self.assertTrue(m.feedback()["block_narrow"])
+        self.assertFalse(any("detour of" in s and "narrow" not in s for s in self.logs), self.logs)
+        self.assertLess(rob.pose()[0], 30.0 - 0.6)
+        # cleared: goes on
+        self.live.lethal[box] = False
+        cmds, t = self.drive(m, rob, t, t + 2.0)
+        self.assertIn(m.state, M.ACTIVE)
+        # outside narrow passages a box beside the path is detoured as before
+        m2 = self.mission()
+        m2.start(0.0, {"mode": "via", "points": [(60.0, 0.0)]}, robot_xy=(5.0, 1.2 * math.sin(2.5)))
+        rob2 = Robot(m2)
+        rob2.s = route_s(m2.route, 5.0)
+        k = m2.route.index_at(rob2.s + 4.0)
+        bx, by = m2.route.x[k], m2.route.y[k]
+        self.live.lethal[np.hypot(X - bx, Y - by) < 0.3] = True
+        self.drive(m2, rob2, 0.0, 3.0)
+        self.assertTrue(any("detour of" in s for s in self.logs), self.logs[-5:])
+
+    def door_run(self, door, open_at=None, confirm_at=None, press_at=None, t_end=250.0, stop_when=None, blur=0.0):
+        m = self.mission(door=door)
+        ok, msg, _ = m.start(0.0, {"mode": "via", "points": [(40.0, 0.0)]}, robot_xy=(5.0, 1.2 * math.sin(2.5)))
+        self.assertTrue(ok, msg)
+        rob = Robot(m)
+        rob.s = route_s(m.route, 5.0)
+        X, Y = self.live.grid.centers()
+        leaf = (X >= 15.0 - 0.15 - blur) & (X <= 15.15) & (np.abs(Y) <= 0.55)     # blur: live cells before the line
+        if not door.get("glass"):
+            self.live.lethal[leaf] = True                               # closed, seen by the LiDAR
+        hist, t = [], 0.0
+        while t < t_end and m.state not in M.TERMINAL:
+            if open_at is not None and t >= open_at:
+                self.live.lethal[leaf] = False
+            if confirm_at is not None and t >= confirm_at and m.state == M.DOOR_WAIT:
+                self.assertTrue(m.door_confirm(t))
+                confirm_at = None
+            pr = 1 if press_at is not None and t >= press_at else 0
+            cmds, t = self.drive(m, rob, t, t + 0.2, presses=pr)
+            hist.append((round(t, 1), m.state, rob.pose()[0], m.speed, m.feedback()["door"]))
+            if stop_when and stop_when(m):
+                break
+        return m, rob, hist
+
+    def test_door_auto_opens(self):
+        door = {"id": "d1", "name": "Puerta A", "x": 15.0, "y": 0.0, "heading_deg": 90.0, "width_m": 1.1,
+                "door": "auto", "glass": False}
+        m, rob, hist = self.door_run(door, open_at=40.0)
+        states = [h[1] for h in hist]
+        self.assertIn(M.DOOR_WAIT, states)
+        self.assertIn(M.DOOR_CROSS, states)
+        self.assertEqual(m.state, M.SUCCEEDED, self.logs[-6:])
+        self.assertNotIn(M.DETOUR, states)
+        self.assertNotIn(M.BLOCKED, states)
+        wait = [h for h in hist if h[1] == M.DOOR_WAIT]
+        x_stop = wait[0][2]
+        self.assertTrue(15.0 - 0.495 - 1.2 - 0.35 <= x_stop <= 15.0 - 0.495 - 1.2 + 0.15, x_stop)
+        self.assertTrue(all(abs(h[2] - x_stop) < 0.05 for h in wait))          # stays stopped while closed
+        t_cross = [h[0] for h in hist if h[1] == M.DOOR_CROSS][0]
+        self.assertTrue(40.0 + 1.0 <= t_cross <= 40.0 + 1.6, t_cross)
+        self.assertTrue(all(h[3] <= 0.25 + 1e-6 for h in hist if h[1] == M.DOOR_CROSS))
+        fb = [h[4] for h in hist if h[1] == M.DOOR_WAIT][-1]
+        self.assertEqual(fb["name"], "Puerta A")
+        self.assertEqual(fb["phase"], "wait")
+        self.assertFalse(fb["timeout"])
+        # the closed leaf's live cells blurred 0.45 m towards the robot (live layer cells, odom lattice): still the door
+        # (before 2026-12-03 13:30 the narrow-passage check stopped the robot metres before it: sim c7 D1)
+        self.logs = []
+        m, rob, hist = self.door_run(door, open_at=40.0, blur=0.45)
+        states = [h[1] for h in hist]
+        self.assertNotIn(M.BLOCKED, states, self.logs[-6:])
+        self.assertIn(M.DOOR_WAIT, states)
+        self.assertEqual(m.state, M.SUCCEEDED, self.logs[-6:])
+        t_cross = [h[0] for h in hist if h[1] == M.DOOR_CROSS][0]
+        self.assertTrue(40.0 + 1.0 <= t_cross <= 40.0 + 1.6, t_cross)                # not before it opened
+        # never opens: timeout flag for the GUI, the robot keeps waiting
+        self.logs = []
+        m, rob, hist = self.door_run(door, open_at=None, t_end=70.0)
+        self.assertEqual(m.state, M.DOOR_WAIT)
+        self.assertTrue(m.feedback()["door"]["timeout"])
+        self.assertTrue(any("not open after" in s for s in self.logs) or "not open after" in m.message)
+
+    def test_door_glass(self):
+        # automatic glass door (invisible when closed): crosses only after door_glass_wait_s
+        door = {"id": "g1", "name": "Cristal", "x": 15.0, "y": 0.0, "heading_deg": 90.0, "width_m": 1.1,
+                "door": "auto", "glass": True}
+        m, rob, hist = self.door_run(door, stop_when=lambda mm: mm.state == M.DOOR_CROSS)
+        wait = [h for h in hist if h[1] == M.DOOR_WAIT]
+        self.assertTrue(wait)
+        self.assertEqual(m.state, M.DOOR_CROSS)
+        self.assertGreaterEqual(hist[-1][0] - wait[0][0], m.p["door_glass_wait_s"] - 0.3)
+        # manual glass door: needs the operator (GUI confirm), else waits for ever
+        door2 = dict(door, id="g2", door="manual")
+        m, rob, hist = self.door_run(door2, t_end=40.0)
+        self.assertEqual(m.state, M.DOOR_WAIT)
+        self.assertTrue(m.feedback()["door"]["needs_confirm"])
+        m, rob, hist = self.door_run(door2, confirm_at=20.0, stop_when=lambda mm: mm.state == M.DOOR_CROSS)
+        self.assertEqual(m.state, M.DOOR_CROSS)
+        self.assertEqual(m._door_state(door2)["confirmed"], "gui")
+        # ... or a fresh dead-man press
+        m, rob, hist = self.door_run(dict(door2, id="g3"), press_at=35.0, stop_when=lambda mm: mm.state == M.DOOR_CROSS)
+        self.assertEqual(m.state, M.DOOR_CROSS)
+        self.assertEqual(m._door_state(dict(door2, id="g3"))["confirmed"], "joystick")
+        self.assertFalse(M.Mission(RC.GraphRouter(graph())).door_confirm(0.0))
+
+
+class TestEscapeAndNarrowWindow(unittest.TestCase):
+    """Predeploy sim on v0005 (2026-12-03): the path graph's skeleton across a small step cluster in an open plaza
+    (seed 106: the band kept the path on it, the robot never left the start) and two obstacles staggered on either side
+    of the track (seed 105: no narrow-passage mode, TEB oscillated between them). An open walkable plaza |y| <= 4 m and
+    a straight graph route along y = 0."""
+
+    def plaza(self, obstacle=None, lethal_extra=None):
+        X, Y = GRID.centers()
+        W = (np.abs(Y) <= 4.0) & (X >= -5) & (X <= 65)
+        if obstacle is not None:
+            W &= ~obstacle(X, Y)
+        geo = ~W
+        leth = geo if lethal_extra is None else (geo | lethal_extra(X, Y))
+        return PS.CSpace(GRID, W, geo, lethal=leth)
+
+    def straight(self):
+        g = graph()
+        x = np.arange(0.0, 60.0001, 0.2)
+        g["edges"][0].update(points=np.c_[x, np.zeros(len(x)), np.zeros(len(x))], length_m=60.0)
+        g["nodes"][1].update(y=0.0)
+        return RC.GraphRouter(g).plan_via([(0.0, 0.0), (60.0, 0.0)])
+
+    def test_escape_off_a_small_obstacle(self):
+        def cluster(X, Y):
+            return (np.abs(X - 20.0) <= 0.4) & (np.abs(Y) <= 0.2)
+        r2 = PS.shape_route(self.straight(), self.plaza(cluster))
+        self.assertTrue(r2.shape_info["shaped"], r2.shape_info)
+        self.assertEqual(r2.shape_info["escaped"], 1)
+        X, Y = GRID.centers()
+        C = np.c_[X[cluster(X, Y)], Y[cluster(X, Y)]]
+        d = np.min(np.hypot(r2.x[:, None] - C[None, :, 0], r2.y[:, None] - C[None, :, 1]), axis=1)
+        self.assertGreaterEqual(d.min(), PS.SHAPE_DEFAULTS["lethal_keep_m"] - 0.06)    # the footprint clears it
+        self.assertLess(np.abs(r2.y).max(), 1.5)                                       # a small side step only
+        blk, n = RC.first_blocked(r2, 0.0, GRID, cluster(X, Y), np.eye(4), RC.merged({"block_check_m": 60.0}))
+        self.assertIsNone(blk, n)                  # (before: blocked 19.5 m ahead, the route ran over the cluster)
+        self.assertFalse(r2.narrow[np.abs(r2.x - 20.0) < 3.0].any())
+
+    def test_no_escape_through_a_doorway_threshold(self):
+        # a wall across the plaza at x = 20 with a 1.0 m doorway and a lethal threshold (driven: walkable) in it: no
+        # side step clears it, so the route keeps crossing the doorway
+        def wall(X, Y):
+            return (np.abs(X - 20.0) <= 0.15) & (np.abs(Y) > 0.5)
+
+        def threshold(X, Y):
+            return (np.abs(X - 20.0) <= 0.1) & (np.abs(Y) <= 0.5)
+        r2 = PS.shape_route(self.straight(), self.plaza(wall, threshold))
+        self.assertTrue(r2.shape_info["shaped"], r2.shape_info)
+        self.assertEqual(r2.shape_info["escaped"], 0)
+        self.assertLess(abs(r2.y[np.argmin(np.abs(r2.x - 20.0))]), 0.2)
+
+    def test_staggered_obstacles_are_a_narrow_passage(self):
+        # a post (0.4 x 0.2 m) 0.7 m left at x = 29.8 .. 30.2, another 0.5 m right at x = 30.8 .. 31.2: never both at
+        # one pose (per pose the free width is >= 2.4 m), but the robot body (0.99 m) is flanked by both at once: free
+        # width ~1.0 m
+        def cells(X, Y):
+            return (((np.abs(X - 30.0) < 0.2) & (np.abs(Y - 0.7) < 0.05)) |
+                    ((np.abs(X - 31.0) < 0.2) & (np.abs(Y + 0.5) < 0.05)))
+        cs = self.plaza(cells)
+        r = PS.annotate(self.straight(), cs)
+        k = np.flatnonzero(np.abs(r.x - 30.5) < 1.0)
+        self.assertGreater(float(np.min(r.side_l[k] + r.side_r[k])), 2.0)        # per pose: wide
+        self.assertTrue(r.narrow_core[np.abs(r.x - 30.5) < 0.2].all())           # windowed: a passage
+        self.assertFalse(r.narrow_core[np.abs(r.x - 30.5) > 2.0].any())
+        r = PS.annotate(self.straight(), cs, {"narrow_window_m": 0.0})          # the per-pose rule (before)
+        self.assertFalse(r.narrow_core.any())
+
+    def test_band_keeps_off_static_obstacles(self):
+        """Single-cell posts near a zig-zag graph route in the open plaza: wherever the shaped path goes, every point
+        (dense, 5 cm) keeps lethal_keep_m from them, or the graph route's own distance nearby if less (- 6 cm), and the
+        route is still smoothed. (The v0005 case this guards, a coarse 1 m chord interpolated to every pose 0.31 m from a
+        lethal cell after the escape (predeploy sim seed 106 re-run, TEB "trajectory is not feasible"), needs that map's
+        geometry.)"""
+        rng = np.random.RandomState(3)
+        posts = [(x + rng.uniform(-0.5, 0.5), rng.choice([-1.0, 1.0]) * rng.uniform(0.6, 1.4))
+                 for x in np.arange(4.0, 57.0, 4.0)]
+
+        def cells(X, Y):
+            m = np.zeros(X.shape, bool)
+            for px, py in posts:
+                m |= (np.abs(X - px) < 0.1) & (np.abs(Y - py) < 0.1)
+            return m
+        cs = self.plaza(cells)
+        r = RC.GraphRouter(graph()).plan_via([(0.0, 0.0), (60.0, 0.0)])
+        r2 = PS.shape_route(r, cs)
+        self.assertTrue(r2.shape_info["shaped"], r2.shape_info)
+        lk = PS.SHAPE_DEFAULTS["lethal_keep_m"]
+        G, _ = PS.resample(np.c_[r.x, r.y], 0.05)
+        ref = PS._running_min(np.minimum(lk, cs._bilinear(cs.Dl, G)), 20)
+        Q, _ = PS.resample(np.c_[r2.x, r2.y], 0.05)
+        k = np.argmin(np.hypot(Q[:, None, 0] - G[None, :, 0], Q[:, None, 1] - G[None, :, 1]), axis=1)
+        gap = cs._bilinear(cs.Dl, Q) - (ref[k] - 0.06)
+        self.assertGreaterEqual(gap.min(), 0.0, Q[np.argmin(gap)])
+        m0 = PS.path_metrics(r.x, r.y, cs)
+        m1 = PS.path_metrics(r2.x, r2.y, cs)
+        self.assertLess(m1["turn_deg_per_10m"], 0.4 * m0["turn_deg_per_10m"])      # still smoothed
+
+
+def route_s(r, x):
+    return float(r.s[int(np.argmin(np.abs(r.x - x) + 10 * (r.s < 0)))])
+
+
+if __name__ == "__main__":
+    unittest.main()

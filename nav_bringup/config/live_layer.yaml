@@ -1,0 +1,28 @@
+# live_traversability_node: node keys + `layer:` (nav_bringup.live_layer.LIVE_DEFAULTS; every key optional)
+cloud_topic: /ouster/points
+odometry_topic: /Odometry           # FAST-LIO (camera_init -> os_imu)
+imu_topic: /imu/data                # UM7 roll / pitch levels the FAST-LIO frame
+col_step: 2                         # use every 2nd of the 1024 columns (0.35 deg)
+process_every: 2                    # scans at 5 Hz
+update_every: 2                     # classification + outputs at 2.5 Hz
+level_with_imu: true
+publish_grid: true
+max_lag_s: 0.6
+layer:
+  window_m: 24.0                    # classified square around the robot
+  max_range_m: 20.0
+  self_box: [-0.70, 0.62, -0.42, 0.42, -0.40, 1.30]
+  keep_s: 300.0
+  clear_misses: 2
+  blind_hint_m: 2.6
+  drop_enable: true
+  drop_min_m: 0.25
+  drop_max_dist_m: 6.0
+  drop_skip_indoor: true
+  lethal_subsample: 2
+  traversability:                   # live overrides of umh_map_builder.traversability (see LIVE_TRAV)
+    obstacle_min_m: 0.15
+    step_max_m: 0.08
+    step2_max_m: 0.12
+    slope_max_deg: 15.0
+    rough_max_m: 0.08

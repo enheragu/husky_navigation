@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""DEV ONLY. Rebuilds /ouster/points + /ouster/imu from the recorded /ouster/lidar_packets + /ouster/imu_packets
+exactly like ouster_ros 0.5.2 OusterCloud does on the robot (timestamp_mode TIME_FROM_PTP_1588, LEGACY profile):
+organized 1024x128 PointCloud2 in os_sensor (48-byte ouster_ros::Point, staggered), stamp = first valid column
+time, per-point t in ns; sensor_msgs/Imu in os_imu stamped with the IMU gyro timestamp.
+
+Run it in the `ouster` namespace (topics are relative: lidar_packets, imu_packets -> points, imu).
+Private params:
+  ~metadata (str, required)  ouster_metadata.json of the bag folder
+  ~backend ("sdk")           "sdk" = ouster-sdk ScanBatcher, "numpy" = exact port of ouster_ros 0.5.2's batcher
+  ~tf_prefix ("")            as in ouster_ros
+  ~publish_static_tf (true)  os_sensor->os_imu and os_sensor->os_lidar, like OusterCloud
+  ~lidar_queue (20000)       subscriber queue (packets; 640/s) - rospy drops the oldest when full
+"""
+import threading
+import time
+
+import rospy
+import tf2_ros
+from geometry_msgs.msg import TransformStamped
+from sensor_msgs.msg import Imu, PointCloud2, PointField
+
+from ouster_ros.msg import PacketMsg
+from husky_nav_replay import ouster_legacy as ol
+from husky_nav_replay.decoder import OusterDecoder, sdk_version
+
+FIELDS = [PointField(name=n, offset=o, datatype=d, count=c) for (n, o, d, c) in ol.POINT_FIELDS]
+
+
+def ros_time(ns):
+    return rospy.Time(int(ns // 1000000000), int(ns % 1000000000))
+
+
+class OusterReplay(object):
+    def __init__(self):
+        meta_path = rospy.get_param("~metadata")
+        backend = rospy.get_param("~backend", "sdk")
+        prefix = rospy.get_param("~tf_prefix", "")
+        if prefix.strip() and not prefix.endswith("/"):
+            prefix += "/"
+        self.sensor_frame, self.imu_frame, self.lidar_frame = prefix + "os_sensor", prefix + "os_imu", prefix + "os_lidar"
+        with open(meta_path) as f:
+            meta_json = f.read()
+        try:
+            self.dec = OusterDecoder(meta_json, backend)
+        except ImportError as e:
+            rospy.logwarn("ouster-sdk not importable (%s): using the numpy port of the ouster_ros 0.5.2 batcher", e)
+            self.dec = OusterDecoder(meta_json, "numpy")
+        m = self.dec.meta
+        rospy.loginfo("ouster replay: %s, %dx%d, backend %s (ouster-sdk %s), metadata %s", m.lidar_mode, m.w, m.h,
+                      self.dec.backend, sdk_version() if self.dec.backend == "sdk" else "-", meta_path)
+        self.pub_points = rospy.Publisher("points", PointCloud2, queue_size=10)
+        self.pub_imu = rospy.Publisher("imu", Imu, queue_size=100)
+        if rospy.get_param("~publish_static_tf", True):
+            self.tf = tf2_ros.StaticTransformBroadcaster()
+            self.tf.sendTransform([self._tf(m.imu_to_sensor, self.imu_frame), self._tf(m.lidar_to_sensor, self.lidar_frame)])
+        self.n_imu = 0
+        self.n_scans = 0
+        self.n_skipped = 0
+        self.t_decode = 0.0
+        q = int(rospy.get_param("~lidar_queue", 20000))
+        self.sub_l = rospy.Subscriber("lidar_packets", PacketMsg, self.on_lidar, queue_size=q, buff_size=1 << 24,
+                                      tcp_nodelay=True)
+        self.sub_i = rospy.Subscriber("imu_packets", PacketMsg, self.on_imu, queue_size=2000, tcp_nodelay=True)
+        # wall-clock reports: a sim-time timer stops when /clock stops at the end of a bag
+        t = threading.Thread(target=self._report_loop)
+        t.daemon = True
+        t.start()
+        rospy.on_shutdown(lambda: self.report(None))
+
+    def _tf(self, mat_mm, child):
+        xyz, q = ol.transform_to_xyz_quat(mat_mm)
+        t = TransformStamped()
+        t.header.stamp = rospy.Time.now()
+        t.header.frame_id = self.sensor_frame
+        t.child_frame_id = child
+        t.transform.translation.x, t.transform.translation.y, t.transform.translation.z = xyz
+        t.transform.rotation.x, t.transform.rotation.y, t.transform.rotation.z, t.transform.rotation.w = q
+        return t
+
+    def on_lidar(self, msg):
+        tic = time.time()
+        scan = self.dec.add_lidar_packet(msg.buf)
+        if scan is None:
+            self.t_decode += time.time() - tic
+            return
+        stamp, pts = self.dec.scan_to_points(scan)
+        if stamp is None:
+            self.n_skipped += 1
+            return
+        pc = PointCloud2()
+        pc.header.stamp = ros_time(stamp)
+        pc.header.frame_id = self.sensor_frame
+        pc.height, pc.width = self.dec.meta.h, self.dec.meta.w
+        pc.fields = FIELDS
+        pc.is_bigendian = False
+        pc.point_step = ol.POINT_STEP
+        pc.row_step = ol.POINT_STEP * pc.width
+        pc.data = pts.tobytes()
+        pc.is_dense = True
+        self.pub_points.publish(pc)
+        self.n_scans += 1
+        self.t_decode += time.time() - tic
+
+    def on_imu(self, msg):
+        s = self.dec.imu(msg.buf)
+        m = Imu()
+        m.header.stamp = ros_time(s.stamp_ns)
+        m.header.frame_id = self.imu_frame
+        m.orientation.x = m.orientation.y = m.orientation.z = m.orientation.w = 0.0
+        m.orientation_covariance = ol.IMU_ORIENTATION_COV
+        m.angular_velocity.x, m.angular_velocity.y, m.angular_velocity.z = s.gyro
+        m.angular_velocity_covariance = ol.IMU_GYRO_COV
+        m.linear_acceleration.x, m.linear_acceleration.y, m.linear_acceleration.z = s.accel
+        m.linear_acceleration_covariance = ol.IMU_ACCEL_COV
+        self.pub_imu.publish(m)
+        self.n_imu += 1
+
+    def _report_loop(self):
+        while not rospy.is_shutdown():
+            time.sleep(30.0)
+            self.report(None)
+
+    def report(self, _evt):
+        rospy.loginfo("ouster replay: %d packets, %d clouds (%.1f ms/cloud incl. batching), %d imu, %d empty scans",
+                      self.dec.packets, self.n_scans, 1e3 * self.t_decode / max(self.n_scans, 1), self.n_imu,
+                      self.n_skipped)
+
+
+if __name__ == "__main__":
+    rospy.init_node("os_cloud_node")
+    OusterReplay()
+    rospy.spin()

@@ -1,0 +1,14 @@
+<launch>
+  <!-- Live test on the robot, side by side with the running system: starts wheel_odom_fix and the proposed
+       ekf_se_odom as a second EKF on its own topic, WITHOUT TF. Touches nothing of the running bringup;
+       stop it with Ctrl-C. Compare /ekf_proposed/odometry with /odometry/dead_reckoning (current EKF). -->
+  <arg name="proposed" default="$(find wheel_odom_fix)/config/proposed_ekf_se_odom.yaml"/>
+
+  <include file="$(find wheel_odom_fix)/launch/wheel_odom_fix.launch"/>
+
+  <node pkg="robot_localization" type="ekf_localization_node" name="ekf_proposed" output="screen">
+    <rosparam command="load" file="$(arg proposed)"/>
+    <param name="publish_tf" value="false"/>
+    <remap from="odometry/filtered" to="ekf_proposed/odometry"/>
+  </node>
+</launch>

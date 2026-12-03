@@ -1,0 +1,17 @@
+# move_base_flex global costmap: whole map version (products/costmap/global_costmap, mode raw, published by the route
+# manager on /umh_map/global_costmap) + live obstacles + inflation. Semantics: docs/traversability_and_paths.md.
+global_frame: map
+rolling_window: false
+track_unknown_space: true
+update_frequency: 1.0
+publish_frequency: 0.5
+plugins:
+  - {name: static_layer, type: "costmap_2d::StaticLayer"}
+  - {name: live_layer, type: "costmap_2d::ObstacleLayer"}
+  - {name: inflation_layer, type: "costmap_2d::InflationLayer"}
+static_layer: {map_topic: /umh_map/global_costmap, first_map_only: true, subscribe_to_updates: false,
+               trinary_costmap: false, lethal_cost_threshold: 100, track_unknown_space: true, unknown_cost_value: 255,
+               use_maximum: true}
+live_layer:
+  track_unknown_space: true
+inflation_layer: {inflation_radius: 0.9, cost_scaling_factor: 5.0}

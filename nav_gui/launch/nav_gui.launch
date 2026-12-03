@@ -1,0 +1,45 @@
+<launch>
+  <!-- Navigation web GUI ("Navegación"): http://<robot>:5053/ . docs/nav_gui.md.
+       Runs next to robot.launch (it does not need it: it shows what is running and can start / stop robot.launch
+       itself with mode_control:=process, no sudo). Never publishes velocities; STOP = the velocity gate's latch.
+       roslaunch nav_gui nav_gui.launch                          (robot)
+       roslaunch nav_gui nav_gui.launch mode_control:=none sim:=true map_root:=... routes_dir:=...   (PC simulation) -->
+  <arg name="flask_host" default="::"/>  <!-- dual stack (IPv4 + IPv6): also reachable over Husarnet, e.g. http://arvc-gpu:PORT -->
+  <arg name="flask_port" default="5053" doc="cameras GUIs 5051 / 5052, web manager 5050"/>
+  <arg name="map_root" default="/media/administrator/data/maps/umh"/>
+  <arg name="map_version" default="LATEST"/>
+  <arg name="routes_dir" default="/media/administrator/data/nav_routes" doc="saved routes (one JSON each)"/>
+  <arg name="annotations_dir" default="" doc="the map's marked points (entrances, doors, the lab) pois.json; '' =
+       MAP_ROOT/annotations (shared by every map version; created with the ARVC lab)"/>
+  <arg name="log_dir" default="/media/administrator/data/nav_gui_logs" doc="API debug log nav_gui_api.jsonl (every
+       command and browser error; 2 MB x 4 files)"/>
+  <arg name="snap_max_m" default="100.0" doc="a destination farther than this from the usable path graph is refused
+       (nearer ones are moved onto it; flagged beyond the route manager's max_snap_m)"/>
+  <arg name="mode_control" default="process" doc="process (the GUI starts robot.launch, no sudo) | systemd (units of
+       the husky_manager proposal) | none"/>
+  <arg name="mode_log_dir" default="/media/administrator/data/nav_ws/logs" doc="robot.launch logs when the GUI starts it"/>
+  <arg name="nav_args" default="allow_arm:=true" doc="extra robot.launch arguments for mode:=nav started from the GUI
+       (allow_arm: arming from the GUI, still only with the dead-man; never armed:=true)"/>
+  <arg name="osm_online" default="true" doc="offer the online OSM tile layer (off by default in the page; needs internet)"/>
+  <arg name="deadman_label" default="L2" doc="the autonomy dead-man as the operator knows it"/>
+  <arg name="sim" default="false"/>
+
+  <node pkg="nav_gui" type="nav_gui_node" name="nav_gui" output="screen" respawn="true" respawn_delay="5">
+    <param name="flask_host" value="$(arg flask_host)"/>
+    <param name="flask_port" value="$(arg flask_port)"/>
+    <param name="map_root" value="$(arg map_root)"/>
+    <param name="map_version" value="$(arg map_version)"/>
+    <param name="routes_dir" value="$(arg routes_dir)"/>
+    <param name="annotations_dir" value="$(arg annotations_dir)"/>
+    <param name="log_dir" value="$(arg log_dir)"/>
+    <param name="snap_max_m" value="$(arg snap_max_m)"/>
+    <param name="mode_control" value="$(arg mode_control)"/>
+    <param name="mode_log_dir" value="$(arg mode_log_dir)"/>
+    <rosparam param="mode_args" subst_value="true">{nav: "$(arg nav_args)"}</rosparam>
+    <param name="osm_online" value="$(arg osm_online)"/>
+    <param name="deadman_label" value="$(arg deadman_label)"/>
+    <param name="sim" value="$(arg sim)"/>
+    <rosparam param="disks">{datos: /media/administrator/data, sistema: /}</rosparam>
+    <env name="OMP_NUM_THREADS" value="1"/>
+  </node>
+</launch>

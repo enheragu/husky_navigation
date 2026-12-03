@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+"""live_traversability_node (ROS1 rospy; Python 3.8 robot / 3.12 RoboStack): the live local traversability layer.
+Thin wrapper around nav_bringup.live_layer.LiveLayer (all algorithms there, no ROS).
+
+In:  /ouster/points (ouster_ros 0.5.2 organized cloud, os_sensor, per-point t), /Odometry (FAST-LIO camera_init ->
+     body = os_imu; used to deskew and accumulate the scans), /imu/data (UM7 roll / pitch: levels the FAST-LIO frame,
+     which is the IMU attitude at FAST-LIO's start), static TF base_link -> os_sensor / os_imu (URDF fallbacks),
+     TF odom -> base_link (only for the debug / route-manager grid).
+Out: ~obstacles (PointCloud2, base_link, stamp = scan end): lethal cells, 4 points per 0.2 m cell -> costmap_2d
+     ObstacleLayer marking source; ~clearing (PointCloud2, base_link): known traversable cells -> the same layer's
+     clearing (ray-trace) source (sensor_frame base_link); ~grid (nav_msgs/OccupancyGrid in odom: 0 free, 100 lethal,
+     -1 unknown; the route manager's blockage / detour input); ~stats (std_msgs/String JSON, timings).
+A FAST-LIO restart (new camera_init: jump / gap in /Odometry) resets the layer.
+"""
+import json
+import threading
+import time
+from collections import deque
+
+import numpy as np
+import rospy
+import tf2_ros
+from nav_msgs.msg import OccupancyGrid, Odometry
+from sensor_msgs.msg import Imu, PointCloud2, PointField
+from std_msgs.msg import String
+
+from map_session_logger.geometry import Trajectory, inv, pose_matrix, quat_to_rot, rot_to_quat, rot_z, transform
+from map_session_logger.pointcloud2 import cloud_dtype
+from nav_bringup import live_layer as LL
+
+
+def tf_matrix(ts):
+    t, q = ts.transform.translation, ts.transform.rotation
+    return pose_matrix(np.array([t.x, t.y, t.z]), np.array([q.x, q.y, q.z, q.w]))
+
+
+def odom_matrix(msg):
+    p, q = msg.pose.pose.position, msg.pose.pose.orientation
+    return pose_matrix(np.array([p.x, p.y, p.z]), np.array([q.x, q.y, q.z, q.w]))
+
+
+def make_cloud(points, frame, stamp):
+    msg = PointCloud2()
+    msg.header.frame_id = frame
+    msg.header.stamp = stamp
+    msg.height = 1
+    msg.width = len(points)
+    msg.fields = [PointField("x", 0, PointField.FLOAT32, 1), PointField("y", 4, PointField.FLOAT32, 1),
+                  PointField("z", 8, PointField.FLOAT32, 1)]
+    msg.is_bigendian = False
+    msg.point_step = 12
+    msg.row_step = 12 * len(points)
+    msg.is_dense = True
+    msg.data = np.ascontiguousarray(points, dtype=np.float32).tobytes()
+    return msg
+
+
+class LiveNode(object):
+    def __init__(self):
+        gp = rospy.get_param
+        self.base_frame = gp("~base_frame", "base_link")
+        self.sensor_frame = gp("~sensor_frame", "os_sensor")
+        self.body_frame = gp("~body_frame", "os_imu")
+        self.odom_frame = gp("~odom_frame", "odom")
+        self.col_step = int(gp("~col_step", 2))
+        self.process_every = int(gp("~process_every", 2))
+        self.update_every = int(gp("~update_every", 2))
+        self.level_with_imu = bool(gp("~level_with_imu", True))
+        self.publish_grid = bool(gp("~publish_grid", True))
+        self.max_lag = float(gp("~max_lag_s", 0.6))
+        # os_sensor in os_imu (FAST-LIO extrinsic) and base_link -> os_imu (URDF) fallbacks
+        T_bs = gp("~T_body_sensor", [-0.006253, 0.011775, -0.007645, 0, 0, 0, 1])
+        T_bb = gp("~T_base_body", [0.012453, -0.011775, 0.832645, 0, 0, 0, 1])
+        self.T_body_sensor = pose_matrix(np.array(T_bs[:3], float), np.array(T_bs[3:], float))
+        self.T_base_body = pose_matrix(np.array(T_bb[:3], float), np.array(T_bb[3:], float))
+        params = gp("~layer", {}) or {}
+        self.layer = LL.LiveLayer(params, T_base_sensor=self.T_base_body @ self.T_body_sensor)
+        self.lock = threading.Lock()
+        self.cv = threading.Condition(self.lock)
+        self.odom = deque(maxlen=200)      # (t, T_ci_body)
+        self.scans = deque(maxlen=4)       # (stamp, t_col (W,), xyz (H, W, 3) float32)
+        self.n_cloud = 0
+        self.imu_rp = deque(maxlen=40)     # (t, roll, pitch)
+        self.R_level = None                # world (levelled) <- camera_init
+        self.level_pending = True
+        self.n_proc = 0
+        self.timing = {"parse": deque(maxlen=200), "scan": deque(maxlen=200), "update": deque(maxlen=200),
+                       "publish": deque(maxlen=200), "surface": deque(maxlen=200)}
+        self.surface = self.layer.surf is not None      # layer.surface_close: full-resolution ground rows
+        self.ground_rows = None
+        self.resets = 0
+        self.tf_buf = tf2_ros.Buffer(cache_time=rospy.Duration(30.0))
+        self.tf_listener = tf2_ros.TransformListener(self.tf_buf)
+        self.statics_ok = False
+        self.pub_obs = rospy.Publisher("~obstacles", PointCloud2, queue_size=2)
+        self.pub_clear = rospy.Publisher("~clearing", PointCloud2, queue_size=2)
+        self.pub_grid = rospy.Publisher("~grid", OccupancyGrid, queue_size=2)
+        self.pub_stats = rospy.Publisher("~stats", String, queue_size=2)
+        rospy.Subscriber(gp("~odometry_topic", "/Odometry"), Odometry, self.on_odom, queue_size=50)
+        rospy.Subscriber(gp("~imu_topic", "/imu/data"), Imu, self.on_imu, queue_size=50)
+        rospy.Subscriber(gp("~cloud_topic", "/ouster/points"), PointCloud2, self.on_cloud, queue_size=2,
+                         buff_size=2 ** 26)
+        self.last_stats = time.time()
+        self.worker = threading.Thread(target=self.work, name="live_layer_worker")
+        self.worker.daemon = True
+        self.worker.start()
+        rospy.loginfo("live_traversability: window %.0f m, res %.2f m, every %d scan(s), update every %d",
+                      self.layer.p["window_m"], self.layer.p["res_m"], self.process_every, self.update_every)
+
+    # ------------------------------------------------------------------ callbacks (light)
+    def on_odom(self, msg):
+        t = msg.header.stamp.to_sec()
+        T = odom_matrix(msg)
+        with self.cv:
+            if self.odom:
+                t0, T0 = self.odom[-1]
+                if t - t0 > 2.0 or np.linalg.norm(T[:3, 3] - T0[:3, 3]) > 2.5 + 3.0 * max(t - t0, 0):
+                    self._reset("odometry jump / gap (FAST-LIO restart?)")
+            self.odom.append((t, T))
+            self.cv.notify()
+
+    def on_imu(self, msg):
+        q = msg.orientation
+        if q.w == 0 and q.x == 0 and q.y == 0 and q.z == 0:
+            return
+        R = quat_to_rot(np.array([q.x, q.y, q.z, q.w]))
+        roll = float(np.arctan2(R[2, 1], R[2, 2]))
+        pitch = float(-np.arcsin(np.clip(R[2, 0], -1, 1)))
+        with self.lock:
+            self.imu_rp.append((msg.header.stamp.to_sec(), roll, pitch))
+
+    def on_cloud(self, msg):
+        tic = time.time()
+        self.n_cloud += 1
+        if self.n_cloud % self.process_every:
+            return
+        dt = cloud_dtype(msg)
+        h, w = max(int(msg.height), 1), int(msg.width)
+        a = np.frombuffer(msg.data, dtype=dt, count=h * w).reshape(h, w)[:, ::self.col_step]
+        xyz = np.stack([a["x"], a["y"], a["z"]], -1)
+        tc = a["t"][0].astype(np.int64) if "t" in dt.names else np.zeros(a.shape[1], np.int64)
+        surf = None
+        if self.surface and "reflectivity" in dt.names and self.layer.surface_due():
+            full = np.frombuffer(msg.data, dtype=dt, count=h * w).reshape(h, w)
+            if self.ground_rows is None:
+                from map_session_logger.surface import ground_rows
+                P = np.stack([full["x"], full["y"], full["z"]], -1).astype(np.float64)
+                r = np.linalg.norm(P, axis=-1)
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    el = np.degrees(np.arcsin(P[..., 2] / r))
+                row_el = np.array([np.median(e[np.isfinite(e) & (rr > 0.3)]) if np.any(np.isfinite(e) & (rr > 0.3))
+                                   else 90.0 for e, rr in zip(el, r)])
+                self.ground_rows = ground_rows(row_el, r_max_m=6.5)
+            g = full[self.ground_rows]
+            surf = (np.stack([g["x"], g["y"], g["z"]], -1).astype(np.float64), g["reflectivity"].astype(np.float64),
+                    full["t"][0].astype(np.int64) if "t" in dt.names else np.zeros(w, np.int64))
+        with self.cv:
+            self.scans.append((msg.header.stamp.to_sec(), tc, xyz, surf))
+            self.timing["parse"].append(time.time() - tic)
+            self.cv.notify()
+
+    def _reset(self, why):
+        self.layer.reset()
+        self.odom.clear()
+        self.R_level = None
+        self.level_pending = True
+        self.resets += 1
+        rospy.logwarn("live_traversability: reset (%s)", why)
+
+    # ------------------------------------------------------------------ worker
+    def update_statics(self):
+        if self.statics_ok:
+            return
+        try:
+            T_bb = tf_matrix(self.tf_buf.lookup_transform(self.base_frame, self.body_frame, rospy.Time(0)))
+            T_bs = tf_matrix(self.tf_buf.lookup_transform(self.base_frame, self.sensor_frame, rospy.Time(0)))
+        except (tf2_ros.LookupException, tf2_ros.ExtrapolationException, tf2_ros.ConnectivityException):
+            return
+        self.T_base_body = T_bb
+        self.T_body_sensor = inv(T_bb) @ T_bs
+        self.layer.T_base_sensor = T_bs
+        self.statics_ok = True
+        rospy.loginfo("live_traversability: tf %s -> %s %s, -> %s %s", self.base_frame, self.body_frame,
+                      np.round(T_bb[:3, 3], 4), self.sensor_frame, np.round(T_bs[:3, 3], 4))
+
+    def level(self, t, T_ci_body):
+        """Rotation that levels camera_init with the UM7 roll / pitch of base_link (averaged around t)."""
+        if not self.level_with_imu:
+            return np.eye(3)
+        rp = [(r, p) for (ti, r, p) in self.imu_rp if abs(ti - t) < 1.0]
+        if len(rp) < 5:
+            return None
+        roll, pitch = np.median(np.array(rp), axis=0)
+        R_ci_base = (T_ci_body @ inv(self.T_base_body))[:3, :3]
+        yaw = float(np.arctan2(R_ci_base[1, 0], R_ci_base[0, 0]))
+        cr, sr, cp, sp = np.cos(roll), np.sin(roll), np.cos(pitch), np.sin(pitch)
+        Rx = np.array([[1, 0, 0], [0, cr, -sr], [0, sr, cr]])
+        Ry = np.array([[cp, 0, sp], [0, 1, 0], [-sp, 0, cp]])
+        return rot_z(yaw) @ Ry @ Rx @ R_ci_base.T
+
+    def work(self):
+        while not rospy.is_shutdown():
+            with self.cv:
+                job = None
+                while job is None and not rospy.is_shutdown():
+                    if self.scans and self.odom:
+                        st, tc, xyz = self.scans[0][:3]
+                        good = tc[(tc >= 0) & (tc < 2e8)]   # missing columns carry wrapped stamps
+                        t_end = st + (float(good.max()) / 1e9 if len(good) else 0.1)
+                        if self.odom[-1][0] >= t_end - 1e-3 and self.odom[0][0] <= st + 0.02:
+                            job = self.scans.popleft() + (t_end,)
+                            od = list(self.odom)
+                        elif self.odom[-1][0] - st > self.max_lag or len(self.scans) > 2:
+                            self.scans.popleft()          # no odometry for it (FAST-LIO behind / restarting)
+                            continue
+                    if job is None:
+                        self.cv.wait(0.2)
+                if job is None:
+                    return
+            try:
+                self.process(job, od)
+            except Exception as e:  # keep the node alive; report
+                rospy.logerr_throttle(5.0, "live_traversability: %s" % e)
+
+    def process(self, job, od):
+        st, tc, xyz, surf, t_end = job
+        self.update_statics()
+        tic = time.time()
+        stamps = np.array([o[0] for o in od])
+        traj = Trajectory(stamps, np.array([o[1] for o in od]))
+        tcol = np.where((tc < 0) | (tc > 2e8), 0, tc) / 1e9 + st
+        Ts, ok = traj.interpolate(np.array([st, t_end, 0.5 * (st + t_end)]), max_gap=0.3)
+        if not ok.all():
+            return
+        if self.R_level is None:
+            self.R_level = self.level(t_end, Ts[1])
+            if self.R_level is None:
+                return
+            rospy.loginfo("live_traversability: levelled the FAST-LIO frame by %.2f deg",
+                          np.degrees(np.arccos(np.clip((np.trace(self.R_level) - 1) / 2, -1, 1))))
+        L = np.eye(4)
+        L[:3, :3] = self.R_level
+        W0, W1, Wm = (L @ T @ self.T_body_sensor for T in Ts)
+        h, w = xyz.shape[:2]
+        P = xyz.reshape(-1, 3).astype(np.float64)
+        ring = np.repeat(np.arange(h), w)
+        col = np.tile(np.arange(w), h)
+        keep = self.layer.filter_scan(P)
+        Pw = LL.deskew_scan(P[keep], col[keep], tcol, W0, W1, st, t_end)
+        Ps = transform(inv(Wm), Pw)
+        T_wb = L @ Ts[1] @ inv(self.T_base_body)
+        self.layer.add_scan(Pw, Wm, P_sensor=Ps, ring=ring[keep], n_rings=h, t=t_end)
+        self.layer.add_pose(t_end, T_wb)
+        self.timing["scan"].append(time.time() - tic)
+        if surf is not None:
+            tic = time.time()
+            G, refl, tcf = surf
+            R_, W_ = refl.shape
+            rng = np.linalg.norm(G, axis=-1)
+            valid = np.isfinite(rng) & (rng > 0.3)
+            tcolf = np.where((tcf < 0) | (tcf > 2e8), 0, tcf) / 1e9 + st
+            colf = np.tile(np.arange(W_), R_)
+            Pg = np.zeros((R_ * W_, 3))
+            v = valid.ravel()
+            Pg[v] = LL.deskew_scan(G.reshape(-1, 3)[v], colf[v], tcolf, W0, W1, st, t_end)
+            self.layer.add_surface_scan(Pg.reshape(R_, W_, 3), rng, refl, valid, Wm, t=t_end)
+            self.timing["surface"].append(time.time() - tic)
+        self.n_proc += 1
+        if self.n_proc % self.update_every:
+            return
+        tic = time.time()
+        res = self.layer.update(T_wb)
+        self.timing["update"].append(time.time() - tic)
+        tic = time.time()
+        self.publish(res, T_wb, rospy.Time.from_sec(t_end))
+        self.timing["publish"].append(time.time() - tic)
+        if time.time() - self.last_stats > 5.0:
+            self.last_stats = time.time()
+            st_ = {k: round(1e3 * float(np.median(v)), 1) for k, v in self.timing.items() if v}
+            st_.update({k: v for k, v in self.layer.last_stats.items()})
+            st_["resets"] = self.resets
+            self.pub_stats.publish(String(data=json.dumps(st_)))
+
+    def publish(self, res, T_wb, stamp):
+        g = res["grid"]
+        T_bw = inv(T_wb)
+        G = res["elev"]["ground_z"]
+        zr = T_wb[2, 3] - self.layer.p["base_height_m"]
+        Pl = self.layer.cell_points(g, res["lethal"], sub=int(self.layer.p["lethal_subsample"]))
+        Pf = self.layer.cell_points(g, res["free"], sub=1)
+        if len(Pl):
+            Pl[:, 2] = zr + 0.3
+        if len(Pf):
+            jj, ii = np.nonzero(res["free"])
+            gz = G[jj, ii]
+            Pf[:, 2] = np.where(np.isfinite(gz), gz, zr)
+        self.pub_obs.publish(make_cloud(transform(T_bw, Pl) if len(Pl) else np.zeros((0, 3)), self.base_frame, stamp))
+        self.pub_clear.publish(make_cloud(transform(T_bw, Pf) if len(Pf) else np.zeros((0, 3)), self.base_frame, stamp))
+        if self.publish_grid and self.pub_grid.get_num_connections() > 0:
+            try:
+                T_ob = tf_matrix(self.tf_buf.lookup_transform(self.odom_frame, self.base_frame, stamp))
+            except (tf2_ros.LookupException, tf2_ros.ExtrapolationException, tf2_ros.ConnectivityException):
+                try:
+                    T_ob = tf_matrix(self.tf_buf.lookup_transform(self.odom_frame, self.base_frame, rospy.Time(0)))
+                except (tf2_ros.LookupException, tf2_ros.ExtrapolationException, tf2_ros.ConnectivityException):
+                    return
+            self.pub_grid.publish(self.grid_msg(res, T_ob @ T_bw, stamp))
+
+    def grid_msg(self, res, T_ow, stamp):
+        """Class grid resampled (nearest) into an odom-aligned grid of the same size / resolution."""
+        g = res["grid"]
+        occ = res["occ"]
+        c = transform(T_ow, np.array([[g.x0 + g.nx * g.res / 2, g.y0 + g.ny * g.res / 2, 0.0]]))[0]
+        n = g.nx
+        x0 = np.floor((c[0] - n * g.res / 2) / g.res) * g.res
+        y0 = np.floor((c[1] - n * g.res / 2) / g.res) * g.res
+        X, Y = np.meshgrid(x0 + (np.arange(n) + 0.5) * g.res, y0 + (np.arange(n) + 0.5) * g.res)
+        Q = transform(inv(T_ow), np.c_[X.ravel(), Y.ravel(), np.zeros(X.size)])
+        i, j, ok = g.index(Q)
+        data = np.full(X.size, -1, np.int8)
+        data[ok] = occ[j[ok], i[ok]]
+        m = OccupancyGrid()
+        m.header.frame_id = self.odom_frame
+        m.header.stamp = stamp
+        m.info.map_load_time = stamp
+        m.info.resolution = g.res
+        m.info.width = n
+        m.info.height = n
+        m.info.origin.position.x = float(x0)
+        m.info.origin.position.y = float(y0)
+        m.info.origin.orientation.w = 1.0
+        m.data = data.tolist()
+        return m
+
+
+if __name__ == "__main__":
+    rospy.init_node("live_traversability")
+    LiveNode()
+    rospy.spin()

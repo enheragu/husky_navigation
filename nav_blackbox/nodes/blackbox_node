@@ -1,0 +1,378 @@
+#!/usr/bin/env python3
+"""blackbox_node (ROS1 rospy; Python 3.8 robot / 3.12 RoboStack): the robot's black box (nav_blackbox.core).
+
+- RAM rings of raw messages (subscribed as rospy.AnyMsg, never deserialized): ~heavy_topics (Ouster lidar + IMU
+  packets, the last ~heavy_max_age_s) and ~light_topics (the black-box topics, the last ~light_ring_s);
+- incidents (core.Triggers): STOP latched, joystick takeover, mission FAILED, BLOCKED > blocked_s, localization LOST,
+  FAST-LIO divergence, the joystick incident button, the service ~save_incident (std_srvs/Trigger: the GUI button)
+  or a std_msgs/String on ~mark (with a note). One folder per incident in <root>/incidents/<date_time>_<kind>/, written
+  ~post_s after the trigger (triggers in between join it):
+    heavy.bag         Ouster packets [T - heavy_pre_s, T + post_s] (+ ouster_metadata.json): husky_nav_replay input
+    light.bag         the light topics [T - light_pre_s, T + post_s] + the last message of the latched topics
+    rosout.txt        /rosout_agg lines of the window
+    gui_api.jsonl     the navigation GUI's API log lines of the window (~gui_api_log)
+    summary.md/.json  triggers, mission / gate / localization state, last commands at each cmd_vel stage, mission
+                      state transitions and events (core.build_summary)
+- throttled copies for the continuous light bag (launch/blackbox.launch, rosbag record --split): ~grid_topic ->
+  /blackbox/live_grid at grid_hz, ~costmap_topic -> /blackbox/local_costmap at costmap_hz;
+- disk: <root>/incidents capped at incidents_max_gb, <root>/light at light_max_gb (oldest first); no heavy dump below
+  min_free_gb free or beyond triggers/max_per_hour;
+- ~status (std_msgs/String JSON, 0.2 Hz): rings, incidents, disk; ~incident (String JSON) when one is written.
+"""
+import json
+import os
+import queue
+import threading
+import time
+
+import genpy
+import rosbag
+import rospy
+from std_msgs.msg import String
+from std_srvs.srv import Trigger, TriggerResponse
+
+from nav_blackbox import core as C
+
+
+def _split(v):
+    return [s for s in (v.split() if isinstance(v, str) else list(v or [])) if s]
+
+
+class RawType(object):
+    """Stand-in message class for rosbag raw writes (md5 + definition from the publisher's connection header)."""
+
+    def __init__(self, hdr):
+        self._type, self._md5sum, self._full_text = hdr.get("type"), hdr.get("md5sum"), hdr.get("message_definition", "")
+
+
+class BlackBox(object):
+    def __init__(self):
+        gp = rospy.get_param
+        self.root = os.path.expanduser(gp("~root", "/media/administrator/data/blackbox"))
+        self.inc_dir = os.path.join(self.root, "incidents")
+        self.light_dir = os.path.join(self.root, "light")
+        for d in (self.inc_dir, self.light_dir):
+            try:
+                os.makedirs(d, exist_ok=True)
+            except OSError as e:                      # data disk not mounted: keep the RAM rings, retry on incidents
+                rospy.logerr("blackbox: cannot create %s (%s): incidents will fail until it exists", d, e)
+        self.heavy_topics = _split(gp("~heavy_topics", "/ouster/lidar_packets /ouster/imu_packets"))
+        self.light_topics = _split(gp("~light_topics", ""))
+        self.latched = set(_split(gp("~latched_topics", "/nav/route_manager/route_geojson /tf_static "
+                                                         "/nav/cmd_gate/stop_latched /nav/route_manager/corridor")))
+        self.heavy = C.Ring(gp("~heavy_max_age_s", 100.0), int(float(gp("~heavy_max_mb", 2200)) * 1e6))
+        self.light = C.Ring(gp("~light_ring_s", 300.0), int(float(gp("~light_max_mb", 300)) * 1e6))
+        self.heavy_pre = float(gp("~heavy_pre_s", 80.0))
+        self.light_pre = float(gp("~light_pre_s", 180.0))
+        self.post = float(gp("~post_s", 15.0))
+        self.compression = gp("~compression", "lz4")
+        self.inc_max = float(gp("~incidents_max_gb", 30.0)) * 1e9
+        self.light_max = float(gp("~light_max_gb", 15.0)) * 1e9
+        self.min_free = float(gp("~min_free_gb", 15.0))
+        self.gui_log = gp("~gui_api_log", "/media/administrator/data/nav_gui_logs/nav_gui_api.jsonl")
+        tp = dict(C.TRIGGER_DEFAULTS)
+        tp.update(gp("~triggers", {}) or {})
+        self.trig = C.Triggers(tp)
+        self.cap = C.HourCap(tp["max_per_hour"])
+        self.meta_service = gp("~ouster_metadata_service", "/ouster/get_metadata")
+        self.meta_file = gp("~ouster_metadata_file", "")
+        self.meta_search = gp("~ouster_metadata_search", "/media/administrator/data/rosbags")
+        self.meta = None
+        self.headers = {}
+        self.latched_last = {}
+        self.rosout = C.Ring(self.light.max_age_s, 20 * 10 ** 6)
+        self.lock = threading.Lock()
+        self.open = None
+        self.jobs = queue.Queue()
+        self.n_incidents = 0
+        self.last_incident = None
+        self.write_s = None
+        # throttled copies for the continuous light bag (decoded only there)
+        from nav_msgs.msg import OccupancyGrid
+        self.throttle = {}
+        for src, dst, hz in ((gp("~grid_topic", "/nav/live_traversability/grid"), "/blackbox/live_grid",
+                              gp("~grid_hz", 1.0)),
+                             (gp("~costmap_topic", "/move_base_flex/local_costmap/costmap"), "/blackbox/local_costmap",
+                              gp("~costmap_hz", 0.5))):
+            if src and float(hz) > 0:
+                self.throttle[src] = [rospy.Publisher(dst, OccupancyGrid, queue_size=1), 1.0 / float(hz), -1e18,
+                                      OccupancyGrid]
+        self.pub_status = rospy.Publisher("~status", String, queue_size=1, latch=True)
+        self.pub_incident = rospy.Publisher("~incident", String, queue_size=5)
+        topics = set(self.heavy_topics) | set(self.light_topics) | set(self.throttle) | {
+            "/nav/route_manager/status", "/nav/cmd_gate/stop_latched", "/localization/status", "/localization/events",
+            "/joy_teleop/joy", "/rosout_agg"}
+        topics -= {"/blackbox/live_grid", "/blackbox/local_costmap"} - set(self.light_topics)
+        for tp_ in sorted(topics):
+            rospy.Subscriber(tp_, rospy.AnyMsg, self.on_msg, callback_args=tp_, queue_size=2000 if tp_ in
+                             self.heavy_topics else 200, buff_size=2 ** 24)
+        rospy.Service("~save_incident", Trigger, self.srv_save)
+        rospy.Subscriber("~mark", String, lambda m: self.incident(self.trig.manual(rospy.get_time(), m.data)),
+                         queue_size=5)
+        threading.Thread(target=self.writer, daemon=True).start()
+        threading.Thread(target=self.fetch_metadata, daemon=True).start()
+        rospy.Timer(rospy.Duration(5.0), self.housekeeping)
+        rospy.loginfo("blackbox: %s; heavy %s (%.0f s / %.0f MB), light %d topics (%.0f s); incidents %.0f GB, light "
+                      "bags %.0f GB", self.root, self.heavy_topics, self.heavy.max_age_s, self.heavy.max_bytes / 1e6,
+                      len(self.light_topics), self.light.max_age_s, self.inc_max / 1e9, self.light_max / 1e9)
+
+    # ------------------------------------------------------------------ input
+    def on_msg(self, msg, topic):
+        t = rospy.get_time()
+        data = msg._buff
+        if topic not in self.headers:
+            self.headers[topic] = dict(msg._connection_header)
+        if topic in self.heavy_topics:
+            with self.lock:
+                self.heavy.append(t, topic, data)
+            return
+        if topic in self.light_topics:
+            with self.lock:
+                self.light.append(t, topic, data)
+        if topic in self.latched:
+            self.latched_last[topic] = (t, data)
+        th = self.throttle.get(topic)
+        if th is not None and t - th[2] >= th[1]:
+            th[2] = t
+            m = th[3]()
+            m.deserialize(data)
+            th[0].publish(m)
+        try:
+            self.decode_trigger(t, topic, data)
+        except Exception as e:                         # a malformed message never stops the black box
+            rospy.logwarn_throttle(30, "blackbox: %s: %s" % (topic, e))
+
+    def decode_trigger(self, t, topic, data):
+        fired = []
+        if topic == "/nav/route_manager/status":
+            fired = self.trig.on_route_status(t, json.loads(self._decode(topic, data).data))
+        elif topic == "/nav/cmd_gate/stop_latched":
+            fired = self.trig.on_stop_latched(t, self._decode(topic, data).data)
+        elif topic == "/localization/status":
+            fired = self.trig.on_loc_status(t, self._decode(topic, data).message)
+        elif topic == "/localization/events":
+            fired = self.trig.on_loc_event(t, json.loads(self._decode(topic, data).data))
+        elif topic == "/joy_teleop/joy" and int(self.trig.p["button"]) >= 0:
+            fired = self.trig.on_joy(t, self._decode(topic, data).buttons)
+        elif topic == "/rosout_agg":
+            m = self._decode(topic, data)
+            lvl = {1: "DEBUG", 2: "INFO", 4: "WARN", 8: "ERROR", 16: "FATAL"}.get(m.level, str(m.level))
+            line = "%.3f %s [%s] %s" % (m.header.stamp.to_sec(), lvl, m.name, m.msg)
+            with self.lock:
+                self.rosout.append(t, "", line.encode("utf-8", "replace"))
+        if fired:
+            self.incident(fired)
+
+    _classes = {}
+
+    def _decode(self, topic, data):
+        typ = self.headers[topic]["type"]
+        cls = self._classes.get(typ)
+        if cls is None:
+            cls = self._classes[typ] = genpy.message.get_message_class(typ)
+        m = cls()
+        m.deserialize(data)
+        return m
+
+    # ------------------------------------------------------------------ incidents
+    def srv_save(self, req):
+        d = self.incident(self.trig.manual(rospy.get_time(), "service / GUI button"))
+        return TriggerResponse(success=d is not None, message=d or "not saved (see the log)")
+
+    def incident(self, fired):
+        if not fired:
+            return None
+        t = rospy.get_time()
+        with self.lock:
+            if self.open is not None and t <= self.open["t"] + self.post:
+                self.open["triggers"] += [(t, k, d) for k, d in fired]
+                return self.open["dir"]
+            heavy = True
+            why = ""
+            try:
+                fg = C.free_gb(self.root)
+            except OSError:
+                fg = 0.0
+            if fg < self.min_free:
+                heavy, why = False, "only %.1f GB free (min %.0f)" % (fg, self.min_free)
+            elif not self.cap.take(t):
+                heavy, why = False, "more than %d incidents in the last hour" % self.cap.n
+            d = os.path.join(self.inc_dir, C.stamp_name(time.time(), fired[0][0]))
+            try:
+                os.makedirs(d, exist_ok=True)
+            except OSError as e:
+                rospy.logerr("blackbox: incident %s not saved: %s", fired, e)
+                return None
+            self.open = {"t": t, "wall": time.time(), "dir": d, "triggers": [(t, k, x) for k, x in fired],
+                         "heavy": heavy, "no_heavy": why}
+            inc = self.open
+        rospy.logwarn("blackbox: incident %s (%s)%s", os.path.basename(d), "; ".join(x for _, x in fired),
+                      "" if heavy else " - light only: " + why)
+        threading.Timer(self.post, lambda: self.jobs.put(inc)).start()
+        return d
+
+    def writer(self):
+        while not rospy.is_shutdown():
+            try:
+                inc = self.jobs.get(timeout=1.0)
+            except queue.Empty:
+                continue
+            with self.lock:
+                if self.open is inc:
+                    self.open = None
+            t0 = time.time()
+            try:
+                self.write_incident(inc)
+            except Exception as e:
+                rospy.logerr("blackbox: writing %s failed: %s", inc["dir"], e)
+            self.write_s = round(time.time() - t0, 1)
+
+    def _bag(self, path, msgs, extra=()):
+        n = 0
+        with rosbag.Bag(path, "w", compression=self.compression) as b:
+            for t, topic, data in list(extra) + list(msgs):
+                h = self.headers.get(topic)
+                if h is None:
+                    continue
+                if not h.get("message_definition"):          # a publisher without it (e.g. a minimal genpy class):
+                    try:                                       # take it from the installed message, if any
+                        cls = genpy.message.get_message_class(h["type"])
+                        if cls is not None and cls._md5sum == h["md5sum"]:
+                            h["message_definition"] = cls._full_text
+                    except Exception:
+                        pass
+                hdr = {"topic": topic, "type": h["type"], "md5sum": h["md5sum"],
+                       "message_definition": h.get("message_definition", ""), "callerid": h.get("callerid", ""),
+                       "latching": h.get("latching", "0")}
+                b.write(topic, (h["type"], data, h["md5sum"], RawType(h)), genpy.Time.from_sec(t), raw=True,
+                        connection_header=hdr)
+                n += 1
+        return n
+
+    def write_incident(self, inc):
+        T, d = inc["t"], inc["dir"]
+        files = {}
+        with self.lock:
+            light = self.light.window(T - self.light_pre, T + self.post)
+            heavy = self.heavy.window(T - self.heavy_pre, T + self.post) if inc["heavy"] else []
+            rosout = self.rosout.window(T - self.light_pre, T + self.post)
+        lat = [(t, tp, x) for tp, (t, x) in self.latched_last.items() if not light or t < light[0][0]]
+        files["light.bag"] = "%d messages, %d topics" % (self._bag(os.path.join(d, "light.bag"), light, lat),
+                                                         len(set(m[1] for m in light)))
+        if heavy:
+            n = self._bag(os.path.join(d, "heavy.bag"), heavy)
+            files["heavy.bag"] = "%d Ouster packets (%.0f s)" % (n, heavy[-1][0] - heavy[0][0] if heavy else 0)
+            if self.meta:
+                with open(os.path.join(d, "ouster_metadata.json"), "w") as f:
+                    f.write(self.meta)
+                files["ouster_metadata.json"] = "sensor metadata (husky_nav_replay)"
+        elif not inc["heavy"]:
+            files["heavy.bag"] = "not written: %s" % inc["no_heavy"]
+        with open(os.path.join(d, "rosout.txt"), "w") as f:
+            f.write("\n".join(x.decode("utf-8", "replace") for _, _, x in rosout) + "\n")
+        files["rosout.txt"] = "%d /rosout_agg lines" % len(rosout)
+        w0 = inc["wall"] - (T - (light[0][0] if light else T))
+        lines = C.gui_log_excerpt(self.gui_log, w0, inc["wall"] + self.post + 5.0)
+        if lines:
+            with open(os.path.join(d, "gui_api.jsonl"), "w") as f:
+                f.write("\n".join(lines) + "\n")
+            files["gui_api.jsonl"] = "%d GUI API lines" % len(lines)
+        s, md = C.build_summary(T, inc["triggers"], self.decode_window(light),
+                                {"files": files, "dir": d, "heavy_window_s": [-self.heavy_pre, self.post],
+                                 "light_window_s": [-self.light_pre, self.post]})
+        with open(os.path.join(d, "summary.json"), "w") as f:
+            json.dump(s, f, indent=1, default=str)
+        with open(os.path.join(d, "summary.md"), "w") as f:
+            f.write(md)
+        self.n_incidents += 1
+        self.last_incident = d
+        self.pub_incident.publish(String(data=json.dumps({"dir": d, "triggers": [k for _, k, _ in inc["triggers"]],
+                                                          "files": files})))
+        rospy.loginfo("blackbox: incident written %s (%s)", d, "; ".join("%s: %s" % kv for kv in files.items()))
+
+    def decode_window(self, msgs):
+        want = {"/nav/route_manager/status": "json", "/nav/cmd_gate/state": "json", "/nav/route_manager/events": "json",
+                "/localization/events": "json", "/localization/status": "status", "/localization/pose": "pose",
+                "/nav/cmd_vel_raw": "twist", "/cmd_vel": "twist", "/nav/cmd_vel": "twist", "/nav/cmd_vel_dryrun": "twist",
+                "/nav/cmd_vel_shadow": "twist", "/husky_velocity_controller/cmd_vel": "twist",
+                "/joy_teleop/cmd_vel": "twist", "/status": "husky"}
+        out = {}
+        husky = None
+        if any(tp == "/status" for _, tp, _ in msgs):
+            try:
+                from nav_gui import husky as H
+                husky = H
+            except ImportError:
+                husky = None
+        for t, tp, data in msgs:
+            kind = want.get(tp)
+            if kind is None:
+                continue
+            try:
+                if kind == "husky":
+                    if husky is None:
+                        continue
+                    v = husky.parse(data)
+                else:
+                    m = self._decode(tp, data)
+                    if kind == "json":
+                        v = json.loads(m.data)
+                    elif kind == "status":
+                        v = m.message
+                    elif kind == "pose":
+                        p = m.pose.pose
+                        v = [round(p.position.x, 2), round(p.position.y, 2)]
+                    else:
+                        v = (round(m.linear.x, 3), round(m.angular.z, 3))
+            except Exception:
+                continue
+            out.setdefault(tp, []).append((t, v))
+        return out
+
+    # ------------------------------------------------------------------ housekeeping
+    def fetch_metadata(self):
+        """The Ouster metadata for replays: the driver's service, else a file (newest under ouster_metadata_search)."""
+        while not rospy.is_shutdown() and self.meta is None:
+            try:
+                import rosservice
+                cls = rosservice.get_service_class_by_name(self.meta_service)
+                self.meta = rospy.ServiceProxy(self.meta_service, cls)().metadata
+                src = self.meta_service
+            except Exception:
+                src = self.meta_file or None
+                if not src and self.meta_search and os.path.isdir(self.meta_search):
+                    c = [os.path.join(self.meta_search, x, "ouster_metadata.json") for x in os.listdir(self.meta_search)]
+                    c = [p for p in c if os.path.exists(p)]
+                    src = max(c, key=os.path.getmtime) if c else None
+                if src and os.path.exists(src):
+                    with open(src) as f:
+                        self.meta = f.read()
+            if self.meta:
+                with open(os.path.join(self.root, "ouster_metadata.json"), "w") as f:
+                    f.write(self.meta)
+                rospy.loginfo("blackbox: Ouster metadata from %s", src)
+                return
+            time.sleep(30.0)
+
+    def housekeeping(self, _):
+        keep = {os.path.basename(self.open["dir"])} if self.open else set()
+        gone = C.cap_dir(self.inc_dir, self.inc_max, keep=keep)
+        gone += C.cap_dir(self.light_dir, self.light_max, suffixes=(".bag",))
+        if gone:
+            rospy.loginfo("blackbox: disk cap, deleted %s", gone)
+        try:
+            fg = round(C.free_gb(self.root), 1)
+        except OSError:
+            fg = None
+        with self.lock:
+            st = {"heavy": self.heavy.stats(), "light": self.light.stats(), "incidents": self.n_incidents,
+                  "last_incident": self.last_incident, "open": self.open["dir"] if self.open else None,
+                  "last_write_s": self.write_s, "free_gb": fg, "metadata": self.meta is not None,
+                  "ignored": dict(self.trig.ignored), "root": self.root}
+        self.pub_status.publish(String(data=json.dumps(st)))
+
+
+if __name__ == "__main__":
+    rospy.init_node("blackbox")
+    BlackBox()
+    rospy.spin()

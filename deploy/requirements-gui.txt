@@ -1,0 +1,22 @@
+# Navigation GUI (nav_gui) web stack, pinned to what the robot's cameras GUI already runs (Flask 2.2.3, Werkzeug 2.2.3,
+# Flask-SocketIO 5.4.1, python-socketio 5.18.1; husky_backport progress p5). deploy/install_robot.sh installs them with
+# pip --target <nav_ws>/pydeps_gui --no-deps from the wheels that deploy/push_to_robot.sh copies. pydeps_gui is NOT on
+# PYTHONPATH: only when the system Flask / Flask-SocketIO cannot be imported does nav_gui_node put it first on its own
+# sys.path ($HUSKY_NAV_PYDEPS_GUI, set by the husky_nav_robot env hook; Ubuntu 20.04's click 7 / jinja2 2.10 are too old
+# for Flask 2.2), so no other process (the cameras GUI) is affected.
+# All pure-Python wheels except MarkupSafe (cp38 manylinux2014).
+Flask==2.2.3
+Werkzeug==2.2.3
+Flask-SocketIO==5.4.1
+python-socketio==5.18.1
+python-engineio==4.15.1
+bidict==0.23.1
+simple-websocket==1.1.0
+wsproto==1.2.0
+h11==0.16.0
+itsdangerous==2.2.0
+Jinja2==3.1.6
+MarkupSafe==2.1.5
+click==8.1.8
+importlib-metadata==8.5.0
+zipp==3.20.2

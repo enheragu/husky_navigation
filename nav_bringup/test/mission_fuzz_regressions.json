@@ -1,0 +1,182 @@
+{
+ "note": "Seeds of nav_bringup/test/mission_fuzz.py kept as regression tests (test_mission_properties.py runs each with its fuzz_version). status: regression = must pass; known_bug = a reported, not yet fixed failure (reported by the test, never failing it). known_issues: open findings matched by violation kind + text: the unit tests report them and do not fail on them (mission_fuzz.py's own campaign and deploy/predeploy_check.sh stay strict).",
+ "seeds": [
+  {
+   "seed": 5,
+   "fuzz_version": 2,
+   "status": "regression",
+   "found": "2026-12-03",
+   "note": "BLOCKED <-> DETOUR livelock of 2026-12-02 (fails with the fix reverted: oscillation at 25 s)"
+  },
+  {
+   "seed": 15,
+   "fuzz_version": 2,
+   "status": "regression",
+   "found": "2026-12-03",
+   "note": "FOLLOWING <-> BLOCKED livelock found 2026-12-03 (controller failing at a passage the live layer does not mark: 'blockage cleared' every 4 s, no re-route / FAILED / card), fixed the same day (mission ctrl_block + ctrl_reset_m); also catches the 2026-12-02 livelock with that fix reverted"
+  },
+  {
+   "seed": 34,
+   "fuzz_version": 2,
+   "status": "regression",
+   "found": "2026-12-03",
+   "note": "livelock of 2026-12-02 (revert: oscillation)"
+  },
+  {
+   "seed": 46,
+   "fuzz_version": 2,
+   "status": "regression",
+   "found": "2026-12-03",
+   "note": "FOLLOWING <-> BLOCKED livelock found 2026-12-03 (controller failing at a passage the live layer does not mark: 'blockage cleared' every 4 s, no re-route / FAILED / card), fixed the same day (mission ctrl_block + ctrl_reset_m); also catches the 2026-12-02 livelock with that fix reverted"
+  },
+  {
+   "seed": 88,
+   "fuzz_version": 2,
+   "status": "regression",
+   "found": "2026-12-03",
+   "note": "livelock of 2026-12-02 (revert: oscillation)"
+  },
+  {
+   "seed": 108,
+   "fuzz_version": 2,
+   "status": "regression",
+   "found": "2026-12-03",
+   "note": "FOLLOWING <-> BLOCKED livelock found 2026-12-03 (controller failing at a passage the live layer does not mark: 'blockage cleared' every 4 s, no re-route / FAILED / card), fixed the same day (mission ctrl_block + ctrl_reset_m); also catches the 2026-12-02 livelock with that fix reverted"
+  },
+  {
+   "seed": 172,
+   "fuzz_version": 2,
+   "status": "regression",
+   "found": "2026-12-03",
+   "note": "livelock of 2026-12-02 (revert: oscillation at 31 s)"
+  },
+  {
+   "seed": 277,
+   "fuzz_version": 2,
+   "status": "regression",
+   "found": "2026-12-03",
+   "note": "livelock of 2026-12-02 (full revert incl. detour-before-re-route: DETOUR forever)"
+  },
+  {
+   "seed": 350,
+   "fuzz_version": 2,
+   "status": "regression",
+   "found": "2026-12-03",
+   "note": "FOLLOWING <-> BLOCKED livelock found 2026-12-03 (controller failing at a passage the live layer does not mark: 'blockage cleared' every 4 s, no re-route / FAILED / card), fixed the same day (mission ctrl_block + ctrl_reset_m); also catches the 2026-12-02 livelock with that fix reverted"
+  },
+  {
+   "seed": 385,
+   "fuzz_version": 2,
+   "status": "regression",
+   "found": "2026-12-03",
+   "note": "livelock of 2026-12-02 (full revert: DETOUR forever)"
+  },
+  {
+   "seed": 519,
+   "fuzz_version": 2,
+   "status": "regression",
+   "found": "2026-12-03",
+   "note": "resume after a takeover through HELD (dead-man released at the resume): the route was resent from the old progress, robot 7.7 m off it, no connector; fixed 2026-12-03 (HELD branch rejoins first)"
+  },
+  {
+   "seed": 9002,
+   "fuzz_version": 2,
+   "status": "regression",
+   "found": "2026-12-03",
+   "note": "same HELD -> FOLLOWING without rejoin as seed 519 (robot 3.5 m off the route)"
+  },
+  {
+   "seed": 0,
+   "fuzz_version": 3,
+   "status": "regression",
+   "found": "2026-12-03",
+   "note": "same edge re-routed twice (robot boxed in on the excluded edge's back leg): fixed 2026-12-03 ~11:54"
+  },
+  {
+   "seed": 3,
+   "fuzz_version": 3,
+   "status": "regression",
+   "found": "2026-12-03",
+   "note": "'no alternative (edge None, 0 re-routes)' on the approach segment: fixed 2026-12-03 ~11:54"
+  },
+  {
+   "seed": 144,
+   "fuzz_version": 3,
+   "status": "regression",
+   "found": "2026-12-03",
+   "note": "goal reached 3.4 m from the goal after a takeover beside the route's end (no connector near the end); fixed 2026-12-03 ~12:35 (mission._rejoin: a connector also near the route's end)"
+  },
+  {
+   "seed": 206,
+   "fuzz_version": 3,
+   "status": "regression",
+   "found": "2026-12-03",
+   "note": "goal reached 3.8 m from the goal after a takeover beside the route's end (no connector near the end); fixed 2026-12-03 ~12:35 (mission._rejoin: a connector also near the route's end)"
+  },
+  {
+   "seed": 558,
+   "fuzz_version": 3,
+   "status": "regression",
+   "found": "2026-12-03",
+   "note": "HELD -> FOLLOWING 3.1 m off the route without a connector: a checker false positive (it read the tick's cross_track_m, computed before mission._rejoin moved the progress to the route point 1.1 m from the robot); checker fixed 2026-12-03 (distance to the route point at the progress after the tick); kept as a rejoin regression"
+  },
+  {
+   "seed": 299,
+   "fuzz_version": 3,
+   "status": "regression",
+   "found": "2026-12-03",
+   "note": "'re-routed without edge N again' after a new goal: a checker false positive (a new goal starts a mission with no excluded edge; the checker kept the re-routed edges across goals); checker fixed 2026-12-03 (reset at every goal)"
+  },
+  {
+   "seed": 217,
+   "fuzz_version": 2,
+   "status": "regression",
+   "found": "2026-12-03",
+   "note": "route out and back along the same path (via a dead-end waypoint): after a detour the progress jumped 10 m onto the way back (RouteTracker took the nearest stretch by a few cm; fixed 2026-12-03: the stretch nearest the progress wins among those within track_tie_m), and the rejoin check flagged a localization resume 3.6 m off the route with the robot standing still (the offset was the controller stand-in's, cutting the out-and-back: checker now only when the robot moved > 1 m during the wait)"
+  }
+ ],
+ "known_issues": [
+  {
+   "kind": "crash",
+   "match": "zero-size array",
+   "status": "fixed",
+   "found": "2026-12-03",
+   "note": "mission._narrow_blocked: min() of the narrow poses in [s, s + block_check_m] while Route.narrow_at (its guard) looks 0.13 m further: ValueError, the route manager's execute callback dies (sim campaign1: 6 of 12 runs). Forwarded to the nav agent 2026-12-03. FIXED in mission.py 2026-12-03 ~11:54 (re-checked 12:40)."
+  },
+  {
+   "kind": "reroute",
+   "match": "again",
+   "status": "fixed",
+   "found": "2026-12-03",
+   "note": "the same edge 're-routed without' two or three times (robot stuck on the back leg along the excluded edge): each re-route spends one of max_reroutes for nothing (v2 seed 108; sim campaign2 seeds 121, 125) FIXED in mission.py 2026-12-03 ~11:54 (re-checked 12:40)."
+  },
+  {
+   "kind": "reroute",
+   "match": "without a graph edge",
+   "status": "fixed",
+   "found": "2026-12-03",
+   "note": "'no alternative (edge None, N re-routes)': the blocked / stuck point lies on the route's 'approach' or a connector segment (no graph edge): no re-route is tried at all (v3 seed 3; sim runs 105, 116) FIXED in mission.py 2026-12-03 ~11:54 (re-checked 12:40)."
+  },
+  {
+   "kind": "goal",
+   "match": "SUCCEEDED with the robot",
+   "status": "fixed",
+   "found": "2026-12-03",
+   "note": "a takeover leaves the robot 3-4 m beside the END of the route; on the resume mission._rejoin adds no connector near the end (r.length - s_join <= goal_tolerance) and the goal check (projected progress) ends SUCCEEDED 'goal reached' with the robot 3.4-3.8 m from the goal (v3 seeds 144, 206) FIXED in mission.py 2026-12-03 ~12:35 (rejoin connector also near the route's end; seeds pass)."
+  },
+  {
+   "kind": "rejoin",
+   "match": "no connector",
+   "status": "fixed",
+   "found": "2026-12-03",
+   "note": "resumes that continue with the robot > 3 m off the route without a connector: near the route's end (see goal) and v3 seed 558 (HELD -> FOLLOWING, 3.1 m; to check: the rejoin's own distance uses the route points from progress - rejoin_back_m on, the tracker's cross-track a window around the progress) FIXED 2026-12-03: the route-end case in mission.py ~12:35; seed 558 was the checker reading the pre-rejoin cross-track (checker fixed)."
+  },
+  {
+   "kind": "reroute",
+   "match": "without the operator's acceptance",
+   "status": "fixed",
+   "found": "2026-12-03",
+   "note": "a blocked 104 m route silently re-routed into 1074-1087 m (sim campaign2 seed 129): FIXED 2026-12-03: a re-route longer than max(reroute_max_factor x the remaining, the remaining + reroute_max_extra_m) (3x / +150 m) waits BLOCKED (no_alternative long_reroute, GUI «Rodeo muy largo (X m): ¿aceptar?»); invariant in mission_fuzz.py, exercised by test_mission_properties.test_long_reroute_confirmation (tight limit)"
+  }
+ ]
+}

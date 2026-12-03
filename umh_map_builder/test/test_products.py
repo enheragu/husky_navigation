@@ -1,0 +1,233 @@
+"""Tests of the map products (elevation, traversability, surface, path graph, routing, exports) on synthetic scenes
+(stdlib unittest; Python 3.8 venv and 3.12 RoboStack; numpy, scipy, PyYAML, Pillow).
+
+  python -m unittest discover -s umh_map_builder/test -p 'test_products.py'      (~30 s)
+"""
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "src"))
+sys.path.insert(0, os.path.join(HERE, "..", "..", "map_session_logger", "src"))
+sys.path.insert(0, HERE)
+
+from umh_map_builder import elevation as E  # noqa: E402
+from umh_map_builder import pathgraph as PG  # noqa: E402
+from umh_map_builder import products as PR  # noqa: E402
+from umh_map_builder import routing as RT  # noqa: E402
+from umh_map_builder import traversability as T  # noqa: E402
+from umh_map_builder.geodesy import EnuFrame  # noqa: E402
+import terrain_scenes as S  # noqa: E402
+
+RES = 0.2
+
+
+def run_scene(pts, poses, eparams=None, tparams=None, hints=True):
+    xyz, kw = PR.elevation_inputs(pts)
+    grid = E.GridSpec.covering(xyz[:, :2].min(0) - 1, xyz[:, :2].max(0) + 1, RES)
+    driven = {}
+    hs, hc = np.zeros(grid.shape), np.zeros(grid.shape)
+    for nm, P in poses.items():
+        driven[nm] = T.sweep_footprint(P[:, :3], grid, 0.99, 0.67)
+        _, hz = T.sweep_footprint(P[:, :3], grid, 0.99, 0.67, margin=0.1, values=P[:, 3] - S.BASE_H)
+        ok = np.isfinite(hz)
+        hs[ok] += hz[ok]
+        hc[ok] += 1
+    hint = np.where(hc > 0, hs / np.maximum(hc, 1), np.nan) if hints else None
+    el = E.elevation_layers(xyz, grid, eparams, ground_hint=hint, **kw)
+    el.pop("hint_shift_m", None)
+    drv = np.any(np.stack(list(driven.values())), 0)
+    tr = T.classify(el, RES, tparams, driven=drv)
+    L = dict(el)
+    L.update(tr)
+    L["clearance_m"] = T.clearance(tr["cls"] == T.LETHAL, RES)
+    return grid, L, driven
+
+
+def at(grid, a, x, y):
+    i, j, _ = grid.index(np.array([[x, y]]))
+    return a[j[0], i[0]]
+
+
+class CampusSceneTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.pts, cls.poses = S.campus_scene()
+        cls.grid, cls.L, cls.driven = run_scene(cls.pts, cls.poses)
+
+    def cls_at(self, x, y):
+        return int(at(self.grid, self.L["cls"], x, y))
+
+    def reasons_at(self, x, y):
+        return int(at(self.grid, self.L["reasons"], x, y))
+
+    def test_driven_cells_traversable(self):
+        drv = np.any(np.stack(list(self.driven.values())), 0)
+        c = self.L["cls"][drv]
+        self.assertGreater(drv.sum(), 800)
+        self.assertLess(np.mean((c == T.LETHAL) | (c == T.UNKNOWN)), 0.01)
+
+    def test_ground_height(self):
+        self.assertAlmostEqual(float(at(self.grid, self.L["ground_z"], 10, 15)), 0.0, delta=0.03)
+        self.assertAlmostEqual(float(at(self.grid, self.L["ground_z"], 10, 8)), 0.12, delta=0.05)
+
+    def test_curb_blocked(self):
+        for x in (5.1, 12.3, 25.7):
+            r = [self.reasons_at(x, y) for y in (12.9, 13.1)]
+            self.assertTrue(any(v & T.R_STEP for v in r), "curb at x=%.1f not a step: %s" % (x, r))
+            self.assertEqual(self.cls_at(x, 13.1 if r[1] & T.R_STEP else 12.9), T.LETHAL)
+        self.assertIn(self.cls_at(5.1, 14.5), (T.FREE, T.COSTLY))
+
+    def test_wall_blocked_lintel_not(self):
+        self.assertEqual(self.cls_at(5.1, 17.1), T.LETHAL)
+        self.assertTrue(self.reasons_at(5.1, 17.1) & T.R_OBSTACLE)
+        self.assertIn(self.cls_at(20.1, 17.1), (T.FREE, T.COSTLY))       # door opening under the lintel
+        ov = float(at(self.grid, self.L["overhang_h"], 20.1, 17.1))
+        self.assertAlmostEqual(ov, 2.1, delta=0.2)
+
+    def test_tree_trunk_and_canopy(self):
+        self.assertEqual(self.cls_at(30.0, 10.5), T.LETHAL)
+        self.assertTrue(self.reasons_at(30.0, 10.5) & T.R_OBSTACLE)
+        # corridor under the canopy: overhang, not an obstacle
+        self.assertIn(self.cls_at(30.1, 13.9), (T.FREE, T.COSTLY))
+        self.assertGreater(float(at(self.grid, self.L["overhang_h"], 30.1, 13.9)), 2.3)
+        self.assertFalse(self.reasons_at(30.1, 13.9) & T.R_OBSTACLE)
+
+    def test_bench_blocked(self):
+        self.assertEqual(self.cls_at(8.0, 16.45), T.LETHAL)
+
+    def test_grass_not_free(self):
+        self.assertEqual(int(at(self.grid, self.L["surface"], 10.1, 15.1)), T.SURF_PAVED)
+        for x, y in ((10.1, 8.1), (5.1, 25.1), (35.1, 25.1)):
+            self.assertNotEqual(int(at(self.grid, self.L["surface"], x, y)), T.SURF_PAVED)
+            self.assertNotEqual(self.cls_at(x, y), T.FREE)
+        # the undriven paved arm end is paved (grown from the driven part)
+        self.assertEqual(int(at(self.grid, self.L["surface"], 20.1, 28.1)), T.SURF_PAVED)
+
+    def test_graph_and_route(self):
+        G = PG.build_graph(self.grid, self.L, self.driven, self.poses, {}, log=lambda m: None)
+        J = [n for n in G["nodes"] if n["kind"] == "junction"]
+        self.assertTrue(J)
+        dj = min(np.hypot(n["x"] - 20, n["y"] - 15) for n in J)
+        self.assertLess(dj, 2.0)
+        self.assertGreaterEqual(len(G["edges"]), 3)
+        arm = [e for e in G["edges"] if np.mean(e["points"][:, 1]) > 20]
+        self.assertTrue(arm)
+        self.assertFalse(arm[0]["driven"])              # half driven only -> inferred extension
+        main = [e for e in G["edges"] if np.mean(np.abs(e["points"][:, 1] - 15)) < 1.0]
+        self.assertTrue(main and all(e["driven"] for e in main))
+        for e in main:
+            self.assertGreater(e["width_median_m"], 2.5)
+            self.assertLess(e["width_median_m"], 4.3)
+        rp = RT.RoutePlanner(G)
+        r = rp.route([2.0, 15.0], [20.0, 27.0])
+        self.assertAlmostEqual(r["length_m"], 30.0, delta=4.0)
+        self.assertGreater(r["inferred_length_m"], 1.0)
+        self.assertGreater(np.min(r["corridor_width_m"]), 0.9)
+        d = RT.path_to_dict(r)
+        self.assertEqual(d["header"]["frame_id"], "map")
+        self.assertEqual(len(d["poses"]), len(d["corridor_width_m"]))
+        q = d["poses"][len(d["poses"]) // 4]["orientation"]
+        self.assertAlmostEqual(q["z"] ** 2 + q["w"] ** 2, 1.0, places=4)
+        # exports
+        tmp = tempfile.mkdtemp()
+        try:
+            enu = EnuFrame(38.27674, -0.69018, 143.0)
+            meta = {"map_version": "test", "georef": enu.as_dict(), "sessions": list(self.driven)}
+            PG.write_geojson(os.path.join(tmp, "g.geojson"), G, enu, meta)
+            PG.write_yaml(os.path.join(tmp, "g.yaml"), G, meta)
+            with open(os.path.join(tmp, "g.geojson")) as f:
+                gj = json.load(f)
+            self.assertEqual(gj["type"], "FeatureCollection")
+            lines = [f for f in gj["features"] if f["geometry"]["type"] == "LineString"]
+            self.assertEqual(len(lines), len(G["edges"]))
+            lon, lat = lines[0]["geometry"]["coordinates"][0]
+            self.assertAlmostEqual(lat, 38.27674, delta=0.001)
+            self.assertAlmostEqual(lon, -0.69018, delta=0.001)
+            G2 = PG.load_yaml(os.path.join(tmp, "g.yaml"))
+            r2 = RT.RoutePlanner(G2).route([2.0, 15.0], [20.0, 27.0])
+            self.assertAlmostEqual(r2["length_m"], r["length_m"], delta=0.5)
+            PR.write_costmap(tmp, self.grid, self.L["cost"])
+            from PIL import Image
+            img = np.array(Image.open(os.path.join(tmp, "global_costmap.png")))
+            self.assertEqual(img.shape, self.grid.shape)
+            self.assertTrue(set(np.unique(img)).issubset(set(range(100)) | {100, 255}))
+            self.assertEqual(img[-1 - 0, 0], np.flipud(self.L["cost"])[-1, 0])
+            tri = np.array(Image.open(os.path.join(tmp, "global_occupancy.png")))
+            self.assertTrue(set(np.unique(tri)).issubset({0, 205, 254}))
+        finally:
+            shutil.rmtree(tmp)
+
+
+class RampTest(unittest.TestCase):
+    def test_ramps(self):
+        for ang, lethal in ((8.0, False), (20.0, True)):
+            pts, poses = S.ramp_scene(ang)
+            grid, L, _ = run_scene(pts, {"s": poses})
+            sl = float(at(grid, L["slope_deg"], 11.5, 3.0))
+            self.assertAlmostEqual(sl, ang, delta=2.0)
+            c = int(at(grid, L["cls"], 11.5, 3.0))
+            r = int(at(grid, L["reasons"], 11.5, 3.0))
+            if lethal:
+                self.assertEqual(c, T.LETHAL)
+                self.assertTrue(r & T.R_SLOPE)
+            else:
+                self.assertIn(c, (T.FREE, T.COSTLY))
+
+
+class MirrorFloorTest(unittest.TestCase):
+    def test_ground_traced_from_footprint(self):
+        pts, poses = S.mirror_scene()
+        grid, L, driven = run_scene(pts, {"s": poses})
+        for x in (3.0, 10.0, 17.0):
+            for y in (0.7, 1.5, 2.3):
+                self.assertAlmostEqual(float(at(grid, L["ground_z"], x, y)), 0.0, delta=0.05)
+        c = L["cls"][driven["s"]]
+        self.assertLess(np.mean(c == T.LETHAL), 0.02)
+        # without the footprint hint the mirror images win (documents why the hint exists)
+        grid2, L2, _ = run_scene(pts, {"s": poses}, hints=False)
+        self.assertLess(float(np.nanmedian(L2["ground_z"][driven["s"]])), -0.5)
+
+
+class GeometryTest(unittest.TestCase):
+    def test_footprint_area(self):
+        g = E.GridSpec(-5, -5, 0.1, 100, 100)
+        m = T.sweep_footprint(np.array([[0.0, 0.0, 0.3]]), g, 0.99, 0.67)
+        self.assertAlmostEqual(m.sum() * 0.01, 0.99 * 0.67, delta=0.05)
+        P = T.densify_poses(np.array([0.0, 2.0]), np.array([0.0, 0.0]), np.array([0.0, 0.0]), step=0.1,
+                            z=np.array([1.0, 1.2]))
+        self.assertEqual(P.shape[1], 4)
+        self.assertAlmostEqual(P[-1, 3], 1.2)
+        m2 = T.sweep_footprint(P[:, :3], g, 0.99, 0.67)
+        self.assertAlmostEqual(m2.sum() * 0.01, (2.0 + 0.99) * 0.67, delta=0.25)   # 0.1 m cells
+
+    def test_grid_crop(self):
+        g = E.GridSpec.covering((-1.03, 2.0), (3.0, 4.01), 0.2)
+        self.assertAlmostEqual(g.x0, -1.2)
+        sub = E.GridSpec(0.0, 2.4, 0.2, 5, 5)
+        a = np.arange(g.nx * g.ny, dtype=float).reshape(g.shape)
+        c = sub.crop_from(g, a, np.nan)
+        di, dj = sub.offset_of(g)
+        self.assertEqual(c[0, 0], a[dj, di])
+
+    def test_thin_and_graph(self):
+        m = np.zeros((60, 80), bool)
+        m[25:35, 5:75] = True
+        m[35:58, 35:45] = True
+        sk = PG.thin(m)
+        nodes, edges = PG.skeleton_graph(sk)
+        deg = {}
+        for u, v, _ in edges:
+            deg[u] = deg.get(u, 0) + 1
+            deg[v] = deg.get(v, 0) + 1
+        self.assertEqual(sum(1 for d in deg.values() if d == 3), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

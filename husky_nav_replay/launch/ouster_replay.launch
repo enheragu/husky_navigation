@@ -1,0 +1,13 @@
+<launch>
+  <!-- DEV ONLY: /ouster/{lidar,imu}_packets -> /ouster/points + /ouster/imu, like ouster_ros 0.5.2 OusterCloud. -->
+  <arg name="metadata" doc="ouster_metadata.json of the bag folder"/>
+  <arg name="backend" default="sdk" doc="sdk (ouster-sdk ScanBatcher) or numpy (port of ouster_ros 0.5.2)"/>
+  <arg name="lidar_queue" default="20000" doc="packets buffered while the node is busy (640/s, ~25 kB each)"/>
+  <group ns="ouster">
+    <node pkg="husky_nav_replay" type="ouster_replay_node" name="os_cloud_node" output="screen" required="true">
+      <param name="metadata" value="$(arg metadata)"/>
+      <param name="backend" value="$(arg backend)"/>
+      <param name="lidar_queue" value="$(arg lidar_queue)"/>
+    </node>
+  </group>
+</launch>

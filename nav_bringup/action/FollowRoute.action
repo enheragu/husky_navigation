@@ -1,0 +1,33 @@
+# Drive a route on the path graph of the current map version (nav_bringup route_manager).
+# Exactly one route form is used, in this order: route_geojson, waypoints_lat/lon, waypoints_map, edge_ids.
+# Routes are always re-snapped to the CURRENT map version (map coordinates move by a few metres between versions).
+string route_geojson          # GeoJSON (RFC 7946, [lon, lat]): LineString = follow this line; Point features (property
+                              # "order") / MultiPoint = waypoints in order
+float64[] waypoints_lat       # waypoints (WGS84), the last one is the goal
+float64[] waypoints_lon
+geometry_msgs/Point[] waypoints_map   # waypoints in the map frame of the current version
+string map_version            # version the edge ids refer to ('' = current)
+int32[] edge_ids              # path-graph edge sequence (node-connected) of map_version
+bool allow_inferred           # allow not-yet-driven (inferred) edges
+float32 max_speed             # m/s, 0 = configured default (never above it)
+bool start_from_robot         # route from the robot to the first waypoint (true is the normal use)
+---
+uint8 SUCCEEDED=0
+uint8 FAILED=1
+uint8 CANCELED=2
+uint8 REFUSED=3
+uint8 outcome
+string message
+float32 distance_travelled_m
+float32 duration_s
+string route_geojson          # the last planned route
+---
+string state                  # IDLE WAIT_LOCALIZATION FOLLOWING DETOUR BLOCKED PAUSED OVERRIDE STOPPED_LOCALIZATION ...
+string message
+float32 progress_m
+float32 remaining_m
+float32 length_m
+float32 speed_limit
+float32 cross_track_m
+int32 current_edge
+string localization_status

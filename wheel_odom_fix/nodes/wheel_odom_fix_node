@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""/joint_states wheel VELOCITIES + /imu/data (UM7) -> /odometry/wheel_fixed (nav_msgs/Odometry, odom -> base_link).
+
+Replaces /husky_velocity_controller/odom while the left encoder POSITION fault is active (see docs/wheel_odom_fix.md).
+No TF by default (robot_localization owns odom -> base_link). All private parameters are the fields of
+wheel_odom_fix.core.Config (config/wheel_odom_fix.yaml) plus:
+  ~odom_frame ("odom"), ~base_frame ("base_link"), ~publish_tf (false),
+  ~joint_topic ("joint_states"), ~imu_topic ("imu/data"), ~odom_topic ("odometry/wheel_fixed")
+Stale input handling: no /joint_states for joint_timeout -> nothing is published (warning); IMU older than
+imu_timeout -> heading from the wheel speed difference, yaw/yaw-rate covariances inflated (warning).
+"""
+import math
+import threading
+
+import rospy
+import tf2_ros
+from geometry_msgs.msg import TransformStamped
+from nav_msgs.msg import Odometry
+from sensor_msgs.msg import Imu, JointState
+
+from wheel_odom_fix.core import Config, WheelOdomFix
+
+BIG = 1e6  # variance of the components this odometry does not measure
+
+
+def stamp_s(h):
+    """Header stamp in s; an unstamped message (stamp 0) gets the current ROS time."""
+    t = h.stamp.to_sec()
+    return t if t > 0 else rospy.get_time()
+
+
+class Node(object):
+    def __init__(self):
+        cfg = Config()
+        for k in list(vars(cfg)):
+            if rospy.has_param("~" + k):
+                v = rospy.get_param("~" + k)
+                setattr(cfg, k, tuple(v) if isinstance(v, list) else v)
+        Config(**vars(cfg))  # validation
+        self.cfg = cfg
+        self.core = WheelOdomFix(cfg)
+        self.odom_frame = rospy.get_param("~odom_frame", "odom")
+        self.base_frame = rospy.get_param("~base_frame", "base_link")
+        self.tf = tf2_ros.TransformBroadcaster() if rospy.get_param("~publish_tf", False) else None
+        self.pub = rospy.Publisher(rospy.get_param("~odom_topic", "odometry/wheel_fixed"), Odometry, queue_size=20)
+        self.lock = threading.Lock()
+        self.last_joint_time = None
+        self.t_node_start = rospy.get_time()
+        self.last_status = None
+        rospy.Subscriber(rospy.get_param("~imu_topic", "imu/data"), Imu, self.on_imu, queue_size=50, tcp_nodelay=True)
+        rospy.Subscriber(rospy.get_param("~joint_topic", "joint_states"), JointState, self.on_joints, queue_size=50,
+                         tcp_nodelay=True)
+        rospy.Timer(rospy.Duration(1.0), self.watchdog)
+        rospy.loginfo("wheel_odom_fix: yaw_source %s, wheel_radius %.4f, speed_scale %.3f, gyro_scale %.3f",
+                      cfg.yaw_source, cfg.wheel_radius, cfg.speed_scale, cfg.gyro_scale)
+
+    def on_imu(self, m):
+        q = (m.orientation.x, m.orientation.y, m.orientation.z, m.orientation.w)
+        if m.orientation_covariance[0] < 0:  # orientation not provided
+            q = None
+        with self.lock:
+            self.core.on_imu(stamp_s(m.header), m.angular_velocity.z, q)
+
+    def on_joints(self, m):
+        if not m.velocity:
+            return
+        with self.lock:
+            st = self.core.on_joints(stamp_s(m.header), m.name, m.velocity)
+        if st is None:
+            return
+        self.last_joint_time = rospy.get_time()
+        if st.status != self.last_status:
+            (rospy.logwarn if st.status != "ok" else rospy.loginfo)("wheel_odom_fix: status %s", st.status)
+            self.last_status = st.status
+        o = Odometry()
+        o.header.stamp = m.header.stamp
+        o.header.frame_id = self.odom_frame
+        o.child_frame_id = self.base_frame
+        o.pose.pose.position.x, o.pose.pose.position.y = st.x, st.y
+        o.pose.pose.orientation.z, o.pose.pose.orientation.w = math.sin(st.yaw / 2), math.cos(st.yaw / 2)
+        pc = [0.0] * 36
+        pc[0] = pc[7] = st.xy_var
+        pc[14] = pc[21] = pc[28] = BIG
+        pc[35] = st.yaw_var
+        o.pose.covariance = pc
+        o.twist.twist.linear.x = st.v
+        o.twist.twist.angular.z = st.wz
+        tc = [0.0] * 36
+        tc[0] = st.v_var
+        tc[7] = 1e-3  # skid-steer lateral slip, small but not zero
+        tc[14] = tc[21] = tc[28] = BIG
+        tc[35] = st.wz_var
+        o.twist.covariance = tc
+        self.pub.publish(o)
+        if self.tf is not None:
+            t = TransformStamped()
+            t.header = o.header
+            t.child_frame_id = self.base_frame
+            t.transform.translation.x, t.transform.translation.y = st.x, st.y
+            t.transform.rotation = o.pose.pose.orientation
+            self.tf.sendTransform(t)
+
+    def watchdog(self, _evt):
+        now = rospy.get_time()
+        if self.t_node_start == 0.0:  # sim time: /clock had not started yet when the node came up
+            self.t_node_start = now
+            return
+        ref = self.last_joint_time if self.last_joint_time is not None else self.t_node_start
+        if now - ref > self.cfg.joint_timeout:
+            rospy.logwarn_throttle(10.0, "wheel_odom_fix: no usable /joint_states for %.1f s, not publishing",
+                                   now - ref)
+
+
+if __name__ == "__main__":
+    rospy.init_node("wheel_odom_fix")
+    Node()
+    rospy.spin()

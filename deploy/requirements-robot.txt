@@ -1,0 +1,9 @@
+# Python packages of the robot stack that Ubuntu 20.04 / ROS Noetic do not provide. deploy/install_robot.sh installs
+# them with pip --target <nav_ws>/pydeps --no-deps from the wheels that deploy/push_to_robot.sh copies (no network on
+# the robot, system python untouched). All are cp38 manylinux2014 wheels whose extensions were built against
+# numpy <= 1.17.3, so they run with Ubuntu 20.04's python3-numpy 1.17.4; tested on py3.8 with numpy 1.17.4,
+# PyYAML 5.3.1, Pillow 7.0.0, matplotlib 3.1.2 (the Ubuntu 20.04 versions). Runtime dependencies: numpy only (kiss-icp's
+# declared ones are for its CLI pipeline, gtsam's pyparsing only for gtsam.utils.plot); hence --no-deps.
+kiss-icp==1.3.0   # C++ ICP core (kiss_icp.pybind): lidar_localization, umh_map_builder
+gtsam==4.2        # pose graph of the map builder (umh_map_build.py build / add only)
+scipy==1.8.1      # cKDTree, ndimage (apt python3-scipy 1.3.3 untested); newest scipy whose cp38 wheel accepts numpy 1.17

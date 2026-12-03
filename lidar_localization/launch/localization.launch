@@ -1,0 +1,29 @@
+<launch>
+  <!-- lidar_localization: map -> odom from FAST-LIO (/Odometry, /cloud_registered) + scan-to-map registration in the
+       prior UMH map, status for the planner. Needs FAST-LIO (launch/fastlio.launch) and the robot's EKF publishing
+       odom -> base_link (robot_localization ekf_se_odom); it must be the only map -> odom publisher. -->
+  <arg name="map_root" default="/media/administrator/data/maps/umh"/>
+  <arg name="map_version" default="LATEST"/>
+  <arg name="place_db" default="" doc="empty: MAP_ROOT/cache/lidar_localization/VERSION_placedb.npz (built if missing)"/>
+  <arg name="config" default="$(find lidar_localization)/config/localization.yaml"/>
+  <arg name="restart_fastlio" default="true"/>
+  <arg name="icp_threads" default="2"/>
+  <arg name="imu_topic" default="/ouster/imu" doc="the IMU FAST-LIO uses (gaps are a failure condition)"/>
+  <arg name="transform_tolerance" default="0.1" doc="s map -> odom is future-dated; 0.3-0.5 for navigation (TEB)"/>
+  <node pkg="lidar_localization" type="lidar_localization_node" name="lidar_localization" output="screen" respawn="true">
+    <rosparam command="load" file="$(arg config)"/>
+    <param name="map_root" value="$(arg map_root)"/>
+    <param name="map_version" value="$(arg map_version)"/>
+    <param name="place_db" value="$(arg place_db)"/>
+    <param name="restart_fastlio" value="$(arg restart_fastlio)"/>
+    <param name="icp_threads" value="$(arg icp_threads)"/>
+    <param name="imu_topic" value="$(arg imu_topic)"/>
+    <param name="transform_tolerance" value="$(arg transform_tolerance)"/>
+    <remap from="~status" to="/localization/status"/>
+    <remap from="~pose" to="/localization/pose"/>
+    <remap from="~odometry" to="/localization/odometry"/>
+    <remap from="~events" to="/localization/events"/>
+    <remap from="~relocalize" to="/localization/relocalize"/>
+    <env name="OMP_NUM_THREADS" value="1"/>
+  </node>
+</launch>

@@ -1,0 +1,324 @@
+#!/usr/bin/env python3
+"""map_session_logger node (ROS1, rospy; Python 3.8 and 3.12): records one map session per run.
+
+Subscribes FAST-LIO /Odometry (pose of the FAST-LIO body frame = os_imu in camera_init) and a deskewed scan:
+  scan_source fastlio_body  : /cloud_registered_body (body frame; needs scan_bodyframe_pub_en: true)
+  scan_source fastlio_world : /cloud_registered (camera_init frame) moved to the body frame with the pose
+                              (with dense_publish_en: false FAST-LIO publishes it already voxel-downsampled)
+  scan_source ouster_raw    : /ouster/points (os_sensor, per-point t) deskewed here with the odometry (keeps
+                              reflectivity; the scan frame is then os_sensor)    [default]
+plus /gnss/fix, /ouster/imu (gravity) and optionally /odometry/wheel_fixed and /ouster/metadata.
+Publishes ~status (std_msgs/String JSON, 1 Hz: recording, session, keyframes, path_m, sessions closed in this run).
+All algorithms live in the map_session_logger Python package (SessionRecorder); this file is only the ROS glue.
+"""
+import json
+import os
+import shutil
+import threading
+
+import numpy as np
+import rospy
+from nav_msgs.msg import Odometry
+from sensor_msgs.msg import Imu, NavSatFix, PointCloud2
+from std_msgs.msg import String
+
+from map_session_logger import __version__
+from map_session_logger.geometry import (Trajectory, deskew_points, inv, is_odometry_restart, pose_matrix, quat_to_rot,
+                                         transform)
+from map_session_logger.keyframes import GnssFix, TimeBuffer
+from map_session_logger.offline import organised_cloud
+from map_session_logger.surface import deskew_columns
+from map_session_logger.pointcloud2 import cloud_to_arrays, max_point_time, timed_points, xyz_of
+from map_session_logger.recorder import SessionRecorder
+from map_session_logger.sensor import ouster_metadata_digest, tq_list, tq_matrix
+
+
+def stamp_of(msg):
+    return msg.header.stamp.to_sec()
+
+
+def odom_matrix(msg):
+    p, q = msg.pose.pose.position, msg.pose.pose.orientation
+    return pose_matrix(np.array([p.x, p.y, p.z]), np.array([q.x, q.y, q.z, q.w]))
+
+
+class LoggerNode(object):
+    def __init__(self):
+        gp = rospy.get_param
+        self.source = gp("~scan_source", "ouster_raw")
+        if self.source not in ("fastlio_body", "fastlio_world", "ouster_raw"):
+            raise ValueError("~scan_source must be fastlio_body, fastlio_world or ouster_raw")
+        self.out_root = os.path.expanduser(gp("~out_root", "/media/administrator/data/map_sessions"))
+        self.min_free_gb = float(gp("~min_free_gb", 2.0))
+        self.time_offset = float(gp("~odom_time_offset", 0.0))
+        self.fields = {"intensity": gp("~intensity_field", "intensity"), "reflectivity": gp("~reflectivity_field", "reflectivity")}
+        base = gp("~base_frame", "base_link")
+        body = gp("~body_frame", "os_imu")            # FAST-LIO body frame (its IMU) as named in tf
+        sensor = gp("~sensor_frame", "os_sensor")
+        gnss_frame = gp("~gnss_frame", "gps_link")
+        self.scan_frame = sensor if self.source == "ouster_raw" else body
+        # FAST-LIO extrinsic: sensor pose in the body frame (extrinsic_T/R of the FAST-LIO config)
+        self.T_body_sensor = tq_matrix(gp("~T_body_sensor", [-0.006253, 0.011775, -0.007645, 0, 0, 0, 1]))
+        extr = self._extrinsics(base, gnss_frame, gp("~T_base_scan", None), gp("~gnss_antenna_in_base", None))
+        os.makedirs(self.out_root, exist_ok=True)
+        meta = {"robot": gp("~robot", "husky_a200"),
+                "source": {"kind": "live", "node": rospy.get_name(), "scan_source": self.source,
+                           "odom_topic": gp("~odom_topic", "/Odometry"), "odom_time_offset_s": self.time_offset,
+                           "trajectory": {"name": "fast_lio", "kind": "ros_odometry", "time_offset_s": self.time_offset}},
+                "sensor": {"lidar": None, "imu_topic": gp("~imu_topic", "/ouster/imu"), "gnss_topic": gp("~gnss_topic", "/gnss/fix")},
+                "frames": {"odom": "camera_init", "scan": self.scan_frame, "base": base},
+                "extrinsics": extr,
+                "software": {"package": "map_session_logger", "version": __version__, "git": gp("~software_git", "unknown")}}
+        self.rec_cfg = gp("~recorder", {})
+        # fine-map zones (recorder `fine`): zones.yaml of the map version (map frame), tested with TF map -> scan
+        # frame (lidar_localization's map -> odom); keyframes under a ceiling are zones by themselves
+        self.zone_test = None
+        zf = gp("~fine_zones_file", "")
+        if zf and (self.rec_cfg.get("fine") or {}).get("enable"):
+            self.zone_test = self._zone_test(zf, gp("~map_frame", "map"))
+        self.rec = SessionRecorder(self.out_root, meta, self.rec_cfg, log=rospy.loginfo, zone_test=self.zone_test)
+        self.last_odom_T = None            # raw /Odometry pose: a FAST-LIO restart starts a new session
+        self.lock = threading.Lock()
+        self.odom = TimeBuffer(10.0)       # stamp -> T_odom_scan
+        self.pending_cloud = None
+        self.R_scan_imu = None
+        self.imu_frame_param = gp("~imu_frame_rotation", None)
+        self.last_stamp = None
+        self.disabled = False
+        rospy.Subscriber(meta["source"]["odom_topic"], Odometry, self.on_odom, queue_size=50)
+        topic = {"fastlio_body": gp("~cloud_body_topic", "/cloud_registered_body"),
+                 "fastlio_world": gp("~cloud_world_topic", "/cloud_registered"),
+                 "ouster_raw": gp("~points_topic", "/ouster/points")}[self.source]
+        rospy.Subscriber(topic, PointCloud2, self.on_cloud, queue_size=3, buff_size=1 << 25)
+        rospy.Subscriber(meta["sensor"]["gnss_topic"], NavSatFix, self.on_gnss, queue_size=20)
+        rospy.Subscriber(meta["sensor"]["imu_topic"], Imu, self.on_imu, queue_size=400)
+        rospy.Subscriber(gp("~wheel_topic", "/odometry/wheel_fixed"), Odometry, self.on_wheel, queue_size=50)
+        rospy.Subscriber(gp("~metadata_topic", "/ouster/metadata"), String, self.on_metadata, queue_size=1)
+        self.pub_status = rospy.Publisher("~status", String, queue_size=2)
+        self.closed = []                    # sessions closed by this run (FAST-LIO restarts)
+        rospy.Timer(rospy.Duration(1.0), self.on_timer)
+        rospy.on_shutdown(self.close)
+        rospy.loginfo("map_session_logger %s: scan_source=%s cloud=%s out_root=%s", __version__, self.source, topic, self.out_root)
+
+    # ----------------------------------------------------------------- setup helpers
+    def _zone_test(self, path, map_frame):
+        from map_session_logger.zones import ZoneSet
+        try:
+            import tf2_ros
+            zones = ZoneSet.load(path)
+        except Exception as e:  # missing file / tf: no zones (the ceiling detector still works)
+            rospy.logwarn("map_session_logger: fine zones disabled (%s)", e)
+            return None
+        buf = tf2_ros.Buffer(cache_time=rospy.Duration(30.0))
+        self._zone_tf = (buf, tf2_ros.TransformListener(buf))
+        frame = self.scan_frame
+
+        def test(stamp, _T_odom):
+            for t in (rospy.Time.from_sec(stamp), rospy.Time(0)):
+                try:
+                    tr = buf.lookup_transform(map_frame, frame, t, rospy.Duration(0.05)).transform.translation
+                    return bool(zones.contains([[tr.x, tr.y]])[0])
+                except Exception:
+                    continue
+            return False
+        rospy.loginfo("map_session_logger: %d fine-map zones from %s (%s frame)", len(zones), path, map_frame)
+        return test
+
+    def _extrinsics(self, base, gnss_frame, T_param, ant_param):
+        out = {"source": "parameters"}
+        try:
+            import tf2_ros
+            buf = tf2_ros.Buffer()
+            tf2_ros.TransformListener(buf)
+
+            def lookup(child):
+                t = buf.lookup_transform(base, child, rospy.Time(0), rospy.Duration(5.0)).transform
+                return pose_matrix(np.array([t.translation.x, t.translation.y, t.translation.z]),
+                                   np.array([t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w]))
+            T_bs = lookup(self.scan_frame)
+            out = {"T_base_scan": tq_list(T_bs), "source": "tf %s->%s" % (base, self.scan_frame)}
+            out["gnss_antenna_in_base"] = [round(float(v), 6) for v in lookup(gnss_frame)[:3, 3]]
+            out["source"] += ", %s->%s" % (base, gnss_frame)
+        except Exception as e:  # tf not available: parameters
+            rospy.logwarn("map_session_logger: tf lookup failed (%s), using parameters", e)
+        if "T_base_scan" not in out and T_param is not None:
+            out["T_base_scan"] = list(T_param)
+        if "gnss_antenna_in_base" not in out and ant_param is not None:
+            out["gnss_antenna_in_base"] = list(ant_param)
+        return out
+
+    def _disk_ok(self):
+        try:
+            free = shutil.disk_usage(self.out_root).free / 1e9
+        except OSError:
+            return True
+        if free < self.min_free_gb and not self.disabled:
+            rospy.logerr("map_session_logger: only %.1f GB free in %s, recording stopped", free, self.out_root)
+            self.disabled = True
+        return not self.disabled
+
+    def _scan_pose(self, T_odom_body):
+        return T_odom_body if self.source != "ouster_raw" else T_odom_body @ self.T_body_sensor
+
+    # ----------------------------------------------------------------- callbacks
+    def on_odom(self, msg):
+        t = stamp_of(msg) + self.time_offset
+        T_raw = odom_matrix(msg)
+        if self.last_odom_T is not None and is_odometry_restart(self.last_odom_T, T_raw):
+            self._new_session(t)
+        self.last_odom_T = T_raw
+        T = self._scan_pose(T_raw)
+        with self.lock:
+            self.odom.add(t, T)
+            self.rec.add_odom(t, T)
+            self.last_stamp = t
+            pend = self.pending_cloud
+        if pend is not None:
+            self.pending_cloud = None
+            self.on_cloud(pend, retry=True)
+
+    def on_cloud(self, msg, retry=False):
+        if self.disabled:
+            return
+        t_msg = stamp_of(msg)
+        if self.source == "ouster_raw":
+            return self._on_raw(msg, retry)
+        t = t_msg + self.time_offset
+        with self.lock:
+            hit = self.odom.nearest(t, 0.002)
+        if hit is None:
+            if not retry and (self.last_stamp is None or self.last_stamp < t):
+                self.pending_cloud = msg       # the matching odometry has not arrived yet
+            return
+        T = hit[1]
+        with self.lock:
+            reason = self.rec.wants_keyframe(t, T)
+        if reason is None or not self._disk_ok():
+            return
+        arr = cloud_to_arrays(msg, list(self.fields.values()))
+        xyz = xyz_of(arr)
+        if self.source == "fastlio_world":
+            xyz = transform(inv(T), xyz)
+        attrs = {k: arr[f].astype(np.float32) for k, f in self.fields.items() if f in arr}
+        with self.lock:
+            self.rec.add_scan(t, T, xyz, attrs, reason)
+
+    def _on_raw(self, msg, retry):
+        if "t" not in [f.name for f in msg.fields]:
+            return
+        xyz, t_rel, arr = timed_points(msg, list(self.fields.values()))
+        if len(xyz) == 0:
+            return
+        tp = stamp_of(msg) + t_rel
+        t_end = stamp_of(msg) + max_point_time(msg)   # last column, with or without returns
+        with self.lock:
+            st, Ts = list(self.odom.t), list(self.odom.v)
+        if len(st) < 2 or st[-1] < t_end:
+            if not retry and len(st) >= 1:
+                self.pending_cloud = msg
+            return
+        traj = Trajectory(np.array(st), np.array(Ts))
+        T_ref, ok = traj.interpolate(t_end)
+        if not ok[0]:
+            return
+        with self.lock:
+            reason = self.rec.wants_keyframe(t_end, T_ref[0])
+            surf = self.rec.wants_surface(t_end, T_ref[0], is_keyframe=reason is not None)
+        if surf and self._disk_ok():
+            # close-range surface stream: organised ground rows of the cloud, deskewed like the keyframes
+            g = organised_cloud(msg, stamp_of(msg))
+            if g is not None:
+                v = g["valid"]
+                t_col = np.where(v.any(axis=0), np.max(np.where(v, g["t"], -np.inf), axis=0), t_end)
+                X, okg = deskew_columns(np.where(v[..., None], g["xyz"], 0.0), t_col, traj, t_end)
+                if okg:
+                    with self.lock:
+                        self.rec.add_surface_scan(t_end, T_ref[0], X, g["rng"], g["refl"], v)
+        if reason is None or not self._disk_ok():
+            return
+        xyz, ok = deskew_points(xyz, tp, traj, t_end)
+        if not ok:
+            return
+        attrs = {k: arr[f].astype(np.float32) for k, f in self.fields.items() if f in arr}
+        with self.lock:
+            self.rec.add_scan(t_end, T_ref[0], xyz, attrs, reason)
+
+    def on_gnss(self, msg):
+        fix = GnssFix(stamp_of(msg), rospy.get_time(), int(msg.status.status), int(msg.status.service), float(msg.latitude),
+                      float(msg.longitude), float(msg.altitude), [float(v) for v in msg.position_covariance],
+                      int(msg.position_covariance_type))
+        with self.lock:
+            self.rec.add_gnss(fix)
+
+    def on_imu(self, msg):
+        if self.R_scan_imu is None:
+            self.R_scan_imu = self._imu_rotation(msg.header.frame_id)
+        a = msg.linear_acceleration
+        with self.lock:
+            self.rec.add_imu(stamp_of(msg), self.R_scan_imu @ np.array([a.x, a.y, a.z]))
+
+    def _imu_rotation(self, imu_frame):
+        if self.imu_frame_param is not None:
+            return quat_to_rot(np.array(self.imu_frame_param, dtype=float))
+        if imu_frame in ("", self.scan_frame):
+            return np.eye(3)
+        try:
+            import tf2_ros
+            buf = tf2_ros.Buffer()
+            tf2_ros.TransformListener(buf)
+            q = buf.lookup_transform(self.scan_frame, imu_frame, rospy.Time(0), rospy.Duration(3.0)).transform.rotation
+            return quat_to_rot(np.array([q.x, q.y, q.z, q.w]))
+        except Exception as e:
+            rospy.logwarn("map_session_logger: no tf %s->%s (%s); assuming aligned IMU", self.scan_frame, imu_frame, e)
+            return np.eye(3)
+
+    def on_wheel(self, msg):
+        p, q = msg.pose.pose.position, msg.pose.pose.orientation
+        yaw = float(np.arctan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z)))
+        with self.lock:
+            self.rec.add_wheel(stamp_of(msg), p.x, p.y, yaw)
+
+    def on_metadata(self, msg):
+        d = ouster_metadata_digest(msg.data)
+        with self.lock:
+            self.rec.meta.setdefault("sensor", {})["lidar"] = d
+            if self.rec.writer is not None:
+                self.rec.writer.meta.setdefault("sensor", {})["lidar"] = d
+
+    def _new_session(self, t):
+        """FAST-LIO restarted (new odometry frame): the session ends here and a new one starts, since one session has
+        one odometry frame (the builder places each session on its own)."""
+        with self.lock:
+            path = self.rec.close({"end_reason": "FAST-LIO restarted (new odometry frame)"})
+            if path:
+                self.closed.append({"session": os.path.basename(path), "path_m": round(self.rec.path_m, 1)})
+            self.rec = SessionRecorder(self.out_root, self.rec.meta, self.rec_cfg, log=rospy.loginfo,
+                                       zone_test=self.zone_test)
+            self.odom = TimeBuffer(10.0)
+            self.pending_cloud = None
+            self.last_stamp = None
+        rospy.logwarn("map_session_logger: FAST-LIO restarted at %.1f: session %s closed, a new one starts", t, path)
+
+    def on_timer(self, _evt):
+        with self.lock:
+            if self.last_stamp is not None:
+                self.rec.poll(self.last_stamp)
+            if self.rec.writer is not None:
+                self.rec.writer.maybe_sync()
+            st = self.rec.status()
+        st.update(recording=not self.disabled and self.last_stamp is not None, disabled=self.disabled,
+                  out_root=self.out_root, closed=self.closed[-5:], closed_count=len(self.closed),
+                  run_path_m=round(st["path_m"] + sum(c["path_m"] for c in self.closed), 1))
+        self.pub_status.publish(String(data=json.dumps(st)))
+
+    def close(self):
+        with self.lock:
+            p = self.rec.close()
+        if p:
+            rospy.loginfo("map_session_logger: session closed: %s", p)
+
+
+if __name__ == "__main__":
+    rospy.init_node("map_session_logger")
+    LoggerNode()
+    rospy.spin()

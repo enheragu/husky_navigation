@@ -1,0 +1,57 @@
+# umh_map_builder parameters: every key is optional (defaults in src/umh_map_builder/pipeline.py, loops.py, mapgen.py).
+graph:
+  odom_base_t: 0.02          # odometry edge sigma: base + rel * distance [m], per axis
+  odom_rel_t: 0.01
+  odom_base_r: 0.002         # [rad] + rel_r * distance + rel_r_ang * rotation
+  odom_rel_r: 0.002
+  odom_rel_r_ang: 0.05
+  jump_speed_mps: 3.0        # edges faster than this (or jump_rate_dps) are odometry glitches: sigma x jump_inflate
+  jump_rate_dps: 120.0
+  jump_inflate: 20.0
+  attitude_sigma_deg: 2.0    # gravity prior per keyframe (mean accelerometer over 1 s)
+  gnss_min_dt_s: 5.0         # GNSS fixes are time-correlated: at most one prior per 5 s (30 s when stationary)
+  gnss_still_dt_s: 30.0
+  gnss_sigma_floor_m: 1.0    # sigma = max(sqrt(NavSatFix covariance), floor) * scale; Huber kernel
+  gnss_sigma_scale: 1.0
+  gnss_huber: 1.345
+  loop_robust: cauchy
+  loop_robust_c: 1.0
+  loop_sigma_t_m: 0.08
+  loop_sigma_r_deg: 0.5
+  loop_max_residual_t_m: 1.0   # loops above these residuals after optimisation are dropped (iteratively)
+  loop_max_residual_r_deg: 3.0
+loops:
+  query_step_m: 3.0
+  prox_radius_m: 10.0
+  intra_min_path_m: 40.0
+  sc_enable: true
+  sc_threshold: 0.22
+  sc_max_dist_m: 40.0
+  src_radius_m: 25.0
+  tgt_radius_m: 35.0
+  bev_yaw_range_deg: 8.0
+  bev_max_shift_m: 10.0
+  min_overlap: 0.35
+  min_inlier_ratio: 0.6
+  max_rmse_m: 0.10
+  min_overlap_struct: 0.3
+  min_inlier_struct: 0.6
+  min_eig_t: 0.03
+map:
+  voxel_m: 0.2
+  tile_m: 50.0
+  map_max_range_m: 40.0
+  vis_range_m: 30.0
+  min_free: 3
+  dynamic_enable: true
+acceptance:                  # incremental `add`
+  min_inter_loops: 5
+  distortion_segment_m: 10.0     # local geometry of the existing map: relative position of keyframes 10 m apart
+  max_old_distortion_p95_m: 0.15
+  max_old_distortion_max_m: 0.5
+  max_old_shift_p95_m: 5.0       # smooth (georeference) change of the existing map after re-anchoring: ~GNSS sigma
+  max_old_shift_max_m: 8.0
+  max_new_loop_residual_median_m: 0.3
+  max_gnss_normalised_median: 2.5
+  no_overlap_ok: true        # a session over new ground only is accepted on GNSS consistency
+reuse_tol_m: 0.05            # tiles whose keyframes moved less than this are reused from the parent version

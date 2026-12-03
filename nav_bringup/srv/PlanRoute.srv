@@ -1,0 +1,19 @@
+# Plan a route without driving it (preview for the GUI). Same route forms as FollowRoute.action.
+string route_geojson
+float64[] waypoints_lat
+float64[] waypoints_lon
+geometry_msgs/Point[] waypoints_map
+string map_version
+int32[] edge_ids
+bool allow_inferred
+bool start_from_robot
+---
+bool ok
+string message
+string route_geojson          # FeatureCollection: the route LineString (properties: length, driven / inferred length,
+                              # edges, map_version, corridor widths)
+float32 length_m
+float32 driven_length_m
+float32 inferred_length_m
+int32[] edge_ids
+string map_version

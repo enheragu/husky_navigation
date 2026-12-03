@@ -1,0 +1,60 @@
+# route_manager_node. mission: nav_bringup.mission.MISSION_DEFAULTS; route: route_core.ROUTE_MGR_DEFAULTS;
+# routing: umh_map_builder.routing.ROUTE_DEFAULTS (driven_only is set from allow_inferred); shape:
+# nav_bringup.path_shape.SHAPE_DEFAULTS. Every key optional.
+tick_hz: 5.0
+controller: TebLocalPlannerROS
+align_controller: TebAlign        # final turn in place at the goal
+narrow_controller: TebNarrow      # narrow passages and doors
+annotations: ""                   # map annotations (doors, narrow zones); "" = <map_root>/annotations/pois.json
+dist_tolerance: 0.6
+corridor_size_m: 40.0
+publish_global_costmap: true      # products/costmap/global_costmap (raw) -> /umh_map/global_costmap (latched)
+mission:
+  max_speed: 0.5
+  degraded_speed: 0.25
+  start_requires_ok: true
+  resume_ok_s: 3.0
+  auto_resume_after_loc: true
+  auto_resume_after_override: false
+  out_of_map_stops: true
+  blocked_wait_s: 10.0
+  max_reroutes: 3
+  reroute_max_factor: 3.0         # a re-route longer than max(3 x the remaining length, remaining + 150 m) waits
+  reroute_max_extra_m: 150.0      # BLOCKED for the operator to accept it (GUI «Aceptar rodeo») or for it to clear
+  blocked_no_alternative: wait    # no re-route left: stay BLOCKED for the operator (joystick past it or cancel)
+  reroute_min_remaining_m: 5.0    # less of the route left: a blockage is never re-routed (waits: no_alternative near_goal)
+  goal_stuck_tol_m: 1.5           # stuck / blocked this close to the end = arrived (SUCCEEDED, code goal_reached_near)
+  near_speed: 0.3                 # live obstacle NOT in the static map (people ...) within near_slow_m of the footprint,
+  near_slow_m: 3.0                # ahead or to the sides: speed capped at near_speed (nav.launch args; 0 = off)
+  near_static_tol_m: 0.5          # live cells this close to a static obstacle are explained by the map
+  narrow_mode: true               # narrow passages: centreline, 0.15-0.25 m/s from the side gap, TebNarrow, no detour
+  narrow_speed_min: 0.15          #   out of the passage; obstacles within footprint + narrow_margin_m protruding more
+  narrow_speed_max: 0.25          #   than narrow_intrude_m into the static free space block it
+  narrow_margin_m: 0.08
+  narrow_intrude_m: 0.25
+  doors: true                     # doors on the route (annotations kind puerta): stop before, wait, cross slowly
+  door_width_margin_m: 0.08       # a door on the route narrower than the robot + 2 x this: plan-time warning
+  door_stop_m: 1.2                # front bumper this far before the door line
+  door_glass_wait_s: 6.0          # glass: also waited this long (or the operator confirms; manual glass: operator)
+  door_wait_timeout_s: 30.0       # then the GUI asks the operator (the robot keeps waiting)
+route:
+  allow_inferred: false
+  corridor_margin_m: 0.3
+  corridor_min_half_m: 0.75
+  corridor_max_half_m: 4.0
+  block_check_m: 6.0
+  detour_inflate_m: 0.45
+  detour_max_extra_m: 20.0
+routing:
+  max_snap_m: 15.0
+shape:                            # global path shaping in the static c-space (nav_bringup/path_shape.py)
+  enable: true
+  walkable: paved                 # paved | traversable (uncertain surface too)
+  narrow_walkable: traversable    # narrow passages: centred on the traversable ground (between the real walls)
+  clear_pref_m: 1.2               # preferred robot-centre clearance to non-walkable ground
+  clear_min_m: 0.7                # kept at least (or the graph route's own clearance if smaller)
+  band_m: 3.0                     # never farther than this from the graph route
+  narrow_width_m: 1.3             # narrow-passage mode below this free width across the path (each side's smallest
+  narrow_window_m: 0.5            #   free space within +- narrow_window_m along it: staggered obstacles count)
+  escape_ramp_m: 1.5              # a graph route over a static obstacle is first moved sideways off it (ramps this long)
+  narrow_edge_width_m: 0.95       # ... and on graph edges with a p10 width below this

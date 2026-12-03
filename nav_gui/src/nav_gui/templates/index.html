@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
+    <title>{{ title }} · Husky</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🧭</text></svg>">
+    <link rel="stylesheet" href="{{ url_for('static', filename='vendor/leaflet-1.9.4/leaflet.css') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/theme.css') }}?v={{ v }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/nav.css') }}?v={{ v }}">
+    <script>
+        // Theme before the first paint (as the cameras GUI: the saved one, dark by default)
+        (function () {
+            var t = null;
+            try { t = localStorage.getItem('theme'); } catch (e) {}
+            if (t !== 'light') t = 'dark';
+            document.documentElement.setAttribute('data-theme', t);
+            document.documentElement.classList.toggle('dark', t === 'dark');
+        })();
+    </script>
+</head>
+<body class="nav-app">
+<div class="container">
+
+    <header class="header">
+        <div class="logo">
+            <img src="{{ url_for('static', filename='arvc_logo.png') }}" alt="ARVC" class="logo-img">
+            <div class="logo-text">
+                <h1>{{ title }}</h1>
+                <p class="logo-subtitle">{{ subtitle }} <span id="hd-map" data-help="map_version">· mapa —</span></p>
+            </div>
+        </div>
+        <div class="status-line" id="status-line" aria-live="polite">
+            <span class="st-loc" id="st-loc" data-level="unknown" title="Localización">Conectando…</span>
+            <span class="st-armed" id="st-armed" data-level="unknown" title="Limitador de velocidad: ARMADO / EN SECO">—</span>
+            <span class="st-bat" id="st-bat" data-level="unknown" data-help="bat_chip" hidden>—</span>
+            <span class="st-estop" id="st-estop" data-help="estop_chip" hidden>SETA</span>
+            <button type="button" class="st-ctl" id="st-ctl" data-level="unknown" data-help="ctl_chip" hidden>—</button>
+            <span class="st-conn" id="st-conn" data-level="bad" hidden>Sin conexión</span>
+        </div>
+        <div class="header-tools">
+            <button type="button" class="help-btn" id="help-btn" aria-expanded="false" aria-controls="help-pop" data-help="help_btn">?</button>
+            <div data-theme-toggle-host></div>
+        </div>
+    </header>
+
+    <div class="conn-banner" id="conn-banner" hidden>Sin conexión con el robot: reconectando… (la ruta sigue; la seguridad es el mando: dead-man y prioridad del joystick)</div>
+
+    <div class="help-pop" id="help-pop" hidden role="dialog" aria-label="Ayuda del mando">
+        <button type="button" class="help-close" id="help-close" aria-label="Cerrar" data-help="bubble_close">✕</button>
+        <h3>El mando manda</h3>
+        <ul>
+            <li><b><span class="dl">L2</span> mantenido</b> = la autonomía avanza. Soltarlo la para al momento; sigue sola al volver a pulsarlo.</li>
+            <li><b>L1 + stick</b> = tomar el control. La ruta queda en pausa: para seguir, suelta y vuelve a pulsar <span class="dl">L2</span> (o «Reanudar»).</li>
+            <li><b>STOP</b> (botón rojo, o tecla Esc) = parada enclavada: solo «Reanudar» la libera; <span class="dl">L2</span> no. El mando sigue funcionando.</li>
+            <li>Mando apagado o fuera de alcance = parada en 0,5 s.</li>
+            <li>La seta del robot corta los motores.</li>
+        </ul>
+        <p class="small muted">Esta página no es un dispositivo de seguridad: si se corta la WiFi la ruta sigue; la seguridad es el mando.</p>
+        <p class="small muted">Cada botón explica qué hace: pasa el ratón por encima o, en el móvil, mantenlo pulsado (o toca ⓘ).
+            Teclado: Esc = STOP, Ctrl+Z = deshacer, Supr = quitar parada.</p>
+    </div>
+    <div class="help-bubble" id="help-bubble" role="tooltip" hidden></div>
+
+    <main class="nav-main">
+        <section class="map-card" id="map-card">
+            <div id="map"></div>
+            <div class="map-tools" id="map-tools"></div>  <!-- built by nav.js: Ir a ▾, Volver al lab, Marcar ▾, search -->
+            <div class="map-hint" id="map-hint" hidden></div>
+            <div class="edit-banner" id="edit-banner" hidden role="status">
+                <span class="eb-t" id="edit-title">—</span>
+                <button type="button" class="btn btn-s btn-go" data-action="poi_save">Guardar</button>
+                <button type="button" class="btn btn-s" data-action="poi_cancel">Cancelar</button>
+            </div>
+            <button type="button" id="stop-btn" class="stop-btn" data-help="stop">STOP</button>
+        </section>
+
+        <aside class="side" id="side">
+            <section class="action-card" id="card" data-level="unknown" data-key="" aria-live="polite">
+                <div class="card-title" id="card-title">Conectando con el robot…</div>
+                <div class="card-text" id="card-text" hidden></div>
+                <div class="progress" id="card-progress" hidden><div class="progress-bar" id="progress-bar"></div><span id="progress-text"></span></div>
+                <ul class="card-lines" id="card-lines"></ul>
+                <ol class="card-stops" id="card-stops" hidden></ol>
+                <div class="card-extra" id="card-routes" hidden>
+                    <select id="saved-select" aria-label="Rutas guardadas" data-help="saved_select"><option value="">Rutas guardadas…</option></select>
+                </div>
+                <div class="card-extra" id="card-save" hidden>
+                    <input id="route-name" type="text" placeholder="Nombre de la ruta" maxlength="60" aria-label="Nombre de la ruta" data-help="route_name">
+                    <button type="button" class="btn" data-action="save">Guardar</button>
+                </div>
+                <div class="card-extra poi-form" id="card-poi" hidden>
+                    <input id="poi-name" type="text" placeholder="Nombre (p. ej. Entrada Quorum V)" maxlength="80" aria-label="Nombre del punto" data-help="poi_name">
+                    <select id="poi-kind" aria-label="Tipo de punto" data-help="poi_kind">
+                        <option value="punto">Punto</option>
+                        <option value="puerta">Puerta</option>
+                        <option value="obstaculo">Obstáculo (solo se dibuja)</option>
+                        <option value="entrada">Entrada de edificio</option>
+                        <option value="home">Laboratorio (aparcamiento)</option>
+                        <option value="handover">Punto de relevo (seguir a mano)</option>
+                        <option value="estrecho">Paso estrecho (zona: despacio, sin rodeos)</option>
+                    </select>
+                    <label class="field" id="poi-zone-fields" hidden data-help="poi_radius">Radio de la zona (m)
+                        <input id="poi-radius" type="number" min="0.5" max="50" step="0.5" value="5" aria-label="Radio de la zona" data-help="poi_radius">
+                    </label>
+                    <div class="door-fields" id="poi-door-fields" hidden>
+                        <select id="poi-door" aria-label="Tipo de puerta" data-help="poi_door">
+                            <option value="auto">Automática (corredera)</option>
+                            <option value="manual">Manual</option>
+                        </select>
+                        <label class="check" data-help="poi_glass"><input type="checkbox" id="poi-glass" data-help="poi_glass"> Acristalada</label>
+                    </div>
+                    <div class="small muted" id="poi-info"></div>
+                    <div class="small warn-t" id="poi-warn" hidden></div>
+                </div>
+                <button type="button" class="btn-primary" id="card-primary" hidden></button>
+                <div class="card-secondary" id="card-secondary"></div>
+            </section>
+
+            <details class="sec" id="sec-route-opts">
+                <summary data-help="sec_opts"><span class="sec-t">Opciones de ruta</span><span class="small muted" id="opts-sum"></span></summary>
+                <label class="check" data-help="allow_inferred"><input type="checkbox" id="allow-inferred" data-help="allow_inferred"> Permitir tramos no recorridos (inferidos: ámbar punteado)</label>
+                <label class="field" data-help="max_speed">Velocidad máx.
+                    <select id="max-speed" aria-label="Velocidad máxima de la ruta" data-help="max_speed">
+                        <option value="">la configurada</option>
+                        <option value="0.2">0.2 m/s</option>
+                        <option value="0.3">0.3 m/s</option>
+                        <option value="0.4">0.4 m/s</option>
+                    </select>
+                </label>
+                <h3>Rutas guardadas</h3>
+                <ul class="plain-list" id="saved-list"></ul>
+                <h3 data-help="ref_section">Rutas guía (conducción manual)</h3>
+                <ul class="plain-list" id="ref-list"></ul>
+                <label class="btn btn-s file-btn" data-help="ref_upload">Subir GeoJSON…<input type="file" id="ref-file" accept=".geojson,.json,application/geo+json,application/json" hidden></label>
+                <p class="small muted">Solo se dibujan (discontinuas, con flechas y tramos numerados): nunca se envían al robot. Carpeta: <span id="ref-dir"></span></p>
+                <h3>Puntos marcados (en el mapa, para todos)</h3>
+                <ul class="plain-list" id="poi-list"></ul>
+                <button type="button" class="btn" data-action="poi_new" data-help="poi_new">✚ Marcar punto o puerta</button>
+                <p class="small muted">También con clic derecho o pulsación larga en el mapa.</p>
+            </details>
+
+            <details class="sec" id="sec-robot">
+                <summary data-help="sec_robot"><span class="sec-t">Robot</span><span class="small muted" id="robot-sum"></span></summary>
+                <div class="mode-now" id="mode-now">Modo actual: —</div>
+                <h3>Qué arranca el robot (robot.launch) <button type="button" class="info-btn" data-info="modes" data-help="info">ⓘ</button></h3>
+                <div class="btn-row" id="mode-btns">
+                    <button type="button" class="btn" data-mode="record" data-help="mode_record">Grabar mapa</button>
+                    <button type="button" class="btn" data-mode="localize" data-help="mode_localize">Localizar</button>
+                    <button type="button" class="btn" data-mode="nav" data-help="mode_nav">Navegar</button>
+                    <button type="button" class="btn btn-danger" id="btn-mode-stop" data-help="mode_stop">Parar todo</button>
+                </div>
+                <p class="small muted" id="mode-info"></p>
+                <h3>Autonomía: en seco o armada <button type="button" class="info-btn" data-info="arm" data-help="info">ⓘ</button></h3>
+                <div class="btn-row"><button type="button" class="btn" id="btn-arm" data-help="arm">Armar</button></div>
+                <p class="small muted" id="arm-info"></p>
+                <h3>Posición en el mapa <button type="button" class="info-btn" data-info="reloc" data-help="info">ⓘ</button></h3>
+                <div class="btn-row">
+                    <button type="button" class="btn" data-action="relocalize" data-help="reloc">🎯 Relocalizar en el mapa</button>
+                    <button type="button" class="btn" data-action="reloc_global" data-help="reloc_global">Relocalización global</button>
+                </div>
+                <h3>Mapa cargado</h3>
+                <p class="small" id="map-info">—</p>
+                <div class="btn-row" id="sim-tools" hidden>
+                    <button type="button" class="btn" data-action="sim_teleport" data-help="sim_teleport">📍 Recolocar robot aquí (simulación)</button>
+                </div>
+                <h3>Control de esta página <button type="button" class="info-btn" data-info="control" data-help="info">ⓘ</button></h3>
+                <p class="small" id="ctl-info">—</p>
+                <div class="btn-row">
+                    <button type="button" class="btn" id="btn-take" data-help="take_control">Tomar el control</button>
+                    <button type="button" class="btn" id="btn-release" data-help="release_control">Dejar el control</button>
+                </div>
+            </details>
+
+            <details class="sec" id="sec-details">
+                <summary data-help="sec_details"><span class="sec-t">Detalles</span><span class="small muted" id="det-sum"></span></summary>
+                <div class="kv-grid">
+                    <div><span class="k">Orden</span><span class="v" id="v-cmd">—</span></div>
+                    <div><span class="k">Real</span><span class="v" id="v-real">—</span></div>
+                    <div><span class="k">Límite</span><span class="v" id="v-limit">—</span></div>
+                    <div><span class="k">σ pos.</span><span class="v" id="v-sigma">—</span></div>
+                </div>
+                <div class="chips">
+                    <span class="chip" id="c-deadman" data-level="unknown" title="Dead-man de la autonomía">dead-man ?</span>
+                    <span class="chip" id="c-joy" data-level="unknown" title="Mando (/joy_teleop)">mando ?</span>
+                    <span class="chip" id="c-gate" data-level="unknown" title="Motivo del limitador de velocidad">limitador ?</span>
+                </div>
+                <div class="small muted" id="st-mission"></div>
+                <ul class="why-list" id="why-list"></ul>
+                <h3>Husky (/status)</h3>
+                <table class="dbg" id="husky-table"><tr><td>sin datos</td></tr></table>
+            </details>
+
+            <details class="sec" id="card-debug">
+                <summary data-help="sec_debug"><span class="sec-t">Depuración</span><span class="small muted" id="dbg-summary"></span></summary>
+                <table class="dbg" id="dbg-table"></table>
+                <h3>CPU por nodo</h3>
+                <table class="dbg" id="cpu-table"></table>
+                <div class="btn-row">
+                    <button type="button" class="btn" id="btn-diag" data-help="diag">Copiar diagnóstico</button>
+                    <button type="button" class="btn" id="btn-incident" data-help="incident">Guardar incidencia</button>
+                    <a class="btn" id="diag-download" hidden download="nav_gui_diagnostico.json" data-help="diag_dl">Descargar</a>
+                </div>
+                <textarea id="diag-text" class="diag-text" readonly hidden aria-label="Diagnóstico"></textarea>
+                <p class="small muted">Registro de comandos: <span id="api-log-path"></span></p>
+                <h3>Eventos</h3>
+                <ul class="events" id="events"></ul>
+            </details>
+
+            <footer class="footer">
+                <p>Husky navigation GUI — <a href="https://arvc.umh.es/index.php?lang=en" target="_blank" rel="noopener">ARVC</a> / <a href="https://enheragu.github.io/" target="_blank" rel="noopener">EEHA</a> · mapa <span id="f-version"></span> · <span id="f-traffic"></span></p>
+            </footer>
+        </aside>
+    </main>
+</div>
+
+<div class="toast-container" id="toast-container"></div>
+
+<script>window.NAV_CONFIG = {{ config|safe }};</script>
+<script src="{{ url_for('static', filename='vendor/leaflet-1.9.4/leaflet.js') }}"></script>
+<script src="{{ url_for('static', filename='js/socket.io.min.js') }}?v={{ v }}"></script>
+<script src="{{ url_for('static', filename='js/ui-core.js') }}?v={{ v }}"></script>
+<script src="{{ url_for('static', filename='js/strings_es.js') }}?v={{ v }}"></script>
+<script src="{{ url_for('static', filename='js/nav.js') }}?v={{ v }}"></script>
+</body>
+</html>

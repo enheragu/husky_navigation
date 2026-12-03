@@ -1,0 +1,13 @@
+build/
+devel/
+install/
+__pycache__/
+*.pyc
+*.bag
+*.bag.active
+*.pcd
+*.npy
+*.npz
+*.log
+/data/
+/dev/local.env

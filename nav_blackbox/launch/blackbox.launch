@@ -1,0 +1,34 @@
+<launch>
+  <!-- The robot's black box (nav_blackbox): an always-on light rosbag of the navigation topics + blackbox_node (RAM
+       rings of the Ouster packets and of the same light topics, incident folders, disk caps). Included by
+       husky_nav_robot robot.launch in mode:=localize / nav (blackbox:=false to leave it out). The light topic list is
+       defined ONCE here, for the recorder and for the node's ring. -->
+  <arg name="root" default="/media/administrator/data/blackbox"/>
+  <arg name="record_light" default="true" doc="continuous light bag (rosbag record --split) into root/light"/>
+  <arg name="split_s" default="300" doc="light bag split period (s)"/>
+  <arg name="heavy_topics" default="/ouster/lidar_packets /ouster/imu_packets"
+       doc="kept in RAM only (~16 MB/s), dumped on incidents (heavy.bag)"/>
+  <arg name="light_topics" default="
+       /nav/route_manager/status /nav/route_manager/events /nav/route_manager/route_geojson /nav/route_manager/corridor
+       /nav/route_manager/follow_route/goal /nav/route_manager/follow_route/result /nav/route_manager/follow_route/cancel
+       /nav/cmd_gate/state /nav/cmd_gate/stop_latched
+       /nav/cmd_vel_raw /cmd_vel /nav/cmd_vel /nav/cmd_vel_dryrun /nav/cmd_vel_shadow /husky_velocity_controller/cmd_vel
+       /husky_velocity_controller/cmd_vel_out /joy_teleop/cmd_vel /e_stop /joy_teleop/joy
+       /localization/status /localization/pose /localization/events /Odometry
+       /odometry/wheel_fixed /husky_velocity_controller/odom /joint_states /imu/data /tf /tf_static
+       /status /diagnostics_agg /gnss/fix /ouster/ptp_guard/status
+       /nav/live_traversability/stats /move_base_flex/exe_path/goal /move_base_flex/exe_path/result
+       /blackbox/live_grid /blackbox/local_costmap /rosout_agg"/>
+  <arg name="incident_button" default="-1" doc="/joy_teleop/joy button held 1 s = incident (-1: off)"/>
+
+  <node pkg="nav_blackbox" type="blackbox_node" name="blackbox" output="screen" respawn="true">
+    <rosparam command="load" file="$(find nav_blackbox)/config/blackbox.yaml"/>
+    <param name="root" value="$(arg root)"/>
+    <param name="heavy_topics" value="$(arg heavy_topics)"/>
+    <param name="light_topics" value="$(arg light_topics)"/>
+    <param name="triggers/button" value="$(arg incident_button)"/>
+    <env name="OMP_NUM_THREADS" value="1"/>
+  </node>
+  <node if="$(arg record_light)" pkg="nav_blackbox" type="record_light.sh" name="blackbox_light_rec" respawn="true"
+        respawn_delay="5" args="$(arg root) $(arg split_s) $(arg light_topics)"/>
+</launch>

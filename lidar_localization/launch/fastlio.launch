@@ -1,0 +1,22 @@
+<launch>
+  <!-- FAST-LIO (hku-mars) with the Husky OS1-128 config: /ouster/points + /ouster/imu -> /Odometry (camera_init -> body,
+       body = os_imu) and /cloud_registered. Same node parameters as the robot's SLAM recording launch.
+       respawn: lidar_localization kills this node when its divergence guard sees FAST-LIO diverge (param
+       ~restart_fastlio), and roslaunch restarts it; the localization then re-anchors the new camera_init frame. -->
+  <arg name="config" default="$(find lidar_localization)/config/fastlio_os1_128.yaml"/>
+  <arg name="respawn" default="true"/>
+  <arg name="node_name" default="laserMapping"/>
+  <arg name="imu_topic" default="/ouster/imu"/>
+  <arg name="body_cloud" default="false" doc="also publish /cloud_registered_body (map_session_logger scan_source fastlio_body)"/>
+  <rosparam command="load" file="$(arg config)"/>
+  <param name="common/imu_topic" value="$(arg imu_topic)"/>
+  <param name="publish/scan_bodyframe_pub_en" type="bool" value="$(arg body_cloud)"/>
+  <param name="feature_extract_enable" type="bool" value="0"/>
+  <param name="point_filter_num" type="int" value="4"/>
+  <param name="max_iteration" type="int" value="3"/>
+  <param name="filter_size_surf" type="double" value="0.5"/>
+  <param name="filter_size_map" type="double" value="0.5"/>
+  <param name="cube_side_length" type="double" value="1000"/>
+  <param name="runtime_pos_log_enable" type="bool" value="0"/>
+  <node pkg="fast_lio" type="fastlio_mapping" name="$(arg node_name)" output="log" respawn="$(arg respawn)" respawn_delay="1"/>
+</launch>

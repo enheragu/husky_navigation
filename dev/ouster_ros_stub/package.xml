@@ -1,0 +1,15 @@
+<?xml version="1.0"?>
+<package format="2">
+  <name>ouster_ros</name>
+  <version>0.0.1</version>
+  <description>
+    DEV ONLY - messages-only stub of ouster_ros 0.5.2 (PacketMsg, md5 4f7b5949e76f86d01e96b0e33ba9b5e3) so the PC can
+    subscribe to the recorded /ouster/*_packets topics. NEVER build or install on the robot: there it would shadow
+    the real ouster_ros driver.
+  </description>
+  <maintainer email="enrique.he.ag@gmail.com">quique</maintainer>
+  <license>TODO</license>
+  <buildtool_depend>catkin</buildtool_depend>
+  <build_depend>message_generation</build_depend>
+  <exec_depend>message_runtime</exec_depend>
+</package>

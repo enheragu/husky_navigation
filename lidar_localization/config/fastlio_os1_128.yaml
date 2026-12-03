@@ -1,0 +1,31 @@
+# FAST-LIO for the Husky Ouster OS1-128 (fw 2.1.2) + its internal IMU (100 Hz): the robot's config
+# (husky_os1_128.yaml of its SLAM recording setup) with PCD saving off. lidar_localization uses /Odometry and
+# /cloud_registered (scan_publish_en: true; dense_publish_en: false = the 0.5 m-downsampled deskewed scan).
+common:
+    lid_topic: "/ouster/points"
+    imu_topic: "/ouster/imu"
+    time_sync_en: false
+    time_offset_lidar_to_imu: 0.0
+preprocess:
+    lidar_type: 3
+    scan_line: 128
+    timestamp_unit: 3
+    blind: 1.0                      # drop hits on the robot itself
+mapping:
+    acc_cov: 0.1
+    gyr_cov: 0.1
+    b_acc_cov: 0.0001
+    b_gyr_cov: 0.0001
+    fov_degree: 180
+    det_range: 100.0
+    extrinsic_est_en: false
+    extrinsic_T: [ -0.00625, 0.01178, -0.00764 ]   # os_sensor in os_imu, from metadata imu_to_sensor_transform
+    extrinsic_R: [ 1, 0, 0, 0, 1, 0, 0, 0, 1 ]
+publish:
+    path_en: false
+    scan_publish_en: true
+    dense_publish_en: false
+    scan_bodyframe_pub_en: false
+pcd_save:
+    pcd_save_en: false
+    interval: -1

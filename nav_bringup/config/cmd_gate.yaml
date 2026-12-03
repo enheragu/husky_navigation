@@ -1,0 +1,14 @@
+# cmd_gate_node (nav_bringup.cmd_gate.GATE_DEFAULTS). max_speed >= 0.79 m/s is rejected by the code.
+max_speed: 0.5
+max_reverse: 0.2
+max_yaw_rate: 0.8
+degraded_speed: 0.25
+max_accel: 0.8
+max_yaw_accel: 2.0
+cmd_timeout_s: 0.3
+status_timeout_s: 1.0
+layer_timeout_s: 1.0
+heartbeat_timeout_s: 1.0
+joy_hold_s: 0.5
+deadman_button: -1                # first robot tests: a /joy_teleop/joy button index that must be held for autonomy
+rate: 20.0

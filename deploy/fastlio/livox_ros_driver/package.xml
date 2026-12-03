@@ -1,0 +1,13 @@
+<?xml version="1.0"?>
+<package format="2">
+  <name>livox_ros_driver</name>
+  <version>2.6.0</version>
+  <description>Messages-only stub of Livox-SDK/livox_ros_driver (CustomMsg, CustomPoint from upstream 3d240d5) so that
+    FAST-LIO builds without the Livox SDK. No driver, no nodes.</description>
+  <maintainer email="enrique.he.ag@gmail.com">quique</maintainer>
+  <license>MIT</license>
+  <buildtool_depend>catkin</buildtool_depend>
+  <depend>std_msgs</depend>
+  <build_depend>message_generation</build_depend>
+  <exec_depend>message_runtime</exec_depend>
+</package>

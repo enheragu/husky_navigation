@@ -1,0 +1,10 @@
+<launch>
+  <!-- Records one map session per run (keyframes, GNSS, odometry) from FAST-LIO. -->
+  <arg name="out_root" default="/media/administrator/data/map_sessions"/>
+  <arg name="scan_source" default="ouster_raw" doc="fastlio_body needs fastlio.launch body_cloud:=true"/>
+  <node pkg="map_session_logger" type="map_session_logger_node" name="map_session_logger" output="screen" required="false">
+    <rosparam command="load" file="$(find map_session_logger)/config/logger.yaml"/>
+    <param name="out_root" value="$(arg out_root)"/>
+    <param name="scan_source" value="$(arg scan_source)"/>
+  </node>
+</launch>

@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""nav_gui_node: the navigation web GUI ("Navegación", Flask + Flask-SocketIO, port 5053), one page to follow and
+command the Husky's navigation stack from a laptop, tablet or phone over the robot's WiFi. docs/nav_gui.md.
+
+  roslaunch nav_gui nav_gui.launch                          (ROS back end: the robot or a simulation)
+  python3 nav_gui/nodes/nav_gui_node --dummy [--map-root DIR] [--map-version vNNNN] [--port 5153] [--routes DIR]
+      [--annotations DIR] [--log-dir DIR]  (default: <map root>/annotations, nav_gui_logs next to the routes folder)
+
+Flask / Flask-SocketIO: the system ones (the robot has Flask 2.2.3, Flask-SocketIO 5.4.1 for the cameras GUI); if they
+are missing, the overlay's pydeps_gui folder (deploy/install_robot.sh; $HUSKY_NAV_PYDEPS_GUI) is put first on this
+process's sys.path.
+"""
+import argparse
+import os
+import sys
+import threading
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def ensure_flask():
+    """The system Flask stack if it imports, else the overlay's pydeps_gui, put FIRST on sys.path of this process only
+    (Ubuntu 20.04's own click / jinja2 are too old for Flask 2.2; nothing else sees pydeps_gui)."""
+    before = set(sys.modules)
+    try:
+        import flask_socketio  # noqa: F401
+        return
+    except ImportError:
+        for m in set(sys.modules) - before:    # drop what the failed attempt loaded (e.g. an old system click)
+            del sys.modules[m]
+    extra = os.environ.get("HUSKY_NAV_PYDEPS_GUI", "")
+    if extra and os.path.isdir(extra) and extra not in sys.path:
+        sys.path.insert(0, extra)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--dummy", action="store_true", help="demo back end without ROS")
+    ap.add_argument("--map-root", default=os.environ.get("NAV_GUI_MAP_ROOT", "/media/administrator/data/maps/umh"))
+    ap.add_argument("--map-version", default="LATEST")
+    ap.add_argument("--host", default="::")
+    ap.add_argument("--port", type=int, default=5153)
+    ap.add_argument("--routes", default=os.environ.get("NAV_GUI_ROUTES", "/media/administrator/data/nav_routes"))
+    ap.add_argument("--annotations", default="")
+    ap.add_argument("--log-dir", default="")
+    a, _ = ap.parse_known_args([x for x in sys.argv[1:] if not x.startswith("__") and ":=" not in x])
+    ensure_flask()
+    try:
+        from nav_gui.app import create_app, serve
+    except ImportError:                        # run from the source tree
+        sys.path.insert(0, os.path.join(HERE, "..", "src"))
+        from nav_gui.app import create_app, serve
+    if a.dummy:
+        from nav_gui.dummy_backend import DummyBackend
+        be = DummyBackend(a.map_root, a.map_version)
+        app, sio, em = create_app(be, a.routes, subtitle="Demo sin ROS — ARVC/EEHA",
+                                  annotations_dir=a.annotations or None, log_dir=a.log_dir or None)
+        print("[nav_gui] demo back end on http://%s:%d" % (a.host, a.port), flush=True)
+        serve(app, sio, em, a.host, a.port)
+        return
+    import rospy
+    rospy.init_node("nav_gui")
+    from nav_gui.ros_backend import RosBackend
+    be = RosBackend()
+    gp = rospy.get_param
+    app, sio, em = create_app(be, os.path.expanduser(gp("~routes_dir", a.routes)),
+                              subtitle=gp("~subtitle", "Husky A200 — ARVC/EEHA"),
+                              annotations_dir=os.path.expanduser(gp("~annotations_dir", "")) or None,
+                              log_dir=os.path.expanduser(gp("~log_dir", "")) or None,
+                              snap_max_m=float(gp("~snap_max_m", 100.0)))
+    host, port = gp("~flask_host", "::"), int(gp("~flask_port", 5053))
+    rospy.loginfo("nav_gui: http://%s:%d (map %s, routes %s, API log %s, mode control %s)", host, port,
+                  be.map_version, gp("~routes_dir", a.routes), app.extensions["nav_gui_api_log"].path,
+                  be.modes.backend)
+    threading.Thread(target=serve, args=(app, sio, em, host, port), daemon=True).start()
+    rospy.spin()
+    em.running = False
+
+
+if __name__ == "__main__":
+    main()

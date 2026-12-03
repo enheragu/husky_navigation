@@ -1,0 +1,27 @@
+<?xml version="1.0"?>
+<package format="2">
+  <name>nav_blackbox</name>
+  <version>0.1.0</version>
+  <description>
+    The Husky's black box for debugging navigation incidents afterwards: an always-on light rosbag of the navigation
+    topics (split every 5 min, size-capped ring on the data disk), RAM rings of the heavy data (Ouster packets, last
+    ~100 s) and of the light topics, dumped into one folder per incident (STOP, joystick takeover, mission FAILED or
+    BLOCKED too long, localization LOST, FAST-LIO divergence, joystick button, ~save_incident service / GUI button) with
+    a rosout excerpt, the GUI's API log lines and an automatic summary; a PC tool replays an incident through the
+    simulation or the shadow harness. Logic in plain Python 3.8+ (src/nav_blackbox/core.py).
+  </description>
+  <maintainer email="enrique.he.ag@gmail.com">quique</maintainer>
+  <license>TODO</license>
+  <buildtool_depend>catkin</buildtool_depend>
+  <exec_depend>rospy</exec_depend>
+  <exec_depend>rosbag</exec_depend>
+  <exec_depend>rosservice</exec_depend>
+  <exec_depend>genpy</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>std_srvs</exec_depend>
+  <exec_depend>nav_msgs</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>diagnostic_msgs</exec_depend>
+  <exec_depend>rosgraph_msgs</exec_depend>
+  <test_depend>rosunit</test_depend>
+</package>

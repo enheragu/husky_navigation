@@ -1,0 +1,34 @@
+Build fixes for hku-mars/FAST_LIO 7cc4175 on the Husky (applied by deploy/install_robot.sh to a copy of the
+verified source; same fixes as the PC dev copy, without its C++17 / 2-thread changes): Release build type,
+the generated-message build race (fast_lio/Pose6D.h), and the missing eigen_conversions build dependency.
+
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1,7 +1,7 @@
+ cmake_minimum_required(VERSION 2.8.3)
+ project(fast_lio)
+ 
+-SET(CMAKE_BUILD_TYPE "Debug")
++SET(CMAKE_BUILD_TYPE "Release")  # husky_navigation deploy: Release (upstream Debug; -O3 is set below anyway)
+ 
+ ADD_COMPILE_OPTIONS(-std=c++14 )
+ ADD_COMPILE_OPTIONS(-std=c++14 )
+@@ -86,4 +86,6 @@
+ 
+ add_executable(fastlio_mapping src/laserMapping.cpp include/ikd-Tree/ikd_Tree.cpp src/preprocess.cpp)
+ target_link_libraries(fastlio_mapping ${catkin_LIBRARIES} ${PCL_LIBRARIES} ${PYTHON_LIBRARIES})
+-target_include_directories(fastlio_mapping PRIVATE ${PYTHON_INCLUDE_DIRS})
+\ No newline at end of file
++target_include_directories(fastlio_mapping PRIVATE ${PYTHON_INCLUDE_DIRS})
++# husky_navigation deploy: generated messages (fast_lio/Pose6D.h) must exist before laserMapping.cpp compiles
++add_dependencies(fastlio_mapping ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
+--- a/package.xml
++++ b/package.xml
+@@ -17,6 +17,7 @@
+   <author email="zhangji@cmu.edu">Ji Zhang</author>
+   
+   <buildtool_depend>catkin</buildtool_depend>
++  <build_depend>eigen_conversions</build_depend>
+   <build_depend>geometry_msgs</build_depend>
+   <build_depend>nav_msgs</build_depend>
+   <build_depend>roscpp</build_depend>

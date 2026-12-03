@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""cmd_gate_node (ROS1 rospy; Python 3.8 robot / 3.12 RoboStack): velocity gate between move_base_flex and the robot's
+twist_mux. Thin wrapper around nav_bringup.cmd_gate.CmdGate (logic and limits documented there).
+
+In:  ~cmd_in (move_base_flex cmd_vel, remapped away from /cmd_vel), /localization/status, the live layer's obstacle
+     cloud (freshness), route manager ~active / ~speed_limit (heartbeat), /joy_teleop/cmd_vel (joystick in use),
+     /joy_teleop/joy (optional autonomy dead-man button / trigger axis, STOP and resume buttons), /e_stop
+     (std_msgs/Bool, the twist_mux lock: read, never published).
+Out: ~cmd_out (geometry_msgs/Twist; the robot's twist_mux input) when armed, else ~cmd_dryrun; at ~rate Hz while the
+     controller commands (one zero after it stops); ~state (std_msgs/String JSON, 2 Hz and on every change: limit,
+     reason, hold, armed, STOP latch, dead-man, last command in / out); ~stop_latched (std_msgs/Bool, latched).
+Services: ~set_stop (std_srvs/SetBool: true latches the autonomy STOP = zero at once, the route manager pauses the
+     route; false releases it and the route manager resumes the route it paused for it), ~set_armed (std_srvs/SetBool,
+     only with ~allow_arm, a dead-man and no route being driven).
+"""
+import json
+
+import rospy
+from diagnostic_msgs.msg import DiagnosticStatus
+from geometry_msgs.msg import Twist
+from sensor_msgs.msg import Joy, PointCloud2
+from std_msgs.msg import Bool, Float32, String
+from std_srvs.srv import SetBool, SetBoolResponse
+
+from nav_bringup.cmd_gate import GATE_DEFAULTS, CmdGate
+
+
+class GateNode(object):
+    def __init__(self):
+        gp = rospy.get_param
+        params = {k: gp("~" + k) for k in GATE_DEFAULTS if rospy.has_param("~" + k)}
+        self.gate = CmdGate(params)
+        for e in self.gate.errors:
+            rospy.logerr("cmd_gate: %s", e)
+        self.out_topic = gp("~cmd_out", "/cmd_vel")
+        self.dry_topic = gp("~cmd_dryrun", "/nav/cmd_vel_dryrun")
+        self.gate.armed = bool(gp("~armed", True))
+        self.pub = {True: rospy.Publisher(self.out_topic, Twist, queue_size=2),
+                    False: rospy.Publisher(self.dry_topic, Twist, queue_size=2)}
+        self.pub_state = rospy.Publisher("~state", String, queue_size=5)
+        self.pub_stop = rospy.Publisher("~stop_latched", Bool, queue_size=1, latch=True)
+        self.pub_stop.publish(Bool(data=False))
+        now = rospy.get_time
+        rospy.Subscriber(gp("~cmd_in", "/nav/cmd_vel_raw"), Twist,
+                         lambda m: self.gate.on_cmd(now(), m.linear.x, m.angular.z), queue_size=2)
+        rospy.Subscriber(gp("~status_topic", "/localization/status"), DiagnosticStatus,
+                         lambda m: self.gate.on_status(now(), m.message), queue_size=5)
+        rospy.Subscriber(gp("~layer_topic", "/nav/live_traversability/obstacles"), PointCloud2,
+                         lambda m: self.gate.on_layer(now()), queue_size=1, buff_size=2 ** 22)
+        self.active, self.limit = False, None
+        rospy.Subscriber(gp("~active_topic", "/nav/route_manager/active"), Bool, self.on_active, queue_size=2)
+        rospy.Subscriber(gp("~speed_topic", "/nav/route_manager/speed_limit"), Float32, self.on_speed, queue_size=2)
+        if gp("~joy_cmd_topic", "/joy_teleop/cmd_vel"):
+            rospy.Subscriber(gp("~joy_cmd_topic", "/joy_teleop/cmd_vel"), Twist,
+                             lambda m: self.gate.on_joy_cmd(now(), m.linear.x, m.angular.z), queue_size=5)
+        if self.gate.uses_joy():
+            rospy.Subscriber(gp("~joy_topic", "/joy_teleop/joy"), Joy, self.on_joy, queue_size=5)
+        rospy.Subscriber(gp("~estop_topic", "/e_stop"), Bool, lambda m: self.gate.on_estop(now(), m.data),
+                         queue_size=2)
+        rospy.Service("~set_stop", SetBool, self.srv_stop)
+        rospy.Service("~set_armed", SetBool, self.srv_armed)
+        self.last_state = 0.0
+        self.last_key = None
+        rospy.Timer(rospy.Duration(1.0 / float(gp("~rate", 20.0))), self.step)
+        p = self.gate.p
+        rospy.loginfo("cmd_gate: %s -> %s (%s; dry run: %s), max %.2f m/s, %.2f rad/s, dead-man button %d axis %d, "
+                      "STOP button %d, resume button %d, run-time arming %s", gp("~cmd_in", "/nav/cmd_vel_raw"),
+                      self.out_topic, "ARMED" if self.gate.armed else "disarmed", self.dry_topic, p["max_speed"],
+                      p["max_yaw_rate"], p["deadman_button"], p["deadman_axis"], p["stop_button"], p["resume_button"],
+                      "allowed" if p["allow_arm"] else "off")
+
+    def on_active(self, m):
+        self.active = m.data
+        self.gate.on_heartbeat(rospy.get_time(), self.active, self.limit)
+
+    def on_speed(self, m):
+        self.limit = m.data
+        self.gate.on_heartbeat(rospy.get_time(), self.active, self.limit)
+
+    def on_joy(self, m):
+        ev = self.gate.on_joy(rospy.get_time(), m.buttons, m.axes, m.header.stamp.to_sec())
+        if ev:
+            self.stop_changed("joystick %s button" % ev)
+
+    def publish(self, vx, wz):
+        tw = Twist()
+        tw.linear.x, tw.angular.z = vx, wz
+        self.pub[self.gate.armed].publish(tw)
+
+    def stop_changed(self, why):
+        latched = self.gate.stop["latched"]
+        if latched and not self.gate.silent:
+            self.gate.out = (0.0, 0.0)
+            self.publish(0.0, 0.0)              # at once, not at the next tick
+        self.pub_stop.publish(Bool(data=latched))
+        rospy.logwarn("cmd_gate: autonomy STOP %s (%s)", "LATCHED" if latched else "released", why)
+        self.publish_state(rospy.get_time())
+
+    def srv_stop(self, req):
+        changed, msg = self.gate.set_stop(rospy.get_time(), req.data, "service")
+        if changed:
+            self.stop_changed("service")
+        return SetBoolResponse(success=True, message=msg)
+
+    def srv_armed(self, req):
+        t = rospy.get_time()
+        before = self.gate.armed
+        ok, msg = self.gate.set_armed(t, req.data)
+        if ok and before and not self.gate.armed and not self.gate.silent:
+            self.pub[True].publish(Twist())        # leave the robot's input with a zero command
+        if ok and before != self.gate.armed:
+            rospy.logwarn("cmd_gate: %s (output %s)", msg, self.out_topic if self.gate.armed else self.dry_topic)
+            self.publish_state(t)
+        return SetBoolResponse(success=ok, message=msg)
+
+    def publish_state(self, t):
+        self.last_state = t
+        st = self.gate.state(t)
+        st["cmd_out"] = self.out_topic if self.gate.armed else self.dry_topic
+        self.pub_state.publish(String(data=json.dumps(st)))
+
+    def step(self, _):
+        t = rospy.get_time()
+        pub, vx, wz, why = self.gate.step(t)
+        if pub:
+            self.publish(vx, wz)
+        lim, reason = self.gate.limit(t)
+        key = (reason, self.gate.armed, self.gate.stop["latched"], self.gate.deadman_state(t), self.gate.deadman_presses)
+        if t - self.last_state >= 0.5 or key != self.last_key:
+            self.last_key = key
+            self.publish_state(t)
+
+
+if __name__ == "__main__":
+    rospy.init_node("cmd_gate")
+    GateNode()
+    rospy.spin()

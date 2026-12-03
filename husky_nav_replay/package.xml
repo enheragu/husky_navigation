@@ -1,0 +1,20 @@
+<?xml version="1.0"?>
+<package format="2">
+  <name>husky_nav_replay</name>
+  <version>0.1.0</version>
+  <description>
+    DEV ONLY (never deployed to the robot): offline replay harness that rebuilds /ouster/points and /ouster/imu from
+    recorded Ouster packets exactly like ouster_ros 0.5.2 on the Husky, plus validation tools.
+  </description>
+  <maintainer email="enrique.he.ag@gmail.com">quique</maintainer>
+  <license>TODO</license>
+  <buildtool_depend>catkin</buildtool_depend>
+  <exec_depend>rospy</exec_depend>
+  <exec_depend>rosbag</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>tf2_ros</exec_depend>
+  <!-- on the PC: the messages-only stub in dev/ouster_ros_stub -->
+  <exec_depend>ouster_ros</exec_depend>
+  <exec_depend>python3-numpy</exec_depend>
+</package>

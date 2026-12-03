@@ -1,0 +1,543 @@
+#!/usr/bin/env python3
+"""route_manager_node (ROS1 rospy; Python 3.8 robot / 3.12 RoboStack): routes on the UMH path graph for move_base_flex.
+Thin wrapper around nav_bringup.mission.Mission / route_core (all logic there, no ROS).
+
+Action  ~follow_route (nav_bringup/FollowRoute): drive a route (GeoJSON line / points, lat/lon or map waypoints, or a
+        graph edge sequence), re-snapped to the current map version; feedback = state, progress, speed limit ...
+        A GeoJSON route may carry "final_yaw_deg" (map / ENU degrees, top-level key or line property): at the goal the
+        robot turns in place to it when there is room (mission ALIGNING; exe_path goal with an angle tolerance).
+        Routes are shaped inside the version's static configuration space (path_shape: shorter, smoother, away from
+        the edges of the walkable ground; narrow passages on the free-space centreline; doors crossed perpendicular);
+        doors (POI kind puerta) and narrow zones (kind estrecho) come from ~annotations (map annotations file,
+        re-read when it changes). Narrow passages / door crossings use the controller ~narrow_controller (TebNarrow).
+Services ~plan_route (nav_bringup/PlanRoute): plan only, GeoJSON out (GUI preview); ~get_path_graph
+        (nav_bringup/GetPathGraph): the graph as GeoJSON; ~pause / ~resume / ~door_confirm / ~accept_reroute
+        (std_srvs/Trigger; door_confirm: the operator says the door the robot waits for is open; accept_reroute: the
+        operator accepts the long re-route the route waits BLOCKED for, mission reroute_max_*).
+Topics  out: ~route (nav_msgs/Path, latched), ~route_geojson (std_msgs/String, latched), ~status (std_msgs/String JSON,
+        2 Hz), ~active (std_msgs/Bool, 5 Hz) + ~speed_limit (std_msgs/Float32, 5 Hz) = heartbeat for cmd_gate,
+        ~corridor (nav_msgs/OccupancyGrid, map frame, latched: keep-out wall for the local costmap), ~events (String
+        JSON). in: /localization/status (diagnostic_msgs/DiagnosticStatus), /joy_teleop/cmd_vel (joystick in use),
+        the live layer grid (OccupancyGrid, odom), TF map -> base_link, the velocity gate's ~stop_latched (Bool: the
+        autonomy STOP pauses the route, its release resumes it; ~resume and new goals are refused while latched) and
+        ~state (JSON: its hold reasons hold the route without failing it). Uses move_base_flex exe_path.
+"""
+import json
+import os
+import threading
+import time
+import traceback
+
+import actionlib
+import numpy as np
+import rospy
+import tf2_ros
+import yaml
+from diagnostic_msgs.msg import DiagnosticStatus
+from geometry_msgs.msg import PoseStamped, Twist
+from mbf_msgs.msg import ExePathAction, ExePathGoal
+from nav_msgs.msg import OccupancyGrid, Path
+from std_msgs.msg import Bool, Float32, String
+from std_srvs.srv import Trigger, TriggerResponse
+
+from map_session_logger.geometry import pose_matrix
+from nav_bringup import cmd_gate as CG
+from nav_bringup import mission as M
+from nav_bringup import path_shape as PS
+from nav_bringup import route_core as RC
+from nav_bringup.msg import FollowRouteAction, FollowRouteFeedback, FollowRouteResult
+from nav_bringup.srv import GetPathGraph, GetPathGraphResponse, PlanRoute, PlanRouteResponse
+from umh_map_builder.elevation import GridSpec
+
+OUTCOME = {M.SUCCEEDED: 0, M.FAILED: 1, M.CANCELED: 2, M.REFUSED: 3}
+
+
+def tf_matrix(ts):
+    t, q = ts.transform.translation, ts.transform.rotation
+    return pose_matrix(np.array([t.x, t.y, t.z]), np.array([q.x, q.y, q.z, q.w]))
+
+
+def resolve_version(map_root, v):
+    if v in ("", "LATEST"):
+        with open(os.path.join(map_root, "LATEST")) as f:
+            return f.read().strip()
+    return v
+
+
+class RouteManager(object):
+    def __init__(self):
+        gp = rospy.get_param
+        self.map_frame = gp("~map_frame", "map")
+        self.base_frame = gp("~base_frame", "base_link")
+        self.map_root = os.path.expanduser(gp("~map_root", "/media/administrator/data/maps/umh"))
+        self.version = resolve_version(self.map_root, gp("~map_version", "LATEST"))
+        gpath = gp("~graph", "") or os.path.join(self.map_root, self.version, "products", "path_graph",
+                                                  "path_graph.yaml")
+        self.router = RC.GraphRouter.from_file(gpath, gp("~route", {}), gp("~routing", {}))
+        self.router.version = self.version
+        self.graph_geojson_path = os.path.join(os.path.dirname(gpath), "path_graph.geojson")
+        self.mission = M.Mission(self.router, gp("~mission", {}), gp("~route", {}), log=self.log,
+                                 shape_params=gp("~shape", {}))
+        self.annotations = os.path.expanduser(gp("~annotations", "") or os.path.join(self.map_root, "annotations",
+                                                                                     "pois.json"))
+        self.features_mtime = None
+        self.load_static(os.path.join(self.map_root, self.version))
+        self.refresh_features()
+        self.tick_hz = float(gp("~tick_hz", 5.0))
+        self.controller = gp("~controller", "TebLocalPlannerROS")
+        self.align_controller = gp("~align_controller", "TebAlign")       # final turn in place (mbf.yaml, teb.yaml)
+        self.narrow_controller = gp("~narrow_controller", "TebNarrow")    # narrow passages / doors (mbf, teb.yaml)
+        self.dist_tol = float(gp("~dist_tolerance", 0.6))
+        self.corridor_size = float(gp("~corridor_size_m", 40.0))
+        self.lock = threading.RLock()
+        self.loc = (None, -1e9)            # status, time
+        self.joy_t = -1e9
+        self.joy_hold = float(gp("~joy_hold_s", 0.5))
+        self.live = None
+        self.ctrl = {"state": "idle"}
+        self.ctrl_new = False
+        self.corridor_ctr = None
+        self.route_pub_id = None
+        self.tf_buf = tf2_ros.Buffer(cache_time=rospy.Duration(30.0))
+        self.tf_listener = tf2_ros.TransformListener(self.tf_buf)
+        # io
+        self.pub_route = rospy.Publisher("~route", Path, queue_size=1, latch=True)
+        self.pub_geo = rospy.Publisher("~route_geojson", String, queue_size=1, latch=True)
+        self.pub_status = rospy.Publisher("~status", String, queue_size=2)
+        self.pub_active = rospy.Publisher("~active", Bool, queue_size=2)
+        self.pub_speed = rospy.Publisher("~speed_limit", Float32, queue_size=2)
+        self.pub_corr = rospy.Publisher("~corridor", OccupancyGrid, queue_size=1, latch=True)
+        self.pub_events = rospy.Publisher("~events", String, queue_size=20)
+        rospy.Subscriber(gp("~status_topic", "/localization/status"), DiagnosticStatus, self.on_status, queue_size=5)
+        if gp("~joy_topic", "/joy_teleop/cmd_vel"):      # "" = ignore the joystick (shadow evaluation only)
+            rospy.Subscriber(gp("~joy_topic", "/joy_teleop/cmd_vel"), Twist, self.on_joy, queue_size=5)
+        rospy.Subscriber(gp("~live_grid_topic", "/nav/live_traversability/grid"), OccupancyGrid, self.on_grid,
+                         queue_size=1, buff_size=2 ** 22)
+        self.stop_latched = False
+        self.gate_hold = (None, -1e9)          # hold reason of the velocity gate, time
+        self.gate_presses = None               # the gate's count of fresh dead-man presses
+        self.gate_state_timeout = float(gp("~gate_state_timeout_s", 1.5))
+        rospy.Subscriber(gp("~gate_stop_topic", "/nav/cmd_gate/stop_latched"), Bool, self.on_gate_stop, queue_size=2)
+        rospy.Subscriber(gp("~gate_state_topic", "/nav/cmd_gate/state"), String, self.on_gate_state, queue_size=5)
+        self.exe = actionlib.SimpleActionClient(gp("~exe_path_action", "/move_base_flex/exe_path"), ExePathAction)
+        rospy.Service("~plan_route", PlanRoute, self.srv_plan)
+        rospy.Service("~get_path_graph", GetPathGraph, self.srv_graph)
+        rospy.Service("~pause", Trigger, self.srv_pause)
+        rospy.Service("~resume", Trigger, self.srv_resume)
+        rospy.Service("~door_confirm", Trigger, self.srv_door_confirm)
+        rospy.Service("~accept_reroute", Trigger, self.srv_accept_reroute)
+        self.server = actionlib.SimpleActionServer("~follow_route", FollowRouteAction, execute_cb=self.execute,
+                                                   auto_start=False)
+        self.server.start()
+        if gp("~publish_global_costmap", True):
+            self.pub_costmap = rospy.Publisher("/umh_map/global_costmap", OccupancyGrid, queue_size=1, latch=True)
+            self.pub_costmap.publish(self.global_costmap(os.path.join(self.map_root, self.version, "products",
+                                                                      "costmap", "global_costmap.yaml")))
+        # an empty corridor until the first route (the local costmap's StaticLayer waits for a first map)
+        m = OccupancyGrid()
+        m.header.frame_id = self.map_frame
+        m.header.stamp = rospy.Time.now()
+        m.info.resolution, m.info.width, m.info.height = 0.2, 1, 1
+        m.info.origin.orientation.w = 1.0
+        m.data = [0]
+        self.pub_corr.publish(m)
+        self.speed = 0.0
+        self.t_status = 0.0
+        rospy.Timer(rospy.Duration(1.0 / 5.0), self.heartbeat)
+        rospy.loginfo("route_manager: map %s, graph %d edges (%s)", self.version, len(self.router.edges), gpath)
+
+    def load_static(self, vdir):
+        """The version's products, read once: obstacles of the static map (cap near unexpected obstacles, room for the
+        final turn, walls of narrow passages) and the static configuration space (route shaping, corridor, narrow
+        passages). Without them routes follow the graph as is and every live obstacle near the robot caps the speed."""
+        t0 = time.time()
+        try:
+            g, L = PS.read_static(vdir)
+        except Exception as e:
+            rospy.logwarn("route_manager: static map layers not loaded (%s): no route shaping, every live obstacle near "
+                          "the robot caps the speed at %.2f m/s", e, self.mission.p["near_speed"])
+            return
+        tol = self.mission.p["near_static_tol_m"]
+        mask = RC.static_obstacle_mask(L["cls"], L["reasons"], g.res, tol)
+        raw = RC.static_obstacle_mask(L["cls"], L["reasons"], g.res, 0.0)
+        self.mission.set_static_obstacles(g, mask, raw)
+        rospy.loginfo("route_manager: static obstacles %dx%d @ %.1f m (%d cells, tolerance %.1f m) explain live obstacles",
+                      g.nx, g.ny, g.res, int(mask.sum()), tol)
+        try:
+            with open(os.path.join(vdir, "products", "manifest.yaml")) as f:
+                gparams = (yaml.safe_load(f).get("params") or {}).get("graph") or {}
+        except (OSError, ValueError):
+            gparams = {}
+        cs = PS.CSpace.from_layers(g, L, self.mission.shp, gparams)
+        self.mission.set_cspace(cs)
+        rospy.loginfo("route_manager: static c-space (walkable %s: %.0f m2) for route shaping / corridor in %.1f s",
+                      self.mission.shp["walkable"], cs.W.sum() * g.res ** 2, time.time() - t0)
+
+    def refresh_features(self):
+        """Doors / narrow zones of the map annotations, re-read when the file changed (the GUI adds points)."""
+        try:
+            mt = os.path.getmtime(self.annotations)
+        except OSError:
+            mt = None
+        if mt == self.features_mtime:
+            return
+        self.features_mtime = mt
+        try:
+            doors, zones = PS.load_features(self.annotations, os.path.join(self.map_root, self.version),
+                                            self.router.enu, self.version)
+        except Exception as e:
+            rospy.logwarn("route_manager: annotations %s not read (%s)", self.annotations, e)
+            return
+        self.mission.set_cspace(self.mission.cs, doors, zones)
+        rospy.loginfo("route_manager: %d doors, %d narrow zones from %s", len(doors), len(zones), self.annotations)
+
+    def global_costmap(self, yml):
+        """products/costmap/global_costmap (map_server 'raw' semantics: 0..99 cost, 100 lethal, 255 -> -1 unknown)."""
+        from PIL import Image
+        with open(yml) as f:
+            meta = yaml.safe_load(f)
+        img = np.array(Image.open(os.path.join(os.path.dirname(yml), meta["image"])))
+        a = np.flipud(img).astype(np.int16)          # image row 0 = max y
+        a[a == 255] = -1
+        m = OccupancyGrid()
+        m.header.frame_id = self.map_frame
+        m.header.stamp = rospy.Time.now()
+        m.info.map_load_time = m.header.stamp
+        m.info.resolution = float(meta["resolution"])
+        m.info.height, m.info.width = a.shape
+        m.info.origin.position.x, m.info.origin.position.y = float(meta["origin"][0]), float(meta["origin"][1])
+        m.info.origin.orientation.w = 1.0
+        m.data = a.astype(np.int8).ravel().tolist()
+        rospy.loginfo("route_manager: global costmap %dx%d @ %.2f m on /umh_map/global_costmap", a.shape[1], a.shape[0],
+                      m.info.resolution)
+        return m
+
+    def log(self, s):
+        rospy.loginfo(s)
+        self.pub_events.publish(String(data=json.dumps({"t": rospy.get_time(), "event": s})))
+
+    # ------------------------------------------------------------------ inputs
+    def on_status(self, msg):
+        self.loc = (msg.message.strip().upper(), rospy.get_time())
+
+    def on_joy(self, msg):
+        if abs(msg.linear.x) > 1e-3 or abs(msg.angular.z) > 1e-3 or self.joy_counts_zero:
+            self.joy_t = rospy.get_time()
+
+    joy_counts_zero = True     # teleop_twist_joy publishes only while the dead-man button is held
+
+    def on_gate_stop(self, msg):
+        """The velocity gate's autonomy STOP: latched -> pause the route; released -> resume the route it paused."""
+        t = rospy.get_time()
+        with self.lock:
+            was, self.stop_latched = self.stop_latched, bool(msg.data)
+            if self.stop_latched and not was:
+                if self.mission.pause(t, "stop"):
+                    self.exe.cancel_all_goals()
+                    self.ctrl = {"state": "idle"}
+                self.log("autonomy STOP latched by the velocity gate")
+            elif was and not self.stop_latched:
+                if self.mission.state == M.PAUSED and self.mission.paused_by == "stop":
+                    self.mission.resume(t)
+                self.log("autonomy STOP released")
+
+    def on_gate_state(self, msg):
+        try:
+            st = json.loads(msg.data)
+        except ValueError:
+            return
+        reason = st.get("reason")
+        self.gate_hold = (reason if reason in CG.HOLD_REASONS and reason != "stop_latched" else None, rospy.get_time())
+        self.gate_presses = (st.get("deadman") or {}).get("presses")
+
+    def on_grid(self, msg):
+        g = GridSpec(msg.info.origin.position.x, msg.info.origin.position.y, msg.info.resolution, msg.info.width,
+                     msg.info.height)
+        d = np.asarray(msg.data, np.int8).reshape(g.shape)
+        try:
+            T = tf_matrix(self.tf_buf.lookup_transform(msg.header.frame_id, self.map_frame, msg.header.stamp,
+                                                       rospy.Duration(0.05)))
+        except (tf2_ros.LookupException, tf2_ros.ExtrapolationException, tf2_ros.ConnectivityException):
+            try:
+                T = tf_matrix(self.tf_buf.lookup_transform(msg.header.frame_id, self.map_frame, rospy.Time(0)))
+            except (tf2_ros.LookupException, tf2_ros.ExtrapolationException, tf2_ros.ConnectivityException):
+                return
+        with self.lock:
+            self.live = {"grid": g, "lethal": d >= 100, "unknown": d < 0, "T_grid_map": T, "t": rospy.get_time()}
+
+    def robot_pose(self):
+        try:
+            ts = self.tf_buf.lookup_transform(self.map_frame, self.base_frame, rospy.Time(0))
+        except (tf2_ros.LookupException, tf2_ros.ExtrapolationException, tf2_ros.ConnectivityException):
+            return None, -1e9
+        T = tf_matrix(ts)
+        stamp = ts.header.stamp.to_sec()
+        # the stamp of map -> odom is future-dated (transform tolerance): age = now - stamp, clipped at 0
+        return (T[0, 3], T[1, 3], float(np.arctan2(T[1, 0], T[0, 0]))), min(stamp, rospy.get_time())
+
+    # ------------------------------------------------------------------ specs
+    def spec_from(self, req):
+        spec = {"allow_inferred": bool(req.allow_inferred), "start_from_robot": bool(req.start_from_robot),
+                "max_speed": float(getattr(req, "max_speed", 0.0) or 0.0)}
+        if req.route_geojson.strip():
+            mode, pts, props = RC.parse_geojson(req.route_geojson, self.router.enu)
+            spec.update(mode=mode, points=pts)
+            if props.get("allow_inferred") is not None:
+                spec["allow_inferred"] = spec["allow_inferred"] or bool(props["allow_inferred"])
+            if props.get("max_speed"):
+                spec["max_speed"] = float(props["max_speed"])
+            if props.get("final_yaw_deg") is not None:
+                spec["final_yaw_deg"] = float(props["final_yaw_deg"])
+        elif len(req.waypoints_lat):
+            spec.update(mode="via", points=RC.latlon_to_xy(self.router.enu, req.waypoints_lat, req.waypoints_lon))
+        elif len(req.waypoints_map):
+            spec.update(mode="via", points=np.array([[p.x, p.y] for p in req.waypoints_map]))
+        elif len(req.edge_ids):
+            v = req.map_version.strip()
+            if v in ("", self.version):
+                spec.update(mode="edges", edges=[int(e) for e in req.edge_ids])
+            else:
+                path = os.path.join(self.map_root, v, "products", "path_graph", "path_graph.yaml")
+                if not os.path.exists(path):
+                    raise ValueError("edge ids of map version %s (not available here): send the geometry" % v)
+                old = RC.GraphRouter.from_file(path)
+                spec.update(mode="follow", points=old.edges_polyline(req.edge_ids))
+        else:
+            raise ValueError("empty route request")
+        if spec["mode"] == "via" and len(spec["points"]) == 1:
+            spec["start_from_robot"] = True
+        return spec
+
+    # ------------------------------------------------------------------ services
+    def srv_plan(self, req):
+        self.refresh_features()
+        try:
+            spec = self.spec_from(req)
+            pose, _ = self.robot_pose()
+            m = M.Mission(self.router, self.mission.p, self.mission.rp, log=lambda s: None,
+                          shape_params=self.mission.shp)
+            m.set_cspace(self.mission.cs, self.mission.doors, self.mission.zones)
+            ok, msg, route = m.start(rospy.get_time(), spec, None if pose is None else pose[:2])
+        except Exception as e:
+            return PlanRouteResponse(ok=False, message=str(e), map_version=self.version)
+        if not ok:
+            return PlanRouteResponse(ok=False, message=msg, map_version=self.version)
+        return PlanRouteResponse(ok=True, message=msg, route_geojson=json.dumps(self.geojson(route)),
+                                 length_m=route.length, driven_length_m=route.driven_length(),
+                                 inferred_length_m=route.inferred_length(), edge_ids=route.edges(),
+                                 map_version=self.version)
+
+    def srv_graph(self, req):
+        with open(self.graph_geojson_path) as f:
+            return GetPathGraphResponse(map_version=self.version, geojson=f.read())
+
+    def srv_pause(self, req):
+        with self.lock:
+            ok = self.mission.pause(rospy.get_time())
+            if ok:
+                self.exe.cancel_all_goals()
+        return TriggerResponse(success=ok, message=self.mission.state)
+
+    def srv_door_confirm(self, req):
+        with self.lock:
+            ok = self.mission.door_confirm(rospy.get_time(), "gui")
+        if ok:
+            self.log("door confirmed open by the operator (~door_confirm)")
+        return TriggerResponse(success=ok, message=self.mission.state if ok else "no door is being waited for")
+
+    def srv_accept_reroute(self, req):
+        with self.lock:
+            ok = self.mission.accept_reroute(rospy.get_time(), "gui")
+        if ok:
+            self.log("long re-route accepted by the operator (~accept_reroute)")
+        return TriggerResponse(success=ok, message=self.mission.state if ok else "no long re-route is waiting")
+
+    def srv_resume(self, req):
+        with self.lock:
+            if self.stop_latched:
+                return TriggerResponse(success=False, message="autonomy STOP latched: release it (cmd_gate ~set_stop "
+                                                              "false) to resume")
+            ok = self.mission.resume(rospy.get_time())
+        return TriggerResponse(success=ok, message=self.mission.state)
+
+    # ------------------------------------------------------------------ action
+    def geojson(self, route):
+        return route.geojson(self.router.enu, {"corridor_half_width_m":
+                                               [round(float(v), 2) for v in route.halfwidth(self.mission.rp)[::4]]},
+                             step=4)
+
+    def publish_route(self, route):
+        path = Path()
+        path.header.frame_id = self.map_frame
+        path.header.stamp = rospy.Time.now()
+        for x, y, a in zip(route.x, route.y, route.yaw):
+            ps = PoseStamped()
+            ps.header = path.header
+            ps.pose.position.x, ps.pose.position.y = float(x), float(y)
+            ps.pose.orientation.z, ps.pose.orientation.w = float(np.sin(a / 2)), float(np.cos(a / 2))
+            path.poses.append(ps)
+        self.pub_route.publish(path)
+        self.pub_geo.publish(String(data=json.dumps(self.geojson(route))))
+        self.corridor_ctr = None
+
+    def send_path(self, P, tag):
+        # stamps 0 = "latest transform": TEB transforms the plan with the stamp of its first pose; a route followed
+        # for minutes with a real stamp falls out of the tf cache ("Could not transform the global plan")
+        path = Path()
+        path.header.frame_id = self.map_frame
+        path.header.stamp = rospy.Time(0)
+        for x, y, a in P:
+            ps = PoseStamped()
+            ps.header = path.header
+            ps.pose.position.x, ps.pose.position.y = float(x), float(y)
+            ps.pose.orientation.z, ps.pose.orientation.w = float(np.sin(a / 2)), float(np.cos(a / 2))
+            path.poses.append(ps)
+        # the final turn in place (tag "align") is the only goal whose orientation matters
+        ang = np.radians(self.mission.p["final_turn_tol_deg"]) * 0.8 if tag == "align" else 3.14
+        ctl = {"align": self.align_controller, "narrow": self.narrow_controller}.get(tag, self.controller)
+        goal = ExePathGoal(path=path, controller=ctl,
+                           tolerance_from_action=True,
+                           dist_tolerance=self.dist_tol, angle_tolerance=float(ang))
+        self.ctrl = {"state": "active", "tag": tag, "sent": rospy.get_time()}
+        self.exe.send_goal(goal, done_cb=self.on_ctrl_done)
+
+    def on_ctrl_done(self, state, result):
+        oc = int(result.outcome) if result is not None else -1
+        with self.lock:
+            if oc == M.MBF_SUCCESS:
+                self.ctrl = {"state": "succeeded", "outcome": oc, "message": result.message}
+            elif oc == 101:       # canceled by us
+                self.ctrl = {"state": "idle", "outcome": oc}
+                return
+            else:
+                self.ctrl = {"state": "failed", "outcome": oc, "message": getattr(result, "message", "")}
+            self.ctrl_new = True
+
+    def execute(self, goal):
+        t0 = rospy.get_time()
+        self.refresh_features()
+        with self.lock:
+            if self.stop_latched:
+                self.server.set_aborted(FollowRouteResult(outcome=3, message="autonomy STOP latched: release it first"))
+                return
+            try:
+                spec = self.spec_from(goal)
+            except Exception as e:
+                self.server.set_aborted(FollowRouteResult(outcome=3, message=str(e)))
+                return
+            pose, _ = self.robot_pose()
+            ok, msg, route = self.mission.start(t0, spec, None if pose is None else pose[:2])
+            if not ok:
+                self.server.set_aborted(FollowRouteResult(outcome=3, message=msg))
+                return
+            self.publish_route(route)
+        if not self.exe.wait_for_server(rospy.Duration(5.0)):
+            with self.lock:
+                self.mission.cancel(rospy.get_time())
+            self.server.set_aborted(FollowRouteResult(outcome=1, message="move_base_flex exe_path not available"))
+            return
+        rate = rospy.Rate(self.tick_hz)
+        result = None
+        while not rospy.is_shutdown():
+            if self.server.is_preempt_requested():
+                with self.lock:
+                    self.execute_cmds(self.mission.cancel(rospy.get_time()))
+                result = (M.CANCELED, "canceled")
+                break
+            with self.lock:
+                try:
+                    cmds = self.tick()
+                    fb = self.mission.feedback()
+                except Exception as e:      # a bug in the core must not leave the route active on the last path
+                    rospy.logerr("route_manager: mission tick failed: %s\n%s", e, traceback.format_exc())
+                    self.exe.cancel_all_goals()
+                    self.ctrl = {"state": "idle"}
+                    cmds = self.mission.fail_internal(rospy.get_time(), "%s: %s" % (type(e).__name__, e))
+                    self.execute_cmds(cmds)
+                    self.log("internal error in the route manager (%s): route ended FAILED" % e)
+                    fb = self.mission.feedback()
+                done = [c for c in cmds if c[0] == "done"]
+            self.server.publish_feedback(FollowRouteFeedback(
+                state=fb["state"], message=fb["message"], progress_m=fb["progress_m"], remaining_m=fb["remaining_m"],
+                length_m=fb["length_m"], speed_limit=fb["speed_limit"],
+                cross_track_m=fb["cross_track_m"] if fb["cross_track_m"] is not None else -1.0,
+                current_edge=fb["current_edge"] if fb["current_edge"] is not None else -1,
+                localization_status=str(self.loc[0])))
+            if done:
+                result = done[0][1:]
+                break
+            rate.sleep()
+        res = FollowRouteResult(outcome=OUTCOME.get(result[0], 1) if result else 1,
+                                message=result[1] if result else "shutdown",
+                                distance_travelled_m=self.mission.travelled, duration_s=rospy.get_time() - t0,
+                                route_geojson=json.dumps(self.geojson(self.mission.route)) if self.mission.route else "")
+        if result and result[0] == M.SUCCEEDED:
+            self.server.set_succeeded(res)
+        elif result and result[0] == M.CANCELED:
+            self.server.set_preempted(res)
+        else:
+            self.server.set_aborted(res)
+
+    def tick(self):
+        t = rospy.get_time()
+        pose, pose_t = self.robot_pose()
+        hold = self.gate_hold[0] if t - self.gate_hold[1] <= self.gate_state_timeout else None
+        obs = {"pose": pose, "pose_t": pose_t, "loc_status": self.loc[0], "loc_t": self.loc[1],
+               "joy": t - self.joy_t <= self.joy_hold, "ctrl": dict(self.ctrl), "ctrl_new": self.ctrl_new,
+               "live": self.live, "hold": hold, "deadman_presses": self.gate_presses,
+               "stop_latched": self.stop_latched}
+        self.ctrl_new = False
+        cmds = self.mission.tick(t, obs)
+        self.execute_cmds(cmds)
+        if pose is not None and self.mission.route is not None:
+            self.update_corridor(pose)
+        return cmds
+
+    def execute_cmds(self, cmds):
+        for c in cmds:
+            if c[0] == "send_path":
+                self.send_path(c[1], c[2])
+            elif c[0] == "stop":
+                self.exe.cancel_all_goals()
+                self.ctrl = {"state": "idle"}
+            elif c[0] == "speed_limit":
+                self.speed = float(c[1])
+            elif c[0] == "route":
+                self.publish_route(c[1])
+
+    def update_corridor(self, pose):
+        if self.corridor_ctr is not None and np.hypot(pose[0] - self.corridor_ctr[0],
+                                                      pose[1] - self.corridor_ctr[1]) < self.corridor_size / 4:
+            return
+        self.corridor_ctr = (pose[0], pose[1])
+        g, data = RC.corridor_wall_grid(self.mission.route, pose[:2], self.corridor_size, 0.2, self.mission.rp,
+                                        s0=self.mission.tracker.s, cs=self.mission.cs)
+        m = OccupancyGrid()
+        m.header.frame_id = self.map_frame
+        m.header.stamp = rospy.Time.now()
+        m.info.resolution = g.res
+        m.info.width, m.info.height = g.nx, g.ny
+        m.info.origin.position.x, m.info.origin.position.y = g.x0, g.y0
+        m.info.origin.orientation.w = 1.0
+        m.data = data.ravel().tolist()
+        self.pub_corr.publish(m)
+
+    def heartbeat(self, _):
+        with self.lock:
+            st = self.mission.state
+            active = st in M.ACTIVE
+            self.pub_active.publish(Bool(data=active))
+            self.pub_speed.publish(Float32(data=self.speed if active else 0.0))
+            if rospy.get_time() - self.t_status >= 0.5:
+                self.t_status = rospy.get_time()
+                fb = self.mission.feedback()
+                fb["localization"] = self.loc[0]
+                fb["map_version"] = self.version
+                fb["stop_latched"] = self.stop_latched
+                self.pub_status.publish(String(data=json.dumps(fb)))
+
+
+if __name__ == "__main__":
+    rospy.init_node("route_manager")
+    RouteManager()
+    rospy.spin()

@@ -1,0 +1,20 @@
+# move_base_flex local costmap (TEB): live obstacles + the route corridor keep-out wall (route manager), inflation.
+# The static product is NOT used here by default: map artefacts on driven paths (docs/traversability_and_paths.md,
+# 1.2 % of the driven cells) would stop the controller; the corridor keeps it on the mapped paved path.
+global_frame: odom
+rolling_window: true
+width: 10.0
+height: 10.0
+resolution: 0.1
+track_unknown_space: false
+update_frequency: 5.0
+publish_frequency: 2.0
+plugins:
+  - {name: live_layer, type: "costmap_2d::ObstacleLayer"}
+  - {name: corridor_layer, type: "costmap_2d::StaticLayer"}
+  - {name: inflation_layer, type: "costmap_2d::InflationLayer"}
+live_layer:
+  track_unknown_space: false
+corridor_layer: {map_topic: /nav/route_manager/corridor, first_map_only: false, subscribe_to_updates: false,
+                 trinary_costmap: false, lethal_cost_threshold: 100, track_unknown_space: false, use_maximum: true}
+inflation_layer: {inflation_radius: 0.6, cost_scaling_factor: 6.0}

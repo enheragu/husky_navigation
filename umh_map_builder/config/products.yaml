@@ -1,0 +1,67 @@
+# Map products (umh_map_build.py products): every key is optional; the defaults live in the code
+# (products.PRODUCT_DEFAULTS, elevation.ELEVATION_DEFAULTS, traversability.TRAV_DEFAULTS, pathgraph.GRAPH_DEFAULTS).
+# Values below are the defaults, chosen for the Husky A200 on the UMH campus; see docs/traversability_and_paths.md.
+robot:
+  length_m: 0.99            # footprint (bumper to bumper) x width (outer wheel faces); base_link at its centre
+  width_m: 0.67
+  base_height_m: 0.132      # base_link above the ground (URDF base_footprint); the mapped offset is auto-calibrated
+  core_margin_m: 0.1        # footprint shrunk by this for the ground hints and the "core" validation
+grid:
+  res_m: 0.2                # = the map voxel size (the voxel tiles carry one centroid per 0.2 m voxel)
+  tile_m: 50.0              # product tiles = map tiles
+  max_block_m: 400.0        # processing blocks (bounded memory) ...
+  block_margin_m: 40.0      # ... with this overlap (ground tracing and neighbourhood filters)
+elevation:
+  robot_height_m: 1.00      # Ouster housing top ~1.0 m above the ground
+  overhead_margin_m: 0.25   # body band = (ground_band, 1.25 m]: points there are obstacles; above it: overhang
+  ground_merge_m: 0.16      # ground level = weighted mean of the points within this above the candidate
+  ground_band_m: 0.10
+  ground_support_frac: 0.5  # (no-hint mode) lowest level with >= this fraction of the best support
+  ground_median: 3          # 3x3 median of the ground levels (edge preserving)
+  fill_max_m: 1.0           # ground interpolation under walls / trunks
+  trace_support_frac: 0.05  # candidate levels for the ground tracing (the best supported within tolerance wins)
+  trace_tol_m: [0.30, 0.40, 0.50]   # continuity tolerance with neighbours at 1 / 2 / 3 cells
+  trace_hint_tol_m: 0.12
+  trace_hint_calibrate_m: 0.15
+traversability:
+  step_max_m: 0.08          # height jump to a neighbour (0.2-0.28 m baseline): Husky wheel r 0.165 m, conservative
+  step2_max_m: 0.12         # within 0.4 m (curbs smeared over two cells; a 15 deg ramp rises 0.107 m in 0.4 m)
+  step_min_neighbours: 2
+  step2_min_neighbours: 3
+  obstacle_min_m: 0.15      # in-cell points this high above the ground (the mapped ground is ~ +-5 cm thick)
+  obstacle_min_weight: 2.0
+  obstacle_single_min_m: 0.25   # a lone voxel in the body band counts from this height (ground layering is +-5-8 cm)
+  slope_soft_deg: 8.0       # accessibility ramps <= 8-10 % (4.6-5.7 deg); cost from 8 deg
+  slope_max_deg: 15.0       # lethal above (high Ouster mount, skid steering on side slopes, estimate noise)
+  rough_soft_m: 0.03
+  rough_max_m: 0.08
+  surface_enable: true
+  surface_grow_m: 25.0
+  surface_refl_abs_tol: 1.5
+  surface_refl_rel_tol: 0.25
+  surface_rough_paved_m: 0.025
+  surface_rough_unpaved_m: 0.04
+  surface_clutter_max: 0.25
+  surface_clutter_unpaved: 0.4
+  nonpaved_lethal: true     # never drive on grass / soil / gravel
+  uncertain_surface_lethal: false   # true: only paved-connected ground is traversable in the costmap
+  cost_slope: 40.0
+  cost_rough: 30.0
+  cost_surface_uncertain: 30.0
+  cost_not_driven: 5.0
+graph:
+  walkable: paved           # paved | traversable
+  trust_driven: true
+  hole_fill_m2: 2.0
+  center_margin_m: 0.05
+  center_hole_fill_m2: 8.0       # config-space holes (inflated trees, planters) filled...
+  center_hole_keep_cells: 10      # ...unless the robot drove within 2 m of them
+  min_component_m2: 20.0
+  spur_min_m: 8.0           # dead ends shorter than this are pruned (unless their tip was driven)
+  min_width_m: 0.91         # robot width + 2 x 0.12 m (inferred edges narrower than this are dropped)
+  cover_min_m: 1.2
+  driven_fraction: 0.6
+  indoor_overhang_m: 4.5
+costmap:
+  enable: true
+renders: true

@@ -1,0 +1,29 @@
+# blackbox_node (nav_blackbox). Topic lists come from launch/blackbox.launch (one definition for the node and the
+# continuous light bag). Sizes measured on the 2026-11-30 bags (docs/robot_runbook.md, "Black box").
+heavy_max_age_s: 100.0      # Ouster packets kept in RAM: 16 MB/s -> ~1.6 GB
+heavy_max_mb: 2200
+heavy_pre_s: 80.0           # heavy.bag of an incident: [T - 80 s, T + post_s]
+light_ring_s: 300.0
+light_max_mb: 300
+light_pre_s: 180.0          # light.bag of an incident: [T - 180 s, T + post_s]
+post_s: 15.0
+compression: lz4
+incidents_max_gb: 30.0      # <root>/incidents (oldest incident folders deleted first)
+light_max_gb: 15.0          # <root>/light continuous bags (~1.5 MB/min estimated: ~160 h of driving)
+min_free_gb: 15.0           # no heavy dump below this free space on the data disk
+grid_hz: 1.0                # /nav/live_traversability/grid -> /blackbox/live_grid
+costmap_hz: 0.5             # /move_base_flex/local_costmap/costmap -> /blackbox/local_costmap
+gui_api_log: /media/administrator/data/nav_gui_logs/nav_gui_api.jsonl
+ouster_metadata_service: /ouster/get_metadata
+ouster_metadata_search: /media/administrator/data/rosbags
+triggers:
+  stop: true
+  takeover: true
+  failed: true
+  blocked_s: 30.0
+  loc_lost: true
+  fastlio: true
+  button: -1                # proposal: 8 (PS) or 6 (share) held 1 s, after checking /joy_teleop/joy on the robot
+  button_hold_s: 1.0
+  min_interval_s: 30.0
+  max_per_hour: 12

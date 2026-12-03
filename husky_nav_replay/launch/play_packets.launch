@@ -1,0 +1,18 @@
+<launch>
+  <!-- DEV ONLY: makes the PC look like the robot for the 2026-11-30 bags:
+       rosbag play (with clock) of the packet topics + the replay node publishing /ouster/points and /ouster/imu.
+       Example: roslaunch husky_nav_replay play_packets.launch bag_dir:=<bag folder> -->
+  <arg name="bag_dir"/>
+  <arg name="metadata" default="$(arg bag_dir)/ouster_metadata.json"/>
+  <arg name="rate" default="1.0"/>
+  <arg name="start" default="0"/>
+  <arg name="duration" default="" doc="seconds to play, empty = all"/>
+  <arg name="backend" default="sdk"/>
+  <param name="/use_sim_time" value="true"/>
+  <include file="$(find husky_nav_replay)/launch/ouster_replay.launch">
+    <arg name="metadata" value="$(arg metadata)"/>
+    <arg name="backend" value="$(arg backend)"/>
+  </include>
+  <node pkg="husky_nav_replay" type="play_packets.sh" name="packet_player" output="screen" required="true"
+        args="$(arg bag_dir) $(arg rate) $(arg start) '$(arg duration)'"/>
+</launch>

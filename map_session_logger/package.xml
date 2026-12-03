@@ -1,0 +1,16 @@
+<?xml version="1.0"?>
+<package format="2">
+  <name>map_session_logger</name>
+  <version>0.1.0</version>
+  <description>Per-run keyframe recorder for the UMH map (session format map_session/1) and its reader library.</description>
+  <maintainer email="arvc@umh.es">ARVC</maintainer>
+  <license>BSD</license>
+  <buildtool_depend>catkin</buildtool_depend>
+  <exec_depend>rospy</exec_depend>
+  <exec_depend>nav_msgs</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>tf2_ros</exec_depend>
+  <exec_depend>python3-numpy</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
+</package>

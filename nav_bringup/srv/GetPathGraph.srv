@@ -1,0 +1,4 @@
+# The path graph of the map version in use, as GeoJSON (edges with all attributes, nodes), for the map frontend.
+---
+string map_version
+string geojson

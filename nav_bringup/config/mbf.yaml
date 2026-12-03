@@ -1,0 +1,23 @@
+# move_base_flex (mbf_costmap_nav) server
+planners:
+  - {name: GlobalPlanner, type: global_planner/GlobalPlanner}   # only for get_path / move_base (routes come from the graph)
+controllers:
+  - {name: TebLocalPlannerROS, type: teb_local_planner/TebLocalPlannerROS}
+  - {name: TebAlign, type: teb_local_planner/TebLocalPlannerROS}        # final turn in place (teb.yaml TebAlign)
+  - {name: TebNarrow, type: teb_local_planner/TebLocalPlannerROS}       # narrow passages / doors (teb.yaml TebNarrow)
+recovery_behaviors: []
+global_frame: map
+robot_frame: base_link
+odom_topic: /odometry/wheel_fixed
+tf_timeout: 1.0
+controller_frequency: 10.0
+controller_patience: 3.0          # s without a valid command -> exe_path fails (route manager decides)
+controller_max_retries: 2
+planner_frequency: 0.0
+planner_patience: 5.0
+oscillation_timeout: 15.0
+oscillation_distance: 0.3
+force_stop_on_cancel: true        # publish zero velocity when the route manager cancels
+force_stop_at_goal: true
+shutdown_costmaps: false
+GlobalPlanner: {allow_unknown: false, default_tolerance: 0.3, use_dijkstra: true, lethal_cost: 253}
