@@ -7,7 +7,7 @@
  *   off[key]    why a control is not available now (shown in its tooltip and when it is tapped).
  *   ask[key]    confirmations (STOP never asks).
  *   info[key]   the ⓘ texts of the «Robot» section's groups.
- *   layers      names and legend texts of the layer control («Capas»): one «Fondo», «Puntos», and in «Avanzado» the
+ *   layers      names and legend texts of the layer control («Capas»): one «Fondo», the robot's paths, «Puntos», and in «Avanzado» the
  *               analysis layers; the legend lists only what is on the map.
  * The smoke test checks that every visible control has a non-empty help text.
  */
@@ -18,10 +18,10 @@ window.NAV_ES = {
         goto_one: 'Un destino: toca el sitio en el mapa (también sin pulsar nada antes, cuando no hay nada en marcha).',
         goto_multi: 'Ruta con paradas: cada toque añade una parada, en orden; la última es el destino.',
         goto_search: 'Buscar un edificio (va a su entrada) o un punto marcado.',
-        goto_lab: 'Volver al laboratorio: hasta el punto de relevo; el pasillo final y el aparcamiento se hacen con el mando.',
+        goto_lab: 'Volver al laboratorio: el último tramo es un pasillo estrecho; irá despacio y se parará si hay algo en medio.',
         goto_poi: 'Marcar un punto o una puerta en el mapa (se guarda con el mapa, para todos). También: clic derecho o pulsación larga en el mapa.',
         goto_saved: 'Cargar una ruta guardada (la ves antes de enviarla).',
-        lab: 'Volver al laboratorio: ruta hasta el punto de relevo (la ves antes de enviarla); el pasillo final y el aparcamiento se hacen con el mando.',
+        lab: 'Volver al laboratorio (ves la ruta antes de enviarla): el último tramo es un pasillo estrecho; irá despacio y se parará si hay algo en medio.',
         mark: 'Marcar en el mapa, para todos: una puerta (toca un lado y el otro), un obstáculo que has visto o un punto. Se guarda con el mapa.',
         mark_puerta: 'Marcar una puerta: el mapa se acerca; toca un lado del hueco (A) y luego el otro (B). El centro y el ancho salen de los dos toques.',
         mark_obstaculo: 'Marcar un obstáculo que has visto (obras, un banco, algo que no está en el mapa): se dibuja para todos; el planificador no lo usa.',
@@ -31,6 +31,7 @@ window.NAV_ES = {
         incident_btn: '⚑ Incidencia: guarda AHORA lo que ha pasado (estado de esta página y, si está arrancado, el grabador de datos del robot). Después puedes añadir una nota. Funciona siempre, también sin tener el control.',
         view_switch: 'Operación: lo justo para llevar y ver el robot. Avanzado: además capas de análisis, modos de robot.launch, detalles, depuración y gestión de rutas y puntos (para desarrollo).',
         lay_base: 'Fondo del mapa: uno solo. Mapa del robot (lo que ha mapeado), foto aérea (PNOA, IGN), OSM o ninguno.',
+        lay_paths: 'Caminos del robot: por dónde ha pasado (verde) y los deducidos del mapa (ámbar). Quitarlos solo limpia el mapa: las rutas siguen yendo por ellos.',
         lay_points: 'Puntos marcados (laboratorio, entradas, puertas, obstáculos…): se ven a partir de un zoom razonable.',
         lay_adv: 'Capas de análisis (solo en Avanzado).',
         live_strip: 'La ruta en marcha mientras preparas otra cosa: su estado y «Pausa» siempre a mano.',
@@ -57,7 +58,7 @@ window.NAV_ES = {
         saved_select: 'Cargar una ruta guardada para verla y enviarla.',
         route_name: 'Nombre con el que se guarda la ruta.',
         poi_name: 'Nombre del punto (p. ej. «Entrada Quorum V»).',
-        poi_kind: 'Tipo: punto, puerta, obstáculo (solo se dibuja), entrada de edificio («Ir a edificio» va ahí), paso estrecho, laboratorio (aparcamiento) o punto de relevo (desde ahí se sigue con el mando).',
+        poi_kind: 'Tipo: punto, puerta, obstáculo (solo se dibuja), entrada de edificio («Ir a edificio» va ahí), paso estrecho o laboratorio (aparcamiento).',
         poi_door: 'Tipo de puerta: automática (corredera, se abre sola) o manual (alguien la abre).',
         poi_glass: 'Acristalada: el LiDAR ve mal el cristal; se anota para la percepción.',
         diag: 'Copiar diagnóstico: estado, eventos y últimos comandos, para pegarlos en un informe.',
@@ -80,7 +81,7 @@ window.NAV_ES = {
         estop_chip: 'La seta de emergencia del robot está pulsada: los motores no tienen corriente.',
         info: 'Explicación de este grupo de botones.',
         legend: 'Leyenda: solo lo que se ve ahora en el mapa.',
-        layers: 'Capas del mapa: el fondo (mapa del robot, foto aérea, OSM o ninguno) y los puntos marcados; en Avanzado, además las capas de análisis. La leyenda dice qué es cada color.',
+        layers: 'Capas del mapa: el fondo (mapa del robot, foto aérea, OSM o ninguno), los caminos del robot y los puntos marcados; en Avanzado, además las capas de análisis. La leyenda dice qué es cada color.',
         zoom_in: 'Acercar el mapa.',
         zoom_out: 'Alejar el mapa.',
         bubble_close: 'Cerrar.',
@@ -108,7 +109,7 @@ window.NAV_ES = {
         door_confirm: ['Puerta abierta: cruzar', 'Confirma que la puerta que espera el robot está abierta: cruza despacio y recto (si el LiDAR ve algo en el paso, no cruza). En puertas de cristal el LiDAR puede no ver el cristal: mira tú. También vale soltar y volver a pulsar L2.'],
         accept_reroute: ['Aceptar rodeo', 'La ruta está bloqueada y la única alternativa por los caminos recorridos es mucho más larga que lo que quedaba: acéptala para que el robot siga por ella. Alternativas: pasar el obstáculo con el mando o cancelar.'],
         finish: ['Terminar aquí', 'El robot está a pocos metros del destino y no puede acercarse más: la ruta se da por terminada donde está.'],
-        goto_lab: ['Volver al lab', 'Prepara la ruta de vuelta al laboratorio (hasta el punto de relevo; la ves antes de enviarla).'],
+        goto_lab: ['Volver al lab', 'Prepara la ruta de vuelta al laboratorio (la ves antes de enviarla).'],
         change_dest: ['Cambiar destino', 'Vuelve a elegir el destino tocando el mapa.'],
         poi_redo: ['Rehacer lados', 'Toca otra vez un lado de la puerta y luego el otro.'],
         incident: ['⚑ Incidencia', 'Guarda AHORA lo que ha pasado (estado de esta página y, si está arrancado, el grabador de datos del robot). Después puedes añadir una nota.'],
@@ -181,15 +182,17 @@ window.NAV_ES = {
         control: 'Solo un navegador manda (enviar rutas, armar, modos, puntos); los demás miran. «Tomar el control» se lo quita a quien lo tenga (se le avisa). Se libera solo tras {min} min sin actividad. El STOP funciona siempre en todos.'
     },
     modes: { record: 'Grabar mapa', localize: 'Localizar', nav: 'Navegar' },
-    kinds: { entrada: 'Entrada', puerta: 'Puerta', punto: 'Punto', home: 'Laboratorio', handover: 'Punto de relevo (seguir a mano)', estrecho: 'Paso estrecho', obstaculo: 'Obstáculo' },
+    kinds: { entrada: 'Entrada', puerta: 'Puerta', punto: 'Punto', home: 'Laboratorio', estrecho: 'Paso estrecho', obstaculo: 'Obstáculo' },
     layers: {
         base: { umh: 'Mapa del robot', pnoa: 'Foto aérea (PNOA)', osm: 'OSM', none: 'Ninguno' },
+        paths: 'Caminos del robot',
         points: 'Puntos marcados',
-        kinds: { lab: 'Laboratorio y relevo', entrada: 'Entradas', puerta: 'Puertas', obstaculo: 'Obstáculos', estrecho: 'Pasos estrechos', punto: 'Otros puntos' },
+        kinds: { lab: 'Laboratorio', entrada: 'Entradas', puerta: 'Puertas', obstaculo: 'Obstáculos', estrecho: 'Pasos estrechos', punto: 'Otros puntos' },
         adv: { trav: 'Transitabilidad', cov: 'Cobertura de OSM', occ: 'Ocupación local (completa)', trail: 'Rastro recorrido', cover: 'Cubierto / interior',
                osment: 'Entradas de OSM', refs: 'Rutas guía' },
         legend: {
             driven: 'camino recorrido (se puede ir)', inferred: 'no recorrido (solo con la opción)', route: 'ruta en marcha', preview: 'ruta propuesta',
+            detour: { driving: 'rodeo en marcha (esquiva un obstáculo)', proposed: 'rodeo propuesto (espera a que lo aceptes)' },
             narrow: 'paso estrecho (despacio)', door: 'puerta en la ruta', obstacle: 'obstáculo cerca del robot (magenta: imprevisto)',
             trav: [['libre', 1], ['costoso', 2], ['no transitable por el suelo (césped, arena)', 3], ['pendiente / rugoso', 4], ['escalón', 5], ['obstáculo', 6]],
             cov: [['camino de OSM recorrido', 'ok'], ['en el mapa, no recorrido', 'warn'], ['no recorrido ni mapeado', 'bad']],

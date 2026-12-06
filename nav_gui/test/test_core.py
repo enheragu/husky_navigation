@@ -467,7 +467,7 @@ class TestPoisAndLog(unittest.TestCase):
         path = os.path.join(root, "annotations", "pois.json")
         st = PoiStore(path, root, "v0001", ENU, host="robot")
         pois = st.list()
-        self.assertEqual(sorted(p["id"] for p in pois), ["lab_arvc", "lab_arvc_relevo"])          # seeded once
+        self.assertEqual(sorted(p["id"] for p in pois), ["lab_arvc"])                             # seeded once
         lab = [p for p in pois if p["id"] == "lab_arvc"][0]
         self.assertEqual((lab["kind"], lab["placed"]), ("home", "latlon"))     # marked on v0002 (absent here)
         lx, ly = st._xy(lab["lat"], lab["lon"])                                  # x / y from its lat / lon here
@@ -611,6 +611,13 @@ class TestOperatorCards(unittest.TestCase):
         if husky is not None:
             m.on_husky(dict({"battery_voltage": 26.0, "charge_estimate": 0.8}, **husky))
         return m.live()
+
+    def test_detour_and_reverse(self):
+        ll = [[38.2764, -0.6897], [38.2765, -0.6898]]
+        d = self.feed(state="DETOUR", v=-0.14, detour_latlon=ll)
+        self.assertEqual((d["card"]["title"], d["mission"]["detour_latlon"]), ("Rodeando un obstáculo", ll))
+        self.assertIn("marcha atrás 0.14 m/s", d["card"]["text"])
+        self.assertNotIn("atrás", self.feed(v=0.4)["card"]["text"])
 
     def test_near_goal_finish(self):
         c = self.feed(state="BLOCKED", no_alternative="long_reroute", code="long_reroute", blockage={"dist_m": 0.5},
@@ -809,6 +816,10 @@ class TestHealth(unittest.TestCase):
         x = sum(math.sqrt(i) for i in range(300000))                         # noqa: F841 burn a little CPU
         out = s.sample(time.monotonic())
         self.assertIn("nav_gui (this)", out["nodes"])
+        s.pids = {"/nav_gui": os.getpid()}                                   # registered at the master: listed once
+        s.sample(time.monotonic())
+        time.sleep(0.02)
+        self.assertEqual(list(s.sample(time.monotonic())["nodes"]), ["/nav_gui"])
         self.assertIn("/", [d["path"] for d in H.disks({"sistema": "/", "nada": "/no/such/path"}).values()])
 
 

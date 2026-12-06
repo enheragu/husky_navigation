@@ -11,12 +11,11 @@ matters; the route manager stops before a door on the route, waits for it to ope
 than the robot + DOOR_MARGIN_M is flagged), estrecho (a narrow-passage zone: radius_m around the point, default 5 m;
 routes through it run in the route manager's narrow-passage mode), punto, obstaculo (something in the way seen by the
 operator, e.g. a bench or works: drawn for everyone, not used by the planner), home (the lab parking spot where outings
-start and end), handover (where the operator takes over with the joystick on the way home).
+start and end: «Volver al lab» goes there).
 
 A missing file is created with the ARVC lab (measured on map v0002: both 2026-11-30 sessions start and end within
-3-11 cm of the parking spot): «Laboratorio ARVC» (home) and «Laboratorio ARVC — relevo» (handover: ~55 m before it,
-where the narrow passage opens). They are ordinary points afterwards (editable; deleting leaves a tombstone, so they
-do not come back).
+3-11 cm of the parking spot): «Laboratorio ARVC» (home). It is an ordinary point afterwards (editable; deleting leaves
+a tombstone, so it does not come back).
 """
 import math
 import os
@@ -29,18 +28,15 @@ import numpy as np
 
 from umh_map_builder import annotations as A
 
-KINDS = ("entrada", "puerta", "punto", "home", "handover", "estrecho", "obstaculo")
+KINDS = ("entrada", "puerta", "punto", "home", "estrecho", "obstaculo")
 ZONE_RADIUS_M = 5.0               # default radius of a narrow-passage zone (route manager path_shape zone_radius_m)
 SEEDS = [
     {"id": "lab_arvc", "name": "Laboratorio ARVC", "kind": "home", "lat": 38.2761516, "lon": -0.6891473,
      "map_version": "v0002", "x": 90.35, "y": -65.30, "yaw_deg": 13.0,
      "note": "Aparcamiento del laboratorio: aquí empiezan y acaban las salidas. Pasillo estrecho (0,4-0,6 m de holgura "
-             "a cada lado): se aparca con el mando."},
-    {"id": "lab_arvc_relevo", "name": "Laboratorio ARVC — relevo", "kind": "handover", "lat": 38.2757102,
-     "lon": -0.6889803, "map_version": "v0002", "x": 105.0, "y": -114.3, "home": "lab_arvc",
-     "note": "Los últimos ~55 m (pasillo estrecho) y el aparcamiento se hacen con el mando (L1 + stick)."},
+             "a cada lado)."},
 ]
-EDITABLE = ("name", "kind", "note", "home", "building", "heading_deg", "width_m", "yaw_deg", "door", "glass", "radius_m")
+EDITABLE = ("name", "kind", "note", "building", "heading_deg", "width_m", "yaw_deg", "door", "glass", "radius_m")
 DOORS = ("auto", "manual")
 ROBOT_WIDTH_M = 0.67              # route_core ROUTE_MGR_DEFAULTS robot_width_m
 DOOR_MARGIN_M = 0.2               # a door narrower than the robot + this is suspicious («¿has marcado bien los lados?»)
@@ -166,9 +162,8 @@ class PoiStore(object):
             p.update(name=name, kind=kind, lat=round(lat, 7), lon=round(lon, 7), map_version=self.version,
                      x=round(x, 3), y=round(y, 3), anchors=A.anchor((x, y), self.keyframes(self.version)),
                      edited=A.now_iso(), edited_by="%s (%s)" % (self.host, client))
-            for k in ("note", "home"):
-                if body.get(k) not in (None, ""):
-                    p[k] = str(body[k])[:300]
+            if body.get("note") not in (None, ""):
+                p["note"] = str(body["note"])[:300]
             for k in ("heading_deg", "width_m", "yaw_deg"):
                 if body.get(k) not in (None, ""):
                     p[k] = round(float(body[k]), 2)

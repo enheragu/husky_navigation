@@ -78,7 +78,7 @@ class CpuSampler(object):
             self.pids = node_pids(self.master, self.wanted, self.caller)
             self.t_pids = now
         pids = dict(self.pids)
-        pids.update(self.own)
+        pids.update({n: p for n, p in self.own.items() if p not in self.pids.values()})     # once, by its node name
         out = {}
         for n, pid in pids.items():
             r = proc_cpu(pid)

@@ -410,7 +410,8 @@ def card(s, mode=None):
         lim = max(mi.get("speed_limit") or 0.0, 0.3)          # starting / braking: not the momentary limit
         text = "quedan %s" % _mmss(left / (lim * 0.85)) if total else ""
         if v is not None:
-            text += (" · " if text else "") + "%.2f m/s" % (v if abs(v) >= 0.03 else 0.0)
+            text += (" · " if text else "") + ("marcha atrás " if v <= -0.03 else "") + \
+                "%.2f m/s" % (abs(v) if abs(v) >= 0.03 else 0.0)
         level, sec = "ok", lab + cancel
         if stopped:
             level = "warn"
@@ -785,7 +786,7 @@ class NavModel(object):
                                         "paused_by", "hold", "travelled_m", "reroutes", "map_version", "code",
                                         "error", "stuck", "reroute_in_s", "no_alternative", "final_yaw_deg",
                                         "narrow", "narrow_gap_m", "block_narrow", "door", "shaped",
-                                        "long_reroute", "warnings")} \
+                                        "long_reroute", "detour_latlon", "warnings")} \
                 if mi else {}
             if mi.get("blockage"):
                 m["blockage_m"] = _r(mi["blockage"].get("dist_m"), 1)

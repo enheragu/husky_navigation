@@ -297,6 +297,7 @@ mission computes the limit, the gate applies it.
   `reroute_in_s` (BLOCKED: seconds to the re-route), `stuck` (BLOCKED by no progress or controller failures),
   `no_alternative` (BLOCKED waiting: `blocked` / `alternative_inferred` / `dest_blocked` / `long_reroute` /
   `near_goal` / `goal_blocked`), `long_reroute` (`length_m`, `remaining_m`, `cap_m`, `edge`, `path_latlon`);
+- `detour_latlon` (DETOUR: the detour being driven, `[[lat, lon], ...]` from where it was planned to the rejoin point);
 - `code` (why it was refused, waits or ended: `no_route`, `needs_inferred`, `far_from_start`, `no_pose`,
   `loc_timeout`, `blocked`, `alternative_inferred`, `dest_blocked`, `long_reroute`, `near_goal`, `goal_blocked`,
   `goal_reached`, `goal_reached_near`, `goal_reached_no_turn`, `canceled`, `internal_error`: an exception in the
@@ -550,9 +551,8 @@ of it):
 | L2b the hall in front of the lab (90.1, -69.7) -> relevo, empty | SUCCEEDED, 50 m in 232 s, 0.22 m/s mean, 0 contacts |
 | L3-L10 relevo -> the hall, seeded random boxes (0.3-0.5 m, against a wall or anywhere: gaps 0.43-1.04 m) and people standing 20-60 s | 8 of 8 without contact: stopped 3.8-6.3 m before the first obstacle (narrow blockage, card «Modo estrecho: paso bloqueado»), waited, no alternative (one way in), waited for the operator until the scenario's 420 s; a person who walks away clears it and the robot goes on (L8). It never squeezes past a box: no gap left is wide enough for the footprint + TebNarrow's 2 x 12 cm |
 
-«Volver al laboratorio» therefore drives to the relevo point; the last corridor and the parking spot are for the
-joystick: parked, the walls are within 1-8 cm of the footprint, so the robot neither reaches the spot nor leaves it on
-its own. Shaping, the same requests with `shape:=false` and with the default (all SUCCEEDED, 0 contacts): R1 (S1 start
+«Volver al lab» drives the corridor towards the parking spot and stops before it; the last meters are for the joystick:
+parked, the walls are within 1-8 cm of the footprint, so the robot neither reaches the spot nor leaves it on its own. Shaping, the same requests with `shape:=false` and with the default (all SUCCEEDED, 0 contacts): R1 (S1 start
 -> (-30, -48)) 132 -> 126 m, 271 -> 253 s (-7 %), min static clearance 0.40 -> 0.80 m; R2 ((-30, -48) -> (-128, -70))
 165 -> 141 m, 383 -> 321 s (-16 %); R3 ((120, -20) -> (170, -80), SE building) 127 -> 105 m, 309 -> 252 s (-18 %).
 

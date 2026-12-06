@@ -130,19 +130,22 @@ recorridos»). OSM ways are thin solid gray (steps thin magenta), context only, 
 recorridos», never «grafo». In «Avanzado» on a desktop, hovering an edge shows a tooltip.
 
 Always drawn, no checkbox: the robot arrow (color = localization) with its 2σ circle, the active route (blue, the done
-part gray; a finished route stays grayed and dashed), the route preview (blue dashed), the robot's paths, the live
-obstacles near the robot (magenta: only obstacles the static map does not explain, the route manager's rule
+part gray; a finished route stays grayed and dashed), the route preview (violet dashed), the live obstacles near
+the robot (magenta: only obstacles the static map does not explain, the route manager's rule
 `route_core.explained_by_static`) and the active route's marks: narrow stretches (amber dashed) and doors (cyan rings,
-dashed for glass doors; tooltip) from the route GeoJSON's `narrow_m` / `doors`. A long re-route waiting for the
-operator is drawn orange dashed (`long_reroute.path_latlon`).
+dashed for glass doors; tooltip) from the route GeoJSON's `narrow_m` / `doors`. In orange: the detour being driven
+around an obstacle (solid; `detour_latlon`, up to where it rejoins the route) or a long re-route waiting for the
+operator (dashed; `long_reroute.path_latlon`).
 
 **«Capas»** (one button, top right; preferences in `localStorage.navLayers3`):
 
 - **«Fondo»**: ONE of «Mapa del robot» (the map version's tiles), «Foto aérea (PNOA)», «OSM» (online OSM tiles, only
   when the GUI runs with `osm_online`) or «Ninguno». With any background but «Ninguno», the offline OSM layer
   (`osm.geojson`: footways and buildings) is drawn on top.
-- **«Puntos marcados»**: one toggle; in «Avanzado» also per-kind filters («Laboratorio y relevo», «Entradas»,
-  «Puertas», «Obstáculos», «Pasos estrechos», «Otros puntos»).
+- **«Caminos del robot»** (on by default): the path graph described above. Turning it off only clears the drawing;
+  destinations still snap to the paths and routes still follow them.
+- **«Puntos marcados»**: one toggle; in «Avanzado» also per-kind filters («Laboratorio», «Entradas», «Puertas»,
+  «Obstáculos», «Pasos estrechos», «Otros puntos»).
 - **«Análisis (Avanzado)»**, «Avanzado» only: «Transitabilidad», «Cobertura de OSM» (OSM walkable ways colored
   driven / inferred / not driven, from `driven_cover` / `graph_cover`), «Ocupación local (completa)» (the whole live
   grid), «Rastro recorrido» (on by default), «Cubierto / interior» (`products/cover.geojson`), «Entradas de OSM»,
@@ -159,7 +162,7 @@ a time, at least 1.2 s apart, generic client name, resumable: existing tiles are
 python3 -m nav_gui.basemap fetch --map-root <map_root> [--version <version>] [--pad-m 60] [--zmin 16] [--zmax 20] [--rate-s 1.2]
 ```
 
-The campus (map bounds + 60 m, z16-20) is 844 tiles, 10.5 MB, ~20 min. `deploy/push_to_robot.sh --map` copies the whole
+The campus (map bounds + 60 m, z16-20) is 1268 tiles, 15.8 MB, ~30 min. `deploy/push_to_robot.sh --map` copies the whole
 `<map_root>/cache/` to the robot, the PNOA cache included.
 
 **Follow the robot**: «⌖ Seguir robot» (bottom right), on by default in «Operación» (zoom 18.5 on the first pose). A
@@ -243,13 +246,11 @@ desktop, hovering while picking previews the snapped point (`/api/snap`).
   it opens or closes a popup). A tap during a one-destination preview does not move it: «Cambiar destino» or drag the
   marker.
 - **Search** («Ir a edificio…», «🔍»): OSM building names (accent-insensitive) and the marked points.
-- **«🏠 Volver al lab»** («Lab» on a phone): plans to the first marked point of kind `handover` («el laboratorio
-  (punto de relevo)»; the card shows that point's note, by default «Los últimos ~55 m (pasillo estrecho) y el
-  aparcamiento se hacen con el mando (L1 + stick).»); without one, to the `home` point with «El último tramo es un
-  pasillo estrecho: irá despacio y se parará si hay algo en medio.»; without either, a toast says so. The relevo is the
-  default because in the kinematic simulation the narrow-passage mode drives the ~51 m corridor (0.21 m/s) but stops
-  3-5 m before the parking spot (the map's columns there are within the footprint + 8 cm) and cannot leave the parked
-  pose (walls within ~1 cm); see [nav_bringup.md](nav_bringup.md).
+- **«🏠 Volver al lab»** («Lab» on a phone): plans to the marked point of kind `home` with «El último tramo es un pasillo
+  estrecho: irá despacio y se parará si hay algo en medio.»; without one, a toast says so. In the kinematic simulation
+  the narrow-passage mode drives the ~51 m corridor (0.21 m/s) but stops 3-5 m before the parking spot (the map's
+  columns there are within the footprint + 8 cm) and cannot leave the parked pose (walls within ~1 cm): the last meters
+  are for the joystick; see [nav_bringup.md](nav_bringup.md).
 - **«✚ Marcar ▾»**: «🚪 Puerta», «⚠ Obstáculo», «📍 Punto» (see [Marked points](#marked-points-pois-stored-with-the-map)).
 
 **Buildings** («Ir a este edificio» in a building's popup, or the search): the destination is the building's entrance
@@ -379,8 +380,7 @@ within 60 m: `session`, `stamp`, `dx` / `dy` in the keyframe's frame, `kf_yaw_de
 | `puerta` | «Puerta» | a door: the route manager stops ~1.2 m before it, waits for it to open and crosses slowly and perpendicular ([nav_bringup.md](nav_bringup.md)) |
 | `estrecho` | «Paso estrecho» | narrow zone, `radius_m` 0.5-50 (default 5), amber dashed circle: routes through it run in the route manager's narrow-passage mode |
 | `obstaculo` | «Obstáculo» | drawn in red for everyone; the planner does not use it |
-| `home` | «Laboratorio» | the lab's parking spot |
-| `handover` | «Punto de relevo (seguir a mano)» | where «Volver al lab» ends; the operator continues with the joystick |
+| `home` | «Laboratorio» | the lab's parking spot: where «Volver al lab» goes |
 | `punto` | «Punto» | any other place |
 
 **Doors**: `lat` / `lon` = the doorway center; `ends` [[lat, lon], [lat, lon]] = its two sides, `width_m`,
@@ -393,7 +393,7 @@ its two sides. A door narrower than the robot + 0.2 m (0.87 m; `~robot_width_m` 
 popup and the list («Puerta de 0.72 m: más estrecha que el robot (0.67 m) + 0.2 m. ¿Has marcado bien los lados? …»).
 
 **On the map**: small SVG icons per kind (automatic door = sliding panels, manual door = hinged leaf, entrance = arrow
-into a doorway, lab = house, relevo = joystick, point = pin, obstacle = red), name on hover. The lab and entrances are
+into a doorway, lab = house, point = pin, obstacle = red), name on hover. The lab and entrances are
 always shown, obstacles from zoom 17, doors, narrow zones, generic points and OSM entrances from zoom 18; below zoom 19
 points closer than 30 px are grouped in a dashed numbered box (tap: zoom in). Popup buttons: «Ir aquí», «Editar»,
 «Borrar» (in «Operación» «Borrar» only for obstacles); the list in the folded section offers «Ir», «Editar» and «🗑»
@@ -409,8 +409,8 @@ own map version at display time: a point marked on another version is re-project
 the version) and drawn with a dashed yellow outline («Marcado en el mapa vXXXX …» in «Avanzado»). Every map build
 also writes a copy re-projected onto the new version ([umh_map_builder.md](umh_map_builder.md#annotations-marked-points)),
 which the GUI does not read. The file is created with the lab: «Laboratorio ARVC» (`home`, the parking spot: both
-2026-11-30 sessions start and end within 3-11 cm of lat 38.2761516, lon -0.6891473, heading ~13°) and
-«Laboratorio ARVC — relevo» (`handover`, lat 38.2757102, lon -0.6889803); both editable and deletable.
+2026-11-30 sessions start and end within 3-11 cm of lat 38.2761516, lon -0.6891473, heading ~13°),
+editable and deletable.
 
 **Robot and PC**: the robot GUI writes the robot's `<map_root>/annotations`; `deploy/push_to_robot.sh` (every push with
 a map, or `--annotations` alone) merges the two copies by id, the newest `edited` winning (tombstones included; clocks
@@ -618,7 +618,7 @@ python3 nav_gui/nodes/nav_gui_node --dummy --map-root <map_root> [--map-version 
 socket paths go there):
 
 ```bash
-python -m unittest discover -s nav_gui/test -p 'test_*.py'        # 24 unit tests (py3.8 and py3.12)
+python -m unittest discover -s nav_gui/test -p 'test_*.py'        # 25 unit tests (py3.8 and py3.12)
 python nav_gui/test/smoke_test_gui.py Demo                          # 19 smoke tests, demo back end + real use in Chrome
 NAV_GUI_SIM=http://127.0.0.1:5153 GUI_SMOKE_SHOTS=<dir> python nav_gui/test/smoke_test_gui.py Sim   # 10, against sim_run.sh
 python -m unittest discover -s umh_map_builder/test -p 'test_annotations.py'     # marked points (annotations)
@@ -652,12 +652,9 @@ Closed-loop simulation on a PC:
 - **To verify on the robot**: the HuskyStatus fields and thresholds (battery under load, the e-stop flag and the 5.7 V
   driver voltage with the mushroom pressed), the final turn in place with the real TEB (`TebAlign`; validated only in
   the kinematic simulation: 160° → 92° for a 90° target).
-- **Narrow-passage mode and doors** are validated only in the kinematic simulation. «Volver al lab» stops at the relevo
-  point; whether to go farther (a `handover` point in the hall 4-6 m before the parking spot) waits for a robot test.
-  A glass door that is not automatic always needs the operator («Puerta abierta: cruzar» or a fresh L2 press).
-- **Detours are not drawn**: the map shows the planned route and a long re-route proposal; the detour actually driven
-  (the spliced path sent to the controller) is only named in the card. Publishing the controller path
-  (`/move_base_flex/exe_path/goal` or a route-manager topic) would allow drawing it.
+- **Narrow-passage mode and doors** are validated only in the kinematic simulation; how close to the parking spot
+  «Volver al lab» gets waits for a robot test. A glass door that is not automatic always needs the operator («Puerta
+  abierta: cruzar» or a fresh L2 press).
 - **Esc** stays STOP everywhere (safety first); only in the point form's text fields does Esc cancel the edit.
 - **Camera thumbnail** not available: the cameras GUI (`multispectral_acquire_gui`) only exposes continuous MJPEG
   streams (`/stream/<name>`, up to 800x600 at the camera rate), no single-frame snapshot endpoint; a

@@ -348,7 +348,7 @@ class Demo(unittest.TestCase):
         self.assertTrue(m and 40 < int(m.group(1)) < 70, r["message"])
         self.reset()
         pois = api(b, "/api/pois")["pois"]
-        self.assertEqual(sorted(p["kind"] for p in pois), ["handover", "home"])
+        self.assertEqual(sorted(p["kind"] for p in pois), ["home"])
         door = api(b, "/api/pois", {"name": "Puerta automática Quorum", "kind": "puerta", "lat": MID[0], "lon": MID[1],
                                     "width_m": 1.6, "heading_deg": 10.0,
                                     "ends": [[MID[0], MID[1] - 1e-5], [MID[0], MID[1] + 1e-5]]})
@@ -358,7 +358,7 @@ class Demo(unittest.TestCase):
         self.assertEqual((raw["kind"], raw["width_m"], raw["map_version"]), ("puerta", 1.6, self.be.map_version))
         self.assertTrue(raw["anchors"])                                            # keyframes of the version
         self.assertTrue(api(b, "/api/pois/" + door["poi"]["id"], method="DELETE")["success"])
-        self.assertEqual(len(api(b, "/api/pois")["pois"]), 2)
+        self.assertEqual(len(api(b, "/api/pois")["pois"]), 1)
         d = api(b, "/api/diagnostics")
         self.assertTrue(d["success"])
         self.assertIn("state", d)
@@ -601,7 +601,7 @@ class Demo(unittest.TestCase):
             shot(c, "v3_add_or_replace")
             c.evaluate("NAV.test.action('choose_add'); 0")
             st = self.card_is(c, "preview", want="4 paradas")
-            self.assertIn("relevo", self.stops(c)[-1])
+            self.assertIn("Laboratorio ARVC", self.stops(c)[-1])
             c.evaluate("NAV.test.key('z', true); 0")                                                # Ctrl+Z
             st = self.card_is(c, "preview", want="3 paradas")
             c.evaluate("document.getElementById('t-lab').click(); 0")
@@ -728,8 +728,8 @@ class Demo(unittest.TestCase):
             c.evaluate("NAV.map.setView([%f, %f], 17); 0" % tuple(MID))
             c.sleep(1.5)
             self.assertEqual(c.evaluate("document.querySelectorAll('.poi-icon.kind-puerta').length"), 0)   # z < 18
-            self.assertGreaterEqual(c.evaluate("document.querySelectorAll('.poi-icon.kind-home, .poi-icon.kind-handover,"
-                                               " .poi-cluster').length"), 1)                       # the lab: always
+            self.assertGreaterEqual(c.evaluate("document.querySelectorAll('.poi-icon.kind-home, .poi-cluster')"
+                                               ".length"), 1)                       # the lab: always
             c.evaluate("NAV.editPoi(%s); 0" % json.dumps(door["poi"]["id"]))
             c.sleep(1.0)
             self.assertFalse(c.evaluate("document.getElementById('poi-warn').hidden"))
@@ -941,11 +941,23 @@ class Demo(unittest.TestCase):
             c.evaluate("document.querySelector('#lay-panel input[name=lay-base][value=pnoa]').click(); 0")
             c.sleep(1.0)
             on = json.loads(c.evaluate("JSON.stringify(NAV.test.layers().on)"))
-            self.assertEqual((on["pnoa"], on["umh"], on["graph"]), (True, False, True))      # paths always drawn
+            self.assertEqual((on["pnoa"], on["umh"], on["graph"]), (True, False, True))      # paths on any background
             c.evaluate("document.querySelector('#lay-panel input[name=lay-base][value=none]').click(); 0")
             c.sleep(0.5)
             on = json.loads(c.evaluate("JSON.stringify(NAV.test.layers().on)"))
             self.assertEqual((on["pnoa"], on["umh"], on["osm"], on["graph"]), (False, False, False, True))
+            # «Caminos del robot» off: neither drawn nor in the legend, and a tap still plans a route along them
+            c.evaluate("document.querySelector('#lay-panel [data-lay=paths]').click(); 0")
+            c.sleep(0.5)
+            lay = json.loads(c.evaluate("JSON.stringify(NAV.test.layers())"))
+            self.assertEqual((lay["paths"], lay["on"]["graph"]), (False, False))
+            self.assertNotIn("camino recorrido (se puede ir)", lay["legend"])
+            self.assertEqual(c.evaluate("document.querySelectorAll('.leaflet-graph-pane path').length"), 0)
+            shot(c, "v4_phone_layers_no_paths")
+            c.evaluate("NAV.test.mapClick(%f, %f); 0" % tuple(MID))
+            self.assertEqual(self.card_is(c, "preview")["card"]["key"], "preview")
+            c.evaluate("NAV.test.action('clear'); 0")
+            c.sleep(0.5)
             c.evaluate("NAV.map.setView([%f, %f], 18); 0" % (STOPS[0][0], STOPS[0][1]))
             c.sleep(1.0)
             self.assertGreater(c.evaluate("NAV.test.layers().marks"), 0)                     # the lab, at least
@@ -960,7 +972,14 @@ class Demo(unittest.TestCase):
             c.open(b + "/", wait=5)
             self.assertEqual(c.evaluate("NAV.test.view()"), "adv")
             lay = json.loads(c.evaluate("JSON.stringify(NAV.test.layers())"))
-            self.assertEqual((lay["base"], lay["points"]), ("none", False))                  # remembered too
+            self.assertEqual((lay["base"], lay["paths"], lay["points"], lay["on"]["graph"]),
+                             ("none", False, False, False))                                   # remembered too
+            c.evaluate("document.getElementById('lay-btn').click(); 0")
+            c.sleep(0.5)
+            c.evaluate("document.querySelector('#lay-panel [data-lay=paths]').click(); 0")
+            c.sleep(0.5)
+            self.assertTrue(c.evaluate("NAV.test.layers().on.graph"))                        # and back
+            c.evaluate("document.getElementById('lay-btn').click(); 0")
             c.evaluate("NAV.test.layers({base: 'umh', points: true, adv: {trav: true, cover: true}}); "
                        "document.getElementById('lay-btn').click(); 0")
             c.sleep(1.5)
@@ -1057,7 +1076,7 @@ class Demo(unittest.TestCase):
             fn = os.path.join(os.path.dirname(self.log_path), "incident_%s.json" % inc["response"]["id"])
             with open(fn) as f:
                 self.assertIn("nota de campo", json.load(f)["note"])
-            # «Volver al lab»: one tap, a preview to the lab's relevo point (no pick mode left behind)
+            # «Volver al lab»: one tap, a preview to the lab (no pick mode left behind)
             c.evaluate("document.getElementById('t-lab').click(); 0")
             st = self.card_is(c, "preview", want="laboratorio")
             self.assertEqual(st["card"]["primary"], "go")
@@ -1067,6 +1086,15 @@ class Demo(unittest.TestCase):
             self.card_is(c, "preview")
             c.evaluate("NAV.test.primary(); 0")
             self.card_is(c, "following", timeout=8)
+            # a detour around an obstacle: drawn (solid orange) and in the legend while it is driven, then gone
+            be.script(detour=3.0)
+            self.card_is(c, "following", want="Rodeando un obstáculo")
+            lay = json.loads(c.evaluate("JSON.stringify(NAV.test.layers())"))
+            self.assertEqual(lay["detour"], "driving")
+            self.assertIn("rodeo en marcha (esquiva un obstáculo)", lay["legend"])
+            shot(c, "v4_phone_detour")
+            self.card_is(c, "following", want="En marcha", timeout=20)
+            self.assertIsNone(c.evaluate("NAV.test.layers().detour"))
             be.script(long_reroute={"length_m": 1091.0, "remaining_m": 0.9, "cap_m": 151.0})
             st = self.card_is(c, "near_goal", timeout=6)
             self.assertEqual(st["card"]["primary"], "finish")

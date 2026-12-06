@@ -211,6 +211,7 @@ class Mission(object):
         self.t_state = 0.0
         self.t_start = None
         self.s_rejoin = None
+        self.detour_ll = None             # DETOUR: the detour being driven, [[lat, lon], ...] up to the rejoin point
         self.t_blocked = None
         self.block_ep = None              # blockage episode {"t0", "s0", "t_last"} (same blockage across re-entries)
         self.no_alt = None                # BLOCKED with no re-route left (blocked_no_alternative "wait"): the reason code
@@ -1021,6 +1022,7 @@ class Mission(object):
             return None, "blocked stretch too long for a detour (to %.1f m ahead)" % (s_blk - s)
         P = RC.splice(self.route, s, D, info)
         self.s_rejoin = info
+        self.detour_ll = self._latlon(D, tol_m=0.05)
         self.sent_once = True
         self._set(t, DETOUR, "detour of %.1f m around a blockage %.1f m ahead%s" % (
             len(D) * 0.25, blk - s, " (inside the narrow passage)" if narrow else ""))
@@ -1111,7 +1113,8 @@ class Mission(object):
             else:
                 self.spec["passed"] = passed0
             self.long_reroute = {"length_m": round(new.length, 1), "remaining_m": round(rem, 1),
-                                 "cap_m": round(cap, 1), "edge": int(eid), "path_latlon": self._latlon(new)}
+                                 "cap_m": round(cap, 1), "edge": int(eid),
+                                 "path_latlon": self._latlon(np.c_[new.x, new.y])}
             self.code = "long_reroute"
             self._set(t, BLOCKED, "route blocked at edge %d; the re-route without it is %.0f m (%.0f m were left; "
                                   "limit %.0f m): waiting for the operator to accept it (or joystick past it, or "
@@ -1141,16 +1144,16 @@ class Mission(object):
         b, _ = RC.first_blocked(r, max(r.length - 0.05, 0.0), live["grid"], live["lethal"], live["T_grid_map"], self.rp)
         return b is not None
 
-    def _latlon(self, route, tol_m=0.5, max_pts=300):
-        """[[lat, lon], ...] of a route, simplified (Douglas-Peucker, tol_m; at most max_pts points); None without a
-        georeference."""
+    def _latlon(self, xy, tol_m=0.5, max_pts=300):
+        """[[lat, lon], ...] of a path (K, 2) in the map frame, simplified (Douglas-Peucker, tol_m; at most max_pts
+        points); None without a georeference."""
         enu = getattr(self.router, "enu", None)
-        if enu is None or route is None or not len(route.x):
+        if enu is None or xy is None or not len(xy):
             return None
-        P = RC.simplify(np.c_[route.x, route.y], tol_m)
+        P = RC.simplify(xy, tol_m)
         while len(P) > max_pts:
             tol_m *= 2.0
-            P = RC.simplify(np.c_[route.x, route.y], tol_m)
+            P = RC.simplify(xy, tol_m)
         lat, lon, _ = enu.to_geodetic(np.c_[P, np.zeros(len(P))])
         return [[round(float(a), 7), round(float(b), 7)] for a, b in zip(lat, lon)]
 
@@ -1187,6 +1190,7 @@ class Mission(object):
                 "hold": self.hold if self.state == HELD else None,
                 "no_alternative": self.no_alt if self.state == BLOCKED else None,
                 "long_reroute": self.long_reroute if self.state == BLOCKED else None,
+                "detour_latlon": self.detour_ll if self.state == DETOUR and self.last_sent == "detour" else None,
                 "final_yaw_deg": None if (self.spec or {}).get("final_yaw_deg") is None else
                 round(float(self.spec["final_yaw_deg"]), 1), "turn_note": self.turn_note,
                 "reroute_in_s": round(max(self.p["blocked_wait_s"] - (self.t_now - self.t_blocked), 0.0), 1)

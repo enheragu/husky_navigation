@@ -67,6 +67,7 @@ class DummyBackend(object):
         self.nav = True                      # navigation "running" (False: no route manager / gate data)
         self.joy_until = None                # scripted joystick takeover until this time
         self.code = None
+        self.detour_ll, self.s_rejoin = None, 0.0
         self.mode = {"backend": "dummy", "running": True, "mode": "nav", "owner": "dummy", "modes": ["record",
                      "localize", "nav"], "args": {}}
         self.lock = threading.RLock()
@@ -103,7 +104,10 @@ class DummyBackend(object):
                 self.state = "STOPPED_LOCALIZATION"
             elif self.state == "STOPPED_LOCALIZATION" and self.loc_status in ("OK", "DEGRADED"):
                 self.state = "FOLLOWING"
-            moving = self.state in ("FOLLOWING", "DOOR_CROSSING") and self.route is not None and lim > 0 and \
+            if self.state == "DETOUR" and self.s >= self.s_rejoin:
+                self.state, self.message, self.detour_ll = "FOLLOWING", "back on the route", None
+                self.model.on_route_event("mission: DETOUR -> FOLLOWING back on the route")
+            moving = self.state in ("FOLLOWING", "DETOUR", "DOOR_CROSSING") and self.route is not None and lim > 0 and \
                 self.gate.armed and not self.estop
             if self.state == "DOOR_CROSSING" and self.s - self.cross_s0 >= 3.0:
                 self.state, self.message, self.door = "FOLLOWING", "door passed", None
@@ -181,6 +185,7 @@ class DummyBackend(object):
                                    "no_alternative": "long_reroute" if self.long_rr and self.state == "BLOCKED"
                                    else None,
                                    "long_reroute": self.long_rr if self.state == "BLOCKED" else None,
+                                   "detour_latlon": self.detour_ll if self.state == "DETOUR" else None,
                                    "door": dict(self.door, waited_s=round(now - self.door["t0"], 1),
                                                 phase="cross" if self.state == "DOOR_CROSSING" else "wait")
                                    if self.door else None})
@@ -356,8 +361,18 @@ class DummyBackend(object):
         robot=(x, y[, yaw]) (teleport), estop=bool (the robot's red mushroom), battery=volts, charge=0..1,
         narrow=bool (narrow-passage mode), door=dict(name, glass, type, timeout, needs_confirm, dist_m) | None (the
         route waits in front of that door), incident_ok=bool (the black-box service answers), long_reroute=dict(length_m,
-        remaining_m, cap_m) | None (the route waits BLOCKED for the operator to accept a long re-route)."""
+        remaining_m, cap_m) | None (the route waits BLOCKED for the operator to accept a long re-route), detour=metres
+        (the next stretch of the route is driven as a DETOUR drawn 1 m to its left)."""
         with self.lock:
+            if kw.get("detour") and self.state == "FOLLOWING":
+                r, a = self.route, self.s
+                self.s_rejoin = min(a + float(kw["detour"]), r.length)
+                k = [r.index_at(q) for q in np.linspace(a, self.s_rejoin, 9)]
+                off = np.sin(np.linspace(0, math.pi, 9))                  # 0 at both ends, 1 m in the middle
+                yaw = np.asarray(r.yaw)[k]
+                xy = np.c_[np.asarray(r.x)[k] - off * np.sin(yaw), np.asarray(r.y)[k] + off * np.cos(yaw)]
+                self.detour_ll = [list(self.model.latlon(x, y)) for x, y in xy]
+                self.state, self.message = "DETOUR", "detour around a blockage"
             if "long_reroute" in kw:
                 if kw["long_reroute"] and self.state in ("FOLLOWING", "BLOCKED"):
                     self.long_rr = dict({"length_m": 1074.0, "remaining_m": 104.0, "cap_m": 312.0},

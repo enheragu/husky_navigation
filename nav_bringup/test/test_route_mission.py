@@ -454,9 +454,15 @@ class TestMission(unittest.TestCase):
         cmds = self.run_to(1.0, 1.4, lambda t: (5, 0))
         self.assertEqual(self.m.state, M.DETOUR)
         self.assertTrue(any(c[0] == "send_path" and c[2] == "detour" for c in cmds))
+        ll = np.array(self.m.feedback()["detour_latlon"])                    # drawable: from the robot, beside the
+        E = EnuFrame.from_dict(GEOREF).to_enu(ll[:, 0], ll[:, 1], np.full(len(ll), GEOREF["alt0_m"]))   # obstacle ...
+        self.assertLess(np.hypot(E[0, 0] - 5, E[0, 1]), 0.5)
+        self.assertGreater(np.abs(E[:, 1]).max(), 0.3)
+        self.assertTrue(9.5 < E[-1, 0] < 20 and abs(E[-1, 1]) < 0.5, E[-1])      # ... and back on the route
         # robot goes past it: back to following
         self.run_to(1.4, 3.0, lambda t: (5 + (t - 1.4) * 5, 0))
         self.assertEqual(self.m.state, M.FOLLOWING)
+        self.assertIsNone(self.m.feedback()["detour_latlon"])
         # wall across the corridor at x = 20 (south edge 0 -> 1): blocked, wait, re-route via the west side
         self.live.lethal[(np.abs(X - 20) < 0.3) & (np.abs(Y) < 4)] = True
         cmds = self.run_to(3.0, 3.4, lambda t: (15, 0))

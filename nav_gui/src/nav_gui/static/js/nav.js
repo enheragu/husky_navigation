@@ -18,9 +18,9 @@
  *
  * v4 (2026-12-03, UX review): two views, remembered per browser — «Operación» (driving and watching; the default on a
  * phone / touch screen) and «Avanzado» (developer: analysis layers, modes, details, debugging, route and point
- * management); one «Capas» control (ONE background: robot map / PNOA aerial photo / OSM / none; «Puntos»; analysis
- * layers only in Avanzado; a legend of what is on the map); essentials always drawn (robot, routes, paths, obstacles
- * near the robot, marked points); a tap in idle chooses the destination and a single-destination preview leaves the
+ * management); one «Capas» control (ONE background: robot map / PNOA aerial photo / OSM / none; «Caminos del robot»;
+ * «Puntos»; analysis layers only in Avanzado; a legend of what is on the map); essentials always drawn (robot, routes,
+ * obstacles near the robot); a tap in idle chooses the destination and a single-destination preview leaves the
  * picking mode («Cambiar destino»); «Volver al lab», «Marcar» (a door by two taps A / B, an obstacle, a point), «Seguir
  * robot» (on by default in Operación, back after 8 s) and «⚑ Incidencia» always on screen; a stale-data watchdog (grey
  * after 3 s without data); the last route sent, marked points and routes synchronised between browsers.
@@ -244,14 +244,13 @@
         obstacle_layer_stale: 'capa obst. sin datos', route_manager_stale: 'gestor sin datos', cmd_timeout: 'sin órdenes',
         route_manager_inactive: 'sin ruta activa', localization_lost: 'loc. perdida', localization_out_of_map: 'fuera del mapa', init: 'arrancando' };
     var KIND_ES = ES.kinds;
-    var KIND_ICON = { entrada: '🚪', puerta: '🚪', punto: '📍', home: '🏠', handover: '🎮', estrecho: '↔', obstaculo: '⚠' };      // text contexts (search list)
+    var KIND_ICON = { entrada: '🚪', puerta: '🚪', punto: '📍', home: '🏠', estrecho: '↔', obstaculo: '⚠' };      // text contexts (search list)
     // map icons (small SVG, stroke = currentColor): one per kind; doors automatic (sliding) / manual (hinged)
     var SVG = {
         auto: '<rect x="3" y="5" width="7.5" height="14" rx="1"/><rect x="13.5" y="5" width="7.5" height="14" rx="1"/><path d="M8 12H4.5m1.5-2-2 2 2 2M16 12h3.5m-1.5-2 2 2-2 2"/>',
         manual: '<path d="M6 20V4h9v16"/><circle cx="12.6" cy="12.3" r="1" fill="currentColor"/><path d="M15 4a8 8 0 0 1 5 7.4" stroke-dasharray="2 2"/><path d="M3 20h18"/>',
         entrada: '<path d="M11 4h9v16h-9"/><path d="M3 12h11m-3.5-3.5L14 12l-3.5 3.5"/>',
         home: '<path d="M4 11.5 12 4.5l8 7"/><path d="M6 10v10h12V10"/><path d="M10 20v-5h4v5"/>',
-        handover: '<path d="M7.5 8.5h9a4.5 4.5 0 0 1 4.4 5.4l-.4 2a2.6 2.6 0 0 1-4.6 1L14.4 15H9.6l-1.5 1.9a2.6 2.6 0 0 1-4.6-1l-.4-2a4.5 4.5 0 0 1 4.4-5.4z"/><path d="M8.5 10.8v3M7 12.3h3"/><circle cx="15.3" cy="11.6" r=".9" fill="currentColor"/><circle cx="17.2" cy="13.4" r=".9" fill="currentColor"/>',
         punto: '<path d="M12 21s-6.5-6.6-6.5-11.2a6.5 6.5 0 0 1 13 0C18.5 14.4 12 21 12 21z"/><circle cx="12" cy="9.8" r="2.3"/>',
         estrecho: '<path d="M4 4v16M20 4v16"/><path d="M7 12h10m-7.5-2.5L7 12l2.5 2.5m5-5L17 12l-2.5 2.5"/>',
         obstaculo: '<path d="M12 3.5 21.5 20h-19z"/><path d="M12 9.5v5"/><circle cx="12" cy="17.2" r=".9" fill="currentColor"/>'
@@ -263,7 +262,7 @@
     // the group (layer filter in «Capas» → Avanzado) a marked point belongs to, and the zoom it shows from
     var POI_GROUPS = [['lab', 0], ['entrada', 0], ['puerta', 18], ['obstaculo', 17], ['estrecho', 18], ['punto', 18], ['osm', 18]];
     function poiGroup(p) {
-        if (p.kind === 'home' || p.kind === 'handover') return 'lab';
+        if (p.kind === 'home') return 'lab';
         return ['entrada', 'puerta', 'obstaculo', 'estrecho'].indexOf(p.kind) >= 0 ? p.kind : 'punto';
     }
     function groupOn(g) {         // «Puntos» on, and (Avanzado) that kind's filter; OSM entrances: an Avanzado layer
@@ -293,7 +292,7 @@
             L_.trav = L.tileLayer('/map/' + VER + '/' + WEB.layers.trav.url + q, L.extend(opt('trav'), { opacity: 0.9 }));
             L_.graphCase = L.geoJSON(null, { pane: 'graph', interactive: false, filter: function (f) { return f.properties.driven; }, style: caseStyle });
             L_.graphLine = L.geoJSON(null, { pane: 'graph', style: graphStyle, onEachFeature: graphFeature });
-            L_.graph = L.layerGroup([L_.graphCase, L_.graphLine]).addTo(map);         // essential: always on
+            L_.graph = L.layerGroup([L_.graphCase, L_.graphLine]);                    // «Caminos del robot» (applyLayers)
             fetch('/map/' + VER + '/' + WEB.path_graph + q).then(function (r) { return r.json(); })
                 .then(function (d) { S.graphData = d; components(); L_.graphCase.addData(d); L_.graphLine.addData(d); })
                 .catch(function (e) { reportClient('fetch', 'path graph: ' + e); toast('No se pudieron cargar los caminos del mapa', 'error'); });
@@ -353,11 +352,11 @@
         });
     }
 
-    // ── Layers: one background, «Puntos», analysis layers (Avanzado), a legend of what is on the map ──
-    var LAY_DEFAULT = { base: 'umh', points: true, kinds: {}, adv: { trail: true, refs: true } };
+    // ── Layers: one background, the robot's paths, «Puntos», analysis layers (Avanzado), a legend of what is on the map ──
+    var LAY_DEFAULT = { base: 'umh', paths: true, points: true, kinds: {}, adv: { trail: true, refs: true } };
     function layerPrefs() {
         var p = lsGet('navLayers3', null) || {};
-        var o = { base: p.base || LAY_DEFAULT.base, points: p.points !== undefined ? !!p.points : true,
+        var o = { base: p.base || LAY_DEFAULT.base, paths: p.paths !== undefined ? !!p.paths : true, points: p.points !== undefined ? !!p.points : true,
                   kinds: p.kinds || {}, adv: p.adv || clone(LAY_DEFAULT.adv) };
         if (['umh', 'pnoa', 'osm', 'none'].indexOf(o.base) < 0 || (o.base === 'umh' && !WEB) || (o.base === 'osm' && !CFG.osm_online)) o.base = WEB ? 'umh' : 'pnoa';
         return o;
@@ -374,6 +373,7 @@
         want(L_.osmOnline, b === 'osm');
         want(L_.osm, b !== 'none');
         if (L_.osm) L_.osm.setStyle(osmStyle);
+        want(L_.graph, S.lay.paths);       // only the drawing: taps and routes use the paths all the same
         want(L_.trav, !!A.trav);
         want(L_.cov, !!A.cov);
         want(L_.trail, !!A.trail);
@@ -415,7 +415,7 @@
             d.addEventListener('change', function (e) {
                 var t = e.target, k = t.getAttribute('data-lay');
                 if (t.name === 'lay-base') S.lay.base = t.value;
-                else if (k === 'points') S.lay.points = t.checked;
+                else if (k === 'paths' || k === 'points') S.lay[k] = t.checked;
                 else if (k && k.indexOf('kind:') === 0) S.lay.kinds[k.slice(5)] = t.checked;
                 else if (k && k.indexOf('adv:') === 0) S.lay.adv[k.slice(4)] = t.checked;
                 lsSet('navLayers3', S.lay);
@@ -446,7 +446,9 @@
             if ((k === 'umh' && !L_.base) || (k === 'osm' && !L_.osmOnline)) return;
             h += '<label class="lay-row"><input type="radio" name="lay-base" value="' + k + '"' + (S.lay.base === k ? ' checked' : '') + '> ' + esc(LY.base[k] || k) + '</label>';
         });
-        h += '</div><div class="lay-sec"><label class="lay-row" data-help="lay_points"><input type="checkbox" data-lay="points"' + (S.lay.points ? ' checked' : '') + '> ' + esc(LY.points || 'Puntos') + '</label>';
+        h += '</div><div class="lay-sec">';
+        if (L_.graph) h += '<label class="lay-row" data-help="lay_paths"><input type="checkbox" data-lay="paths"' + (S.lay.paths ? ' checked' : '') + '> ' + esc(LY.paths || 'Caminos del robot') + '</label>';
+        h += '<label class="lay-row" data-help="lay_points"><input type="checkbox" data-lay="points"' + (S.lay.points ? ' checked' : '') + '> ' + esc(LY.points || 'Puntos') + '</label>';
         if (adv()) {
             h += '<div class="lay-sub">';
             ['lab', 'entrada', 'puerta', 'obstaculo', 'estrecho', 'punto'].forEach(function (k) {
@@ -470,12 +472,14 @@
         function line(sw, t) { h += '<div class="lg-row">' + sw + '<span>' + esc(t) + '</span></div>'; }
         function sq(css) { return '<i class="lg-sq" style="' + css + '"></i>'; }
         function rgba(c) { return 'rgba(' + c[0] + ',' + c[1] + ',' + c[2] + ',' + Math.max(c[3], 90) / 255 + ')'; }
-        line('<i class="lg lg-driven"></i>', LG.driven);
-        if (S.comp && S.comp.n) line('<i class="lg lg-cut"></i>', 'recorrido pero sin conexión con el resto (no se puede ir)');
-        line('<i class="lg lg-inferred"></i>', LG.inferred);
+        if (L_.graph && S.lay.paths) {
+            line('<i class="lg lg-driven"></i>', LG.driven);
+            if (S.comp && S.comp.n) line('<i class="lg lg-cut"></i>', 'recorrido pero sin conexión con el resto (no se puede ir)');
+            line('<i class="lg lg-inferred"></i>', LG.inferred);
+        }
         line('<i class="lg lg-route"></i>', LG.route);
         line('<i class="lg lg-preview"></i>', LG.preview);
-        if (L_.detour && L_.detour.getLatLngs().length) line('<i class="lg" style="border-top: 4px dashed #f0883e"></i>', 'rodeo propuesto (espera a que lo aceptes)');
+        if (S.detour) line('<i class="lg" style="border-top: 4px ' + (S.detour === 'driving' ? 'solid' : 'dashed') + ' #f0883e"></i>', LG.detour[S.detour]);
         line('<i class="lg lg-narrow"></i>', LG.narrow);
         line('<i class="lg lg-door"></i>', LG.door);
         line(sq('background:rgba(255,40,200,.9)'), LG.obstacle);
@@ -1096,16 +1100,14 @@
         if (!p) return;
         map.closePopup();
         closeMenu();
-        var how = { home: 'Destino: aparcamiento del laboratorio', handover: 'Destino: punto de relevo del laboratorio',
+        var how = { home: 'Destino: aparcamiento del laboratorio',
                     entrada: 'Destino: entrada marcada', puerta: 'Destino: puerta marcada' }[p.kind] || 'Destino: punto marcado';
-        var warn = warn2 || (p.kind === 'handover' || p.kind === 'home' ? p.note : null);
+        var warn = warn2 || (p.kind === 'home' ? p.note : null);
         if (adv() && (p.placed === 'keyframes' || p.placed === 'latlon')) how += ' (marcado en el mapa ' + p.map_version + ')';
         startPlan([{ ll: [p.lat, p.lon], kind: 'poi', label: p.name }], { name: name || p.name, how: how, warn: warn });
     }
     function goLab() {
         closeMenu();
-        var h = S.pois.filter(function (p) { return p.kind === 'handover'; })[0];
-        if (h) { goPoi(h, 'el laboratorio (punto de relevo)'); return; }
         var home = S.pois.filter(function (p) { return p.kind === 'home'; })[0];
         if (home) {
             goPoi(home, 'el laboratorio', 'El último tramo es un pasillo estrecho: irá despacio y se parará si hay algo en medio.');
@@ -1149,7 +1151,6 @@
         var step = P.step === 'place' ? 'toca el sitio en el mapa' : P.step === 'doorA' ? 'toca un lado del hueco (A)' : P.step === 'doorB' ? 'ahora el otro lado (B)' :
                    door ? 'arrastra A / B o «Rehacer lados»' : 'arrastra la marca; tocar el mapa la mueve';
         $('edit-title').textContent = (P.edit ? '✎ Editando: «' + nm + '»' : '✚ Nuevo: ' + (KIND_ES[$('poi-kind').value] || 'punto').toLowerCase()) + (P.dirty ? ' · sin guardar' : '') + ' — ' + step;
-        b.querySelectorAll('button').forEach(function (x) { x.hidden = true; });       // the card has «Guardar» / «Cancelar»
     }
     function setUi(mode, opt) {
         opt = opt || {};
@@ -1234,8 +1235,6 @@
             var o = document.createElement('option'); o.value = 'obstaculo'; o.textContent = 'Obstáculo (solo se dibuja)';
             sel.insertBefore(o, sel.querySelector('option[value=punto]') || null);
         }
-        var h = sel && sel.querySelector('option[value=handover]');
-        if (h) h.textContent = 'Punto de relevo (seguir a mano)';
     }
     function mid(a, b) { return [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]; }
     function startPoi(existing, ll, kind) {
@@ -1355,7 +1354,7 @@
         var name = $('poi-name').value.trim();
         if (!name) { toast('Ponle un nombre al punto', 'info'); $('poi-name').focus(); return; }
         var nb = nearestBuilding(P.ll, 30), body = { name: name, kind: $('poi-kind').value, lat: P.ll[0], lon: P.ll[1] };
-        if (P.edit) { body.id = P.edit.id; if (P.edit.note) body.note = P.edit.note; if (P.edit.home) body.home = P.edit.home; }
+        if (P.edit) { body.id = P.edit.id; if (P.edit.note) body.note = P.edit.note; }
         if (nb) body.building = { osm_id: nb.f.properties.osm_id, name: nb.f.properties.name };
         if (body.kind === 'estrecho') body.radius_m = parseFloat($('poi-radius').value) || 5;
         if (body.kind === 'puerta') {
@@ -1718,8 +1717,7 @@
         $('st-mission').textContent = mi.state ? 'Ruta: ' + (MISSION_ES[mi.state] || mi.state) + (len > 0 ? ' · ' + fmt(prog, 0) + ' / ' + fmt(len, 0) + ' m' : '') +
             (mi.cross_track_m !== null && mi.cross_track_m !== undefined ? ' · desvío ' + fmt(mi.cross_track_m, 2) + ' m' : '') : (d.nav ? '' : 'Navegación no arrancada');
         splitRoute(prog);
-        var lr = mi.no_alternative === 'long_reroute' && mi.long_reroute && mi.long_reroute.path_latlon;
-        L_.detour.setLatLngs(lr && lr.length > 1 ? lr : []);
+        drawDetour(mi);
         var ended = !mi.state || ['IDLE', 'SUCCEEDED', 'FAILED', 'CANCELED', 'REFUSED'].indexOf(mi.state) >= 0;
         if (ended !== S.routeEnded) {                  // a finished route stays on the map, greyed
             S.routeEnded = ended;
@@ -1914,6 +1912,16 @@
         }
         return out;
     }
+    // orange: the detour being driven around an obstacle (solid) or a long re-route waiting for the operator (dashed)
+    function drawDetour(mi) {
+        var ll = mi.state === 'DETOUR' ? mi.detour_latlon : mi.no_alternative === 'long_reroute' && mi.long_reroute ? mi.long_reroute.path_latlon : null;
+        var kind = ll && ll.length > 1 ? (mi.state === 'DETOUR' ? 'driving' : 'proposed') : null;
+        L_.detour.setLatLngs(kind ? ll : []);
+        if (kind === S.detour) return;
+        S.detour = kind;
+        L_.detour.setStyle({ dashArray: kind === 'driving' ? null : '12 8' });
+        renderLayerPanel();                            // its legend line
+    }
     function splitRoute(prog) {
         var c = S.routeLL, cum = S.routeCum;
         if (!c.length) { L_.route.setLatLngs([]); L_.routeDone.setLatLngs([]); return; }
@@ -1980,8 +1988,8 @@
     function applyHealth(h) {
         if (!h) return;
         var lg = h.logger, t = h.traffic || {}, rows = '', loc = (S.live && S.live.loc) || {};
-        var fl = h.fastlio_hz;
-        rows += row('FAST-LIO', '<span style="color:' + (fl >= 9 ? 'var(--clr-success)' : fl > 0 ? 'var(--clr-warning)' : 'var(--clr-danger)') + '">' +
+        var fl = h.fastlio_hz, noFl = CFG.sim && !fl;          // the closed-loop simulation runs without FAST-LIO
+        rows += row('FAST-LIO', noFl ? 'no se usa en la simulación' : '<span style="color:' + (fl >= 9 ? 'var(--clr-success)' : fl > 0 ? 'var(--clr-warning)' : 'var(--clr-danger)') + '">' +
                     fmt(fl, 1, ' Hz') + '</span>' + (h.fastlio ? ' · ' + esc(h.fastlio) : '') +
                     (h.fastlio_restarts !== null && h.fastlio_restarts !== undefined ? ' · reinicios ' + h.fastlio_restarts : ''));
         rows += row('Localización', esc(loc.status || 'sin datos') + (loc.reason ? ' · ' + esc(loc.reason) : '') + ' · σ ' + fmt(h.loc_sigma_xy, 2, ' m'));
@@ -1998,7 +2006,7 @@
             var c = cpu.nodes[n]; ct += '<tr><td>' + esc(n) + '</td><td class="num">' + fmt(c.cores, 2) + '</td><td class="num">' + (c.rss_mb || 0) + ' MB</td></tr>';
         });
         $('cpu-table').innerHTML = ct || '<tr><td>sin datos</td></tr>';
-        $('dbg-summary').textContent = 'FAST-LIO ' + fmt(fl, 1, ' Hz') + ' · ' + fmt(t.kB_s, 1, ' kB/s');
+        $('dbg-summary').textContent = (noFl ? '' : 'FAST-LIO ' + fmt(fl, 1, ' Hz') + ' · ') + fmt(t.kB_s, 1, ' kB/s');
         $('f-traffic').textContent = fmt(rxRate(), 1, ' kB/s');
     }
     function applyMode(m) {
@@ -2408,19 +2416,19 @@
             follow: function (z) { if (!S.follow) $('t-center').click(); if (z) map.setZoom(z); },
             following: function () { return { follow: S.follow, wanted: S.followWanted }; },
             view: function (v) { if (v) setView(v); return S.view; },
-            // the layer control: set (any of base, points, kinds{}, adv{}) and read what is on the map
+            // the layer control: set (any of base, paths, points, kinds{}, adv{}) and read what is on the map
             layers: function (o) {
                 if (o) {
-                    ['base', 'points'].forEach(function (k) { if (o[k] !== undefined) S.lay[k] = o[k]; });
+                    ['base', 'paths', 'points'].forEach(function (k) { if (o[k] !== undefined) S.lay[k] = o[k]; });
                     ['kinds', 'adv'].forEach(function (k) { if (o[k]) Object.keys(o[k]).forEach(function (x) { S.lay[k][x] = o[k][x]; }); });
                     lsSet('navLayers3', S.lay);
                     applyLayers();
                 }
                 var on = function (l) { return !!(l && map.hasLayer(l)); };
-                return { base: S.lay.base, points: S.lay.points, kinds: S.lay.kinds, adv: S.lay.adv,
+                return { base: S.lay.base, paths: S.lay.paths, points: S.lay.points, kinds: S.lay.kinds, adv: S.lay.adv,
                          on: { umh: on(L_.base), pnoa: on(L_.pnoa), osmOnline: on(L_.osmOnline), osm: on(L_.osm), graph: on(L_.graph), trav: on(L_.trav),
                                cov: on(L_.cov), trail: on(L_.trail), cover: on(L_.cover), occ: on(L_.occ), refs: map.getPane('refs').style.display !== 'none' },
-                         marks: document.querySelectorAll('.leaflet-marks-pane .poi-icon').length,
+                         detour: S.detour || null, marks: document.querySelectorAll('.leaflet-marks-pane .poi-icon').length,
                          panel: $('lay-panel') && !$('lay-panel').hidden ? $('lay-panel').textContent : null,
                          legend: legendHtml().replace(/<[^>]+>/g, '|').split('|').filter(function (x) { return x.trim(); }) };
             },

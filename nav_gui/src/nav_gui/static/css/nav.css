@@ -289,14 +289,13 @@ table.dbg td.num { text-align: right; font-family: 'JetBrains Mono', 'Ubuntu Mon
 .poi-icon.kind-puerta { color: #39c5cf; }
 .poi-icon.kind-entrada { color: #7ee787; }
 .poi-icon.kind-home { color: #ffa657; }
-.poi-icon.kind-handover { color: #d2a8ff; }
 .poi-icon.kind-punto { color: #79c0ff; }
 .poi-icon.glass { border-color: #a5d6ff; box-shadow: 0 0 0 2px rgba(165,214,255,.55), 0 1px 4px rgba(0,0,0,.5); }
 .poi-icon.warn { border-color: #f0883e; }
 .poi-icon.osm-entr { background: rgba(13,17,23,.5); border-width: 1px; color: #7ee787; opacity: .85; }
 .poi-icon.osm-entr svg { width: 12px; height: 12px; }
 .li-icon { display: inline-flex; vertical-align: middle; color: var(--clr-primary); }
-.li-icon.kind-puerta { color: #39c5cf; } .li-icon.kind-home { color: #ffa657; } .li-icon.kind-handover { color: #d2a8ff; }
+.li-icon.kind-puerta { color: #39c5cf; } .li-icon.kind-home { color: #ffa657; }
 .poi-cluster { display: flex; align-items: center; justify-content: center; border-radius: 8px; background: rgba(13,17,23,.85);
                color: #e6edf3; font-weight: 700; font-size: 12px; border: 2px dashed #8b949e; box-shadow: 0 1px 4px rgba(0,0,0,.5);
                cursor: zoom-in; }
@@ -362,8 +361,6 @@ table.dbg td.num { text-align: right; font-family: 'JetBrains Mono', 'Ubuntu Mon
     align-items: center; padding: 5px 8px 5px 12px; border-radius: var(--radius); background: rgba(154,103,0,.95); color: #fff;
     border: 1px solid #d29922; box-shadow: var(--shadow-modal); max-width: calc(100% - 120px); font-size: var(--txt-sm); }
 .edit-banner .eb-t { flex: 1 1 auto; min-width: 0; }
-.edit-banner .btn { background: rgba(0,0,0,.35); color: #fff; border-color: rgba(255,255,255,.5); }
-.edit-banner .btn-go { background: #1a7f37; border-color: #2ea043; }
 .poi-icon.editing { animation: stop-pulse 1.4s infinite; font-size: 15px; }
 .ref-arrow span { display: inline-block; font-size: 12px; text-shadow: 0 0 2px #000, 0 0 2px #000; line-height: 14px; }
 .ref-leg { display: flex; align-items: center; justify-content: center; border-radius: 4px; background: #f778ba; color: #000;
@@ -398,6 +395,8 @@ body.stale .leaflet-route-pane, body.stale .leaflet-occ-pane { opacity: .5; }
 #t-search, .tl-short { display: none; }
 .tool { min-height: 40px; }
 .lay-ctl { position: relative; }
+/* our tiles are semi-transparent: Leaflet's plus-lighter (meant for opaque ones) draws a line between them at half zooms */
+.leaflet-umh-pane img.leaflet-tile, .leaflet-trav-pane img.leaflet-tile { mix-blend-mode: normal !important; }
 .leaflet-top.leaflet-right { z-index: 1050; }      /* the open «Capas» panel above ⚑ / «Seguir robot» (not STOP) */
 .lay-btn { background: var(--clr-surface); color: var(--clr-text); border: 1px solid var(--clr-border); border-radius: var(--radius);
     padding: 6px 10px; font: inherit; font-size: var(--txt-sm); cursor: pointer; box-shadow: var(--shadow-ui); min-height: 40px; min-width: 40px; }
