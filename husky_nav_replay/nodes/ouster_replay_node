@@ -11,7 +11,21 @@ Private params:
   ~tf_prefix ("")            as in ouster_ros
   ~publish_static_tf (true)  os_sensor->os_imu and os_sensor->os_lidar, like OusterCloud
   ~lidar_queue (20000)       subscriber queue (packets; 640/s) - rospy drops the oldest when full
+
+Paced mode (~bag_dir set): no subscriptions; the node reads the packets of every *.bag of the folder itself, publishes
+/clock (bag record time), the IMU and the clouds SYNCHRONOUSLY, and sends a cloud only while fewer than ~window clouds
+await an odometry on ~ack_topic (pacing.Pacer). Nothing can be dropped on the way, whatever the CPU load: a busy PC
+only makes it slower. Exits when the bag ends.
+  ~bag_dir (str)             bag folder (all split bags in name order, like play_packets.sh)
+  ~start (0) ~duration (0)   seconds from the bag start; duration 0 = to the end
+  ~window (10)               clouds published and not yet processed by the consumer
+  ~ack_topic ("/Odometry")   the consumer's nav_msgs/Odometry, stamped with the scan end time (FAST-LIO)
+  ~stall_timeout (600)       wall seconds with a full window and no odometry before giving up (exit 2)
 """
+import glob
+import math
+import os
+import sys
 import threading
 import time
 
@@ -23,6 +37,7 @@ from sensor_msgs.msg import Imu, PointCloud2, PointField
 from ouster_ros.msg import PacketMsg
 from husky_nav_replay import ouster_legacy as ol
 from husky_nav_replay.decoder import OusterDecoder, sdk_version
+from husky_nav_replay.pacing import Pacer
 
 FIELDS = [PointField(name=n, offset=o, datatype=d, count=c) for (n, o, d, c) in ol.POINT_FIELDS]
 
@@ -49,8 +64,10 @@ class OusterReplay(object):
         m = self.dec.meta
         rospy.loginfo("ouster replay: %s, %dx%d, backend %s (ouster-sdk %s), metadata %s", m.lidar_mode, m.w, m.h,
                       self.dec.backend, sdk_version() if self.dec.backend == "sdk" else "-", meta_path)
-        self.pub_points = rospy.Publisher("points", PointCloud2, queue_size=10)
-        self.pub_imu = rospy.Publisher("imu", Imu, queue_size=100)
+        self.bag_dir = rospy.get_param("~bag_dir", "")
+        # streamed: like ouster_ros 0.5.2 (queue 10); paced: queue_size=None = synchronous publish, never drops
+        self.pub_points = rospy.Publisher("points", PointCloud2, queue_size=None if self.bag_dir else 10)
+        self.pub_imu = rospy.Publisher("imu", Imu, queue_size=None if self.bag_dir else 100)
         if rospy.get_param("~publish_static_tf", True):
             self.tf = tf2_ros.StaticTransformBroadcaster()
             self.tf.sendTransform([self._tf(m.imu_to_sensor, self.imu_frame), self._tf(m.lidar_to_sensor, self.lidar_frame)])
@@ -58,10 +75,12 @@ class OusterReplay(object):
         self.n_scans = 0
         self.n_skipped = 0
         self.t_decode = 0.0
-        q = int(rospy.get_param("~lidar_queue", 20000))
-        self.sub_l = rospy.Subscriber("lidar_packets", PacketMsg, self.on_lidar, queue_size=q, buff_size=1 << 24,
-                                      tcp_nodelay=True)
-        self.sub_i = rospy.Subscriber("imu_packets", PacketMsg, self.on_imu, queue_size=2000, tcp_nodelay=True)
+        self.pacer = None
+        if not self.bag_dir:
+            q = int(rospy.get_param("~lidar_queue", 20000))
+            self.sub_l = rospy.Subscriber("lidar_packets", PacketMsg, self.on_lidar, queue_size=q, buff_size=1 << 24,
+                                          tcp_nodelay=True)
+            self.sub_i = rospy.Subscriber("imu_packets", PacketMsg, self.on_imu, queue_size=2000, tcp_nodelay=True)
         # wall-clock reports: a sim-time timer stops when /clock stops at the end of a bag
         t = threading.Thread(target=self._report_loop)
         t.daemon = True
@@ -79,15 +98,22 @@ class OusterReplay(object):
         return t
 
     def on_lidar(self, msg):
+        pc = self.cloud_from_packet(msg.buf)
+        if pc is not None:
+            self.pub_points.publish(pc)
+            self.n_scans += 1
+
+    def cloud_from_packet(self, buf):
+        """Feed one lidar packet; the PointCloud2 of the scan it completes, else None."""
         tic = time.time()
-        scan = self.dec.add_lidar_packet(msg.buf)
+        scan = self.dec.add_lidar_packet(buf)
         if scan is None:
             self.t_decode += time.time() - tic
-            return
+            return None
         stamp, pts = self.dec.scan_to_points(scan)
         if stamp is None:
             self.n_skipped += 1
-            return
+            return None
         pc = PointCloud2()
         pc.header.stamp = ros_time(stamp)
         pc.header.frame_id = self.sensor_frame
@@ -98,12 +124,15 @@ class OusterReplay(object):
         pc.row_step = ol.POINT_STEP * pc.width
         pc.data = pts.tobytes()
         pc.is_dense = True
-        self.pub_points.publish(pc)
-        self.n_scans += 1
         self.t_decode += time.time() - tic
+        return pc
 
     def on_imu(self, msg):
-        s = self.dec.imu(msg.buf)
+        self.pub_imu.publish(self.imu_from_packet(msg.buf))
+        self.n_imu += 1
+
+    def imu_from_packet(self, buf):
+        s = self.dec.imu(buf)
         m = Imu()
         m.header.stamp = ros_time(s.stamp_ns)
         m.header.frame_id = self.imu_frame
@@ -113,8 +142,7 @@ class OusterReplay(object):
         m.angular_velocity_covariance = ol.IMU_GYRO_COV
         m.linear_acceleration.x, m.linear_acceleration.y, m.linear_acceleration.z = s.accel
         m.linear_acceleration_covariance = ol.IMU_ACCEL_COV
-        self.pub_imu.publish(m)
-        self.n_imu += 1
+        return m
 
     def _report_loop(self):
         while not rospy.is_shutdown():
@@ -122,12 +150,92 @@ class OusterReplay(object):
             self.report(None)
 
     def report(self, _evt):
-        rospy.loginfo("ouster replay: %d packets, %d clouds (%.1f ms/cloud incl. batching), %d imu, %d empty scans",
+        rospy.loginfo("ouster replay: %d packets, %d clouds (%.1f ms/cloud incl. batching), %d imu, %d empty scans%s",
                       self.dec.packets, self.n_scans, 1e3 * self.t_decode / max(self.n_scans, 1), self.n_imu,
-                      self.n_skipped)
+                      self.n_skipped, self._pace_txt())
+
+    def _pace_txt(self):
+        if self.pacer is None:
+            return ""
+        p = self.pacer
+        return "; paced: %d acks, %d pending (max %d), bag %.0f s in %.0f s wall" % (
+            p.acks, p.pending, p.max_pending, self.bag_pos_s, time.time() - self.t_wall0)
+
+    def run_paced(self):
+        """Read the bag folder and publish it paced by the consumer's odometry. Returns the exit code."""
+        import rosbag
+        from nav_msgs.msg import Odometry
+        from rosgraph_msgs.msg import Clock
+        start = float(rospy.get_param("~start", 0.0))
+        duration = float(rospy.get_param("~duration", 0.0)) or math.inf
+        stall = float(rospy.get_param("~stall_timeout", 600.0))
+        self.bag_pos_s, self.t_wall0 = 0.0, time.time()
+        self.pacer = Pacer(int(rospy.get_param("~window", 10)))  # last: the report thread reads the two above
+        rospy.Subscriber(rospy.get_param("~ack_topic", "/Odometry"), Odometry,
+                         lambda m: self.pacer.ack(m.header.stamp.to_sec()), queue_size=100000)
+        pub_clock = rospy.Publisher("/clock", Clock, queue_size=None)
+        files = sorted(glob.glob(os.path.join(self.bag_dir, "*.bag")))
+        if not files:
+            rospy.logerr("paced replay: no *.bag in %s", self.bag_dir)
+            return 1
+        rospy.loginfo("paced replay: %d bags in %s, waiting for the consumer", len(files), self.bag_dir)
+        while not rospy.is_shutdown() and (self.pub_points.get_num_connections() == 0
+                                           or self.pub_imu.get_num_connections() == 0):
+            time.sleep(0.5)
+        topics = ["/ouster/lidar_packets", "/ouster/imu_packets"]
+        t0 = None
+        clock = Clock()
+        for f in files:
+            with rosbag.Bag(f) as bag:
+                if t0 is None:
+                    t0 = bag.get_start_time()
+                if bag.get_end_time() < t0 + start:
+                    continue
+                for topic, msg, t in bag.read_messages(topics=topics, start_time=rospy.Time.from_sec(t0 + start)):
+                    if rospy.is_shutdown():
+                        return 1
+                    self.bag_pos_s = t.to_sec() - t0
+                    if self.bag_pos_s > start + duration:
+                        break
+                    if topic.endswith("imu_packets"):
+                        clock.clock = t
+                        pub_clock.publish(clock)
+                        self.pub_imu.publish(self.imu_from_packet(msg.buf))
+                        self.n_imu += 1
+                        continue
+                    pc = self.cloud_from_packet(msg.buf)
+                    if pc is None:
+                        continue
+                    waited = 0.0
+                    while not self.pacer.wait_slot(60.0):
+                        waited += 60.0
+                        if rospy.is_shutdown():
+                            return 1
+                        rospy.logwarn("paced replay: no odometry for %.0f s with %d clouds pending", waited,
+                                      self.pacer.pending)
+                        if waited >= stall:
+                            rospy.logerr("paced replay: the consumer stalled for %.0f s, giving up", waited)
+                            return 2
+                    clock.clock = t
+                    pub_clock.publish(clock)
+                    self.pub_points.publish(pc)
+                    self.pacer.on_sent(pc.header.stamp.to_sec())
+                    self.n_scans += 1
+                else:
+                    continue
+                break  # past start + duration
+        settled = self.pacer.wait_idle(120.0)
+        self.report(None)
+        rospy.loginfo("paced replay done: %d clouds sent, %s", self.n_scans,
+                      "all processed" if settled else "%d never acknowledged" % self.pacer.pending)
+        return 0
 
 
 if __name__ == "__main__":
     rospy.init_node("os_cloud_node")
-    OusterReplay()
+    node = OusterReplay()
+    if node.bag_dir:
+        rc = node.run_paced()
+        rospy.signal_shutdown("paced replay finished")
+        sys.exit(rc)
     rospy.spin()
