@@ -3,8 +3,9 @@ project(nav_blackbox)
 find_package(catkin REQUIRED)
 catkin_python_setup()
 catkin_package()
-catkin_install_python(PROGRAMS nodes/blackbox_node scripts/record_light.sh tools/incident_tool.py
-                      DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
+catkin_install_python(PROGRAMS nodes/blackbox_node tools/incident_tool.py DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
+# a shell script: catkin_install_python would wrap it as Python and it could not start
+install(PROGRAMS scripts/record_light.sh DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
 install(DIRECTORY launch config DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION})
 if(CATKIN_ENABLE_TESTING)
   catkin_add_nosetests(test)
