@@ -26,7 +26,8 @@ move_base_flex + TEB + costmaps, cmd_gate) plus the real twist_mux with the robo
   "open_after_s": 3.0, "open_at": t}]): a closed door is a wall segment for the ground truth (contacts); an opaque one
   is also seen by the simulated LiDAR (occludes), a glass one is invisible to it. A door with open_after_s opens that long
   after the robot centre first comes within trigger_m of the doorway centre (automatic, or someone opening it); open_at (s) opens it at a scripted time
-  (a manual door someone opens); doors never close again unless /sim/command {"close_door": k}; "confirm_after_open_s":
+  (a manual door someone opens); a door with close_after_s closes that long after the robot centre left trigger_m
+  (automatic; it opens again as before), the others only by /sim/command {"close_door": k}; "confirm_after_open_s":
   the operator calls the route manager's ~door_confirm this long after the door opened (retried every 2 s until it is
   accepted). The scenario may also script "door_confirm_at": [t, ...] and "cancel_at": t (absolute times).
   Interactive runs also publish the Husky's /status (husky_msgs/HuskyStatus layout, 1 Hz; nav_gui.husky) when nav_gui
@@ -132,6 +133,7 @@ class Sim(object):
         self.door_open = [False] * len(self.sc["doors"])         # door state, trigger time, opened time
         self.door_trig = [None] * len(self.sc["doors"])
         self.door_opened_t = [None] * len(self.sc["doors"])
+        self.door_left = [None] * len(self.sc["doors"])          # since when the robot is out of an open door's trigger_m
         self.pub_pose = rospy.Publisher("/localization/pose", PoseWithCovarianceStamped, queue_size=5)
         if self.interactive:
             self.pub_joy_raw = rospy.Publisher("/joy_teleop/joy", Joy, queue_size=5)
@@ -247,11 +249,18 @@ class Sim(object):
 
     def update_doors(self, t):
         for k, d in enumerate(self.sc.get("doors", [])):
-            if self.door_open[k]:
-                continue
             c = 0.5 * (np.array(d["p0"], float) + np.array(d["p1"], float))
-            if d.get("open_after_s") is not None and self.door_trig[k] is None and \
-                    math.hypot(self.x - c[0], self.y - c[1]) <= float(d.get("trigger_m", 3.0)):
+            near = math.hypot(self.x - c[0], self.y - c[1]) <= float(d.get("trigger_m", 3.0))
+            if self.door_open[k]:
+                if near or d.get("close_after_s") is None:
+                    self.door_left[k] = None
+                elif self.door_left[k] is None:
+                    self.door_left[k] = t
+                elif t - self.door_left[k] >= float(d["close_after_s"]):
+                    self.door_open[k], self.door_trig[k], self.door_left[k] = False, None, None
+                    self.events.append((t, "sim: door %d closed" % k))
+                continue
+            if d.get("open_after_s") is not None and self.door_trig[k] is None and near:
                 self.door_trig[k] = t
                 self.events.append((t, "sim: door %d triggered (opens in %.1f s)" % (k, float(d.get("open_after_s", 3.0)))))
             due = (self.door_trig[k] is not None and t - self.door_trig[k] >= float(d.get("open_after_s", 3.0))) or \

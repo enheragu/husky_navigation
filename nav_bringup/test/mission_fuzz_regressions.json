@@ -133,6 +133,34 @@
    "status": "regression",
    "found": "2026-12-03",
    "note": "route out and back along the same path (via a dead-end waypoint): after a detour the progress jumped 10 m onto the way back (RouteTracker took the nearest stretch by a few cm; fixed 2026-12-03: the stretch nearest the progress wins among those within track_tie_m), and the rejoin check flagged a localization resume 3.6 m off the route with the robot standing still (the offset was the controller stand-in's, cutting the out-and-back: checker now only when the robot moved > 1 m during the wait)"
+  },
+  {
+   "seed": 3371130,
+   "fuzz_version": 3,
+   "status": "regression",
+   "found": "2026-12-07",
+   "note": "route out to a waypoint and back: after a detour the progress jumped onto the way back and the waypoint was skipped; then a false \"no progress\" (fixed 2026-12-07: the route is driven leg by leg between folds)"
+  },
+  {
+   "seed": 3381022,
+   "fuzz_version": 3,
+   "status": "regression",
+   "found": "2026-12-07",
+   "note": "a blockage before the waypoint was \"detoured\" onto the way back (fixed 2026-12-07: detours stay inside the current leg)"
+  },
+  {
+   "seed": 3381474,
+   "fuzz_version": 3,
+   "status": "regression",
+   "found": "2026-12-07",
+   "note": "the operator left the robot 1.7 m beside the route's end: SUCCEEDED there (fixed 2026-12-07: the goal check also uses the straight distance)"
+  },
+  {
+   "seed": 3390933,
+   "fuzz_version": 3,
+   "status": "regression",
+   "found": "2026-12-07",
+   "note": "the controller took the way back before the waypoint and drove 21 m off the progress, 50 s without progress (fixed 2026-12-07: leg by leg)"
   }
  ],
  "known_issues": [

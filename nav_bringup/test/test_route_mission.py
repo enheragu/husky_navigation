@@ -117,6 +117,42 @@ class TestRouteCore(unittest.TestCase):
             s, _ = tr2.update((xr, 0.07))
         self.assertAlmostEqual(s, 20.0 + (20.0 - 12.2), delta=0.4)
 
+    def test_folds(self):
+        p = RC.merged({})
+        r = self.router.plan_via([(0, 0), (20, 0), (2, 0)])                  # out to x = 20 and back
+        self.assertEqual(len(r.folds(p)), 1)
+        self.assertAlmostEqual(r.folds(p)[0], 20.0, delta=0.3)
+        self.assertEqual(self.router.plan_via([(5, 0), (59, 30)]).folds(p), [])   # a 90 deg corner is not a fold
+        # the way back 2.5 m beside the robot's detour: the progress stays on the way out until the fold is reached
+        tr = RC.RouteTracker(r)
+        for x in np.arange(0.0, 15.0, 0.2):
+            tr.update((x, 0.0))
+        self.assertEqual((tr.leg, tr.last_leg), (0, False))
+        for x in np.arange(15.0, 10.0, -0.2):                                # turned back before the fold
+            s, _ = tr.update((x, 0.0))
+        self.assertAlmostEqual(s, 10.2, delta=0.3)
+        for x in np.r_[np.arange(10.0, 19.9, 0.2), np.arange(19.8, 12.0, -0.2)]:
+            s, _ = tr.update((x, 0.0))
+        self.assertTrue(tr.last_leg)
+        self.assertAlmostEqual(s, 27.8, delta=0.4)
+        tr.seek(5.0)
+        self.assertEqual((tr.leg, tr.s), (0, 5.0))
+
+    def test_static_cell_is_no_intrusion(self):
+        """An isolated obstacle cell of the static map between two side rays is not an unexpected obstacle in a narrow
+        passage (day route 2026-12-05 on v0006); the same cell when the map does not have it is."""
+        r = self.router.plan_via([(0, 0), (30, 0)])
+        r.side_l, r.side_r = np.full(len(r.s), 2.0), np.full(len(r.s), 2.0)
+        grid = GridSpec.covering((0, -8), (30, 8), 0.2)
+        X, Y = grid.centers()
+        cell = (np.abs(X - 10.1) < 0.05) & (np.abs(Y - 0.5) < 0.05)
+        self.assertEqual(int(cell.sum()), 1)
+        live = {"grid": grid, "lethal": cell, "unknown": np.zeros(grid.shape, bool), "T_grid_map": np.eye(4), "t": 0.0}
+        p = RC.merged({})
+        for static, hit in ((None, True), ((grid, np.zeros(grid.shape, bool)), True), ((grid, cell), False)):
+            b, _ = RC.intrusions_in_sweep(r, 5.0, 12.0, live, p, -0.08, 0.25, static=static)
+            self.assertEqual(b is not None, hit)
+
     def test_block_and_detour(self):
         r = self.router.plan_via([(0, 0), (60, 0)])
         grid = GridSpec.covering((0, -8), (30, 8), 0.2)
@@ -253,6 +289,86 @@ class TestMission(unittest.TestCase):
         cmds = self.run_to(1.0, 1.0 + L / 0.5 + 2.0, pos)
         self.assertEqual(self.m.state, M.SUCCEEDED)
         self.assertTrue(any(c[0] == "done" and c[1] == M.SUCCEEDED for c in cmds))
+
+    def test_out_and_back_leg_by_leg(self):
+        """A route out to a waypoint and back: the controller never gets a path past the waypoint before reaching it, and
+        a blockage just before it is not "detoured" onto the way back (nightly 2026-12-04..06, sim seed 33708)."""
+        m = self.m
+        ok, msg, route = m.start(0.0, {"mode": "via", "points": [(20, 0), (2, 0)]}, robot_xy=(1.0, 0.0))
+        self.assertTrue(ok, msg)
+        sent = [c for c in self.run_to(0.0, 1.0, lambda t: (1.0, 0.0)) if c[0] == "send_path"]
+        np.testing.assert_allclose(sent[-1][1][-1][:2], (20.0, 0.0), atol=0.3)
+        cmds = self.run_to(1.0, 30.0, lambda t: (1.0 + 0.5 * (t - 1.0), 0.0))
+        self.assertFalse(any(c[0] == "send_path" for c in cmds))
+        X, Y = self.live.grid.centers()
+        self.live.lethal = (np.abs(X - 19.4) < 0.4) & (np.abs(Y) < 0.5)
+        self.run_to(30.0, 31.0, lambda t: (15.5, 0.0))
+        self.assertEqual(m.state, M.BLOCKED)
+        self.live.lethal = np.zeros(self.live.grid.shape, bool)
+        self.run_to(31.0, 32.0, lambda t: (15.5, 0.0))
+        self.assertEqual(m.state, M.FOLLOWING)
+        cmds = self.run_to(32.0, 42.0, lambda t: (min(15.5 + 0.5 * (t - 32.0), 19.8), 0.0))
+        sent = [c for c in cmds if c[0] == "send_path"]
+        self.assertEqual(len(sent), 1)
+        np.testing.assert_allclose(sent[0][1][0][:2], (20.0, 0.0), atol=0.3)
+        np.testing.assert_allclose(sent[0][1][-1][:2], (2.0, 0.0), atol=0.3)
+        self.run_to(42.0, 80.0, lambda t: (max(19.8 - 0.5 * (t - 42.0), 2.0), 0.0))
+        self.assertEqual(m.state, M.SUCCEEDED)
+
+    def test_detour_checked_while_driven(self):
+        """More of the obstacle appears on the detour itself: planned again at once, not after stuck_s (nightly
+        2026-12-07, sim seed 34001: a wall seen only in part when the detour was planned)."""
+        m = self.m
+        m.start(0.0, {"mode": "via", "points": [(30, 0)]}, robot_xy=(1.0, 0.0))
+        X, Y = self.live.grid.centers()
+        self.live.lethal = (np.abs(X - 12.0) < 0.2) & (Y > -0.3) & (Y < 8.0)
+        self.run_to(0.0, 12.0, lambda t: (1.0 + 0.5 * t, 0.0))
+        self.assertEqual(m.state, M.DETOUR)
+        self.run_to(12.0, 16.0, lambda t: (7.0, 0.0))
+        self.assertEqual(m.state, M.DETOUR)                     # free: kept
+        self.live.lethal = (np.abs(X - 12.0) < 0.2) & (np.abs(Y) < 8.0)
+        self.run_to(16.0, 17.0, lambda t: (7.0, 0.0))
+        self.assertEqual(m.state, M.BLOCKED)
+
+    def test_stuck_near_a_fold_turns_back(self):
+        """No progress within goal_stuck_tol_m of the waypoint: as at the goal, close enough; the route goes on."""
+        m = self.m
+        m.start(0.0, {"mode": "via", "points": [(20, 0), (2, 0)]}, robot_xy=(17.0, 0.0))
+        self.run_to(0.0, 40.0, lambda t: (min(17.0 + 0.5 * t, 18.9), 0.0))
+        self.assertEqual((m.state, m.tracker.last_leg, m.reroutes), (M.FOLLOWING, True, 0))
+
+    def test_progress_watchdog_after_reroute(self):
+        """The no-progress watchdog restarts with the re-route's own arc length (sim seed 33708: "no progress for 30 s"
+        while driving at 0.5 m/s, because the old route's progress was larger)."""
+        m = self.m
+        m.start(0.0, {"mode": "via", "points": [(59, 30)], "allow_inferred": True}, robot_xy=(1.0, 0.0))
+        self.run_to(0.0, 50.0, lambda t: (1.0 + 0.5 * t, 0.0))
+        self.assertGreater(m.tracker.s, 20.0)
+        self.run_to(50.0, 85.0, lambda t: (26.0, 0.0))                       # stuck: re-routed without the edge
+        self.assertEqual((m.state, m.reroutes), (M.FOLLOWING, 1))
+        r = m.route
+        t0 = 85.0
+
+        def pos(t):
+            k = r.index_at((t - t0) * 0.4)
+            return r.x[k], r.y[k]
+        self.run_to(t0, t0 + 45.0, pos)
+        self.assertEqual((m.state, m.reroutes), (M.FOLLOWING, 1))
+        self.assertEqual(sum("no progress" in s for s in self.logs), 1, self.logs)
+
+    def test_beside_the_end_is_not_the_goal(self):
+        """The operator leaves the robot 1.7 m beside the route's end: it drives there (fuzz v3 seed 3381474)."""
+        m = self.m
+        m.start(0.0, {"mode": "via", "points": [(20, 0)]}, robot_xy=(12.0, 0.0))
+        self.run_to(0.0, 12.0, lambda t: (12.0 + 0.5 * t, 0.0))
+        self.run_to(12.0, 13.0, lambda t: (20.0, 1.7), joy=True)
+        self.run_to(13.0, 13.4, lambda t: (20.0, 1.7))
+        m.resume(13.4)
+        cmds = self.run_to(13.4, 15.0, lambda t: (20.0, 1.7))
+        self.assertEqual(m.state, M.FOLLOWING)
+        self.assertTrue(any(c[0] == "send_path" for c in cmds))
+        self.run_to(15.0, 18.0, lambda t: (20.0, max(1.7 - 0.8 * (t - 15.0), 0.1)))
+        self.assertEqual(m.state, M.SUCCEEDED)
 
     def test_refuse_inferred_and_wait_ok(self):
         ok, msg, _ = self.m.start(0.0, {"mode": "via", "points": [(30, 41)], "allow_inferred": False},

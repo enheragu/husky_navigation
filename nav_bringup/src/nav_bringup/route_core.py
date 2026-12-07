@@ -42,6 +42,11 @@ ROUTE_MGR_DEFAULTS = {
     "track_ahead_m": 12.0,
     "track_tie_m": 0.3,             # stretches of the route within this of the nearest one (out and back along the same
                                     # path): the one nearest the progress wins, forward preferred
+    "fold_angle_deg": 120.0,        # fold: the route turns back on itself by more than this (direction over +-
+    "fold_window_m": 1.0,           #   fold_window_m), e.g. out to a waypoint and back; it is driven leg by leg
+    "fold_reach_m": 0.5,            # ... the next leg starts with the robot within this of the fold
+    "static_cell_tol_m": 0.1,       # narrow passages: a live cell within this of an obstacle cell of the static map is
+                                    # that obstacle (an isolated cell is missed by the side extents' rays)
 }
 
 
@@ -193,6 +198,29 @@ class Route(object):
             segs[0]["length_m"] = max(float(segs[0].get("length_m") or 0.0) - done, 0.0)
         return {"x": self.x[k:], "y": self.y[k:], "z": self.z[k:], "yaw": self.yaw[k:],
                 "corridor_width_m": self.width[k:], "segments": segs}
+
+    def folds(self, p):
+        """Arc lengths of the folds (poses where the path turns back on itself: fold_angle_deg, fold_window_m)."""
+        w, n = p["fold_window_m"], len(self.s)
+        if n < 3:
+            return []
+        P = np.c_[self.x, self.y]
+        k = np.arange(n)
+        a = P - P[np.minimum(np.searchsorted(self.s, self.s - w), k)]
+        b = P[np.maximum(np.searchsorted(self.s, self.s + w, side="right") - 1, k)] - P
+        la, lb = np.hypot(a[:, 0], a[:, 1]), np.hypot(b[:, 0], b[:, 1])
+        cos = np.sum(a * b, 1) / np.maximum(la * lb, 1e-9)
+        hit = (cos < math.cos(math.radians(p["fold_angle_deg"]))) & (np.minimum(la, lb) > 0.1)
+        hit &= (self.s >= w / 2) & (self.s <= self.length - w / 2)
+        out, idx = [], np.flatnonzero(hit)
+        if len(idx) == 0:
+            return out
+        for run in np.split(idx, np.flatnonzero(np.diff(self.s[idx]) > w / 2) + 1):
+            # the tip: both neighbours at +-w farthest from it
+            s = float(self.s[run[np.argmax(np.minimum(la, lb)[run])]])
+            if not out or s - out[-1] > w / 2:
+                out.append(s)
+        return out
 
     def index_at(self, s):
         return int(np.clip(np.searchsorted(self.s, s), 0, len(self.s) - 1))
@@ -522,7 +550,9 @@ class GraphRouter(object):
 # ------------------------------------------------------------------------------------------------ progress
 class RouteTracker(object):
     """Progress of the robot along a route: windowed projection (a route that passes the same place twice does
-    not make the progress jump)."""
+    not make the progress jump), inside the current leg. Legs = the stretches between folds (Route.folds); the way out to
+    a waypoint and the way back overlap, so the next leg starts only at the fold (fold_reach_m), or with advance() /
+    seek()."""
 
     def __init__(self, route, params=None):
         self.r = route
@@ -531,6 +561,39 @@ class RouteTracker(object):
         A = np.c_[route.x, route.y]
         self.A, self.B = A[:-1], A[1:]
         self.started = False
+        self.legs = [0.0] + route.folds(self.p) + [route.length]
+        self.leg = 0
+
+    @property
+    def leg_start(self):
+        return self.legs[self.leg]
+
+    @property
+    def leg_end(self):
+        return self.legs[self.leg + 1]
+
+    @property
+    def last_leg(self):
+        return self.leg >= len(self.legs) - 2
+
+    def fold_distance(self, xy):
+        """Distance of the robot to the fold that ends the leg: the larger of along the route and straight; inf on the
+        last leg."""
+        if self.last_leg:
+            return float("inf")
+        k = self.r.index_at(self.leg_end)
+        return max(self.leg_end - self.s, float(np.hypot(xy[0] - self.r.x[k], xy[1] - self.r.y[k])))
+
+    def advance(self):
+        """The fold was reached: the next leg."""
+        if not self.last_leg:
+            self.leg += 1
+            self.s = self.leg_start
+
+    def seek(self, s):
+        """Set the progress (and its leg)."""
+        self.s = float(s)
+        self.leg = int(np.clip(np.searchsorted(self.legs, self.s, side="right") - 1, 0, len(self.legs) - 2))
 
     def update(self, xy):
         """Returns (s, cross-track distance)."""
@@ -543,6 +606,7 @@ class RouteTracker(object):
             lo, hi = self.s - self.p["track_back_m"], self.s + self.p["track_ahead_m"]
         k0 = max(int(np.searchsorted(r.s, lo)) - 1, 0)
         k1 = min(int(np.searchsorted(r.s, hi)) + 1, len(self.A))
+        k0, k1 = max(k0, r.index_at(self.leg_start)), min(k1, r.index_at(self.leg_end))
         A, B = self.A[k0:k1], self.B[k0:k1]
         if len(A) == 0:
             return self.s, float(np.hypot(q[0] - r.x[-1], q[1] - r.y[-1]))
@@ -568,6 +632,8 @@ class RouteTracker(object):
                     best = (cost, j)
             k = best[1]
         self.s = float(sk[k])
+        if self.fold_distance(q) <= self.p["fold_reach_m"]:
+            self.advance()
         return self.s, float(dist[k])
 
     @property
@@ -593,12 +659,13 @@ def sweep(poses_xyyaw, grid, p, margin=None):
     return T.sweep_footprint(P, grid, p["robot_length_m"], p["robot_width_m"], margin=m)
 
 
-def first_blocked(route, s0, grid, lethal, T_grid_map, p, robot_pose=None):
-    """Arc length of the first route pose in [s0, s0 + block_check_m] whose footprint overlaps a lethal cell of
+def first_blocked(route, s0, grid, lethal, T_grid_map, p, robot_pose=None, s_max=None):
+    """Arc length of the first route pose in [s0, s0 + block_check_m] (up to s_max) whose footprint overlaps a lethal cell of
     `grid` (whose frame is T_grid_map * map), or None. Returns (s_block, n_cells). robot_pose (x, y, yaw in map): cells
     inside the robot's current footprint are not obstacles (the robot occupies them: map / localization artefacts, e.g.
     leaving the lab's parking spot within centimetres of its columns)."""
-    P = route.poses(s0, s0 + p["block_check_m"])
+    s1 = s0 + p["block_check_m"] if s_max is None else min(s0 + p["block_check_m"], s_max)
+    P = route.poses(s0, s1)
     if len(P) == 0:
         return None, 0
     xy = transform_xy(T_grid_map, P[:, :2])
@@ -618,7 +685,7 @@ def first_blocked(route, s0, grid, lethal, T_grid_map, p, robot_pose=None):
     Y = grid.y0 + (jj + 0.5) * grid.res
     d = np.hypot(X[:, None] - xy[None, :, 0], Y[:, None] - xy[None, :, 1])
     k = int(np.min(np.argmin(d, axis=1)))
-    s_pts = route.s[(route.s >= s0 - 1e-9) & (route.s <= s0 + p["block_check_m"] + 1e-9)]
+    s_pts = route.s[(route.s >= s0 - 1e-9) & (route.s <= s1 + 1e-9)]
     return float(s_pts[min(k, len(s_pts) - 1)]), int(hit.sum())
 
 
@@ -695,12 +762,13 @@ def unexpected_in_sweep(route, s0, s1, live, static, p, margin):
     return float(s_pts[min(k, len(s_pts) - 1)]), int(hit.sum()), seen
 
 
-def intrusions_in_sweep(route, s0, s1, live, p, margin, intrude_m, robot_pose=None):
+def intrusions_in_sweep(route, s0, s1, live, p, margin, intrude_m, robot_pose=None, static=None):
     """Live lethal cells reaching the footprint grown by -margin (margin < 0 grows it) swept along the route poses in
     [s0, s1] that stand INSIDE the free space the static map gives beside the path: closer to the path than the route's
     static side extent there (route.side_l / side_r, the free space to the first geometric obstacle) by more than
     intrude_m (the localization / cell tolerance). A box against the passage's wall protrudes into it and counts; the
-    wall itself does not. Cells inside the robot's current footprint (robot_pose) are ignored. Poses without side
+    wall itself does not. Cells inside the robot's current footprint (robot_pose) are ignored, and so are the static
+    map's own obstacles (static: (GridSpec, undilated mask); within static_cell_tol_m). Poses without side
     extents (no static c-space) count every cell. Returns (arc length where the footprint first reaches one or None,
     number of such cells)."""
     m = (route.s >= s0 - 1e-9) & (route.s <= s1 + 1e-9)
@@ -735,6 +803,10 @@ def intrusions_in_sweep(route, s0, s1, live, p, margin, intrude_m, robot_pose=No
     side = np.where(u > 0, sl_[idx][k], sr_[idx][k])
     surf = np.abs(u) - grid.res / 2.0
     bad = ~np.isfinite(side) | (surf < side - intrude_m)
+    if static is not None and bad.any():
+        t = p["static_cell_tol_m"]
+        for dx, dy in ((0.0, 0.0), (t, 0.0), (-t, 0.0), (0.0, t), (0.0, -t)):
+            bad &= ~explained_by_static(C + [dx, dy], static)
     if not bad.any():
         return None, 0
     s_cell = route.s[idx][k[bad]]
@@ -935,16 +1007,18 @@ def astar(cost, start, goals, max_expand=400000):
     return None
 
 
-def plan_detour(route, s_robot, robot_xy, s_block, grid, lethal, unknown, T_grid_map, p, cs=None, max_half=None):
+def plan_detour(route, s_robot, robot_xy, s_block, grid, lethal, unknown, T_grid_map, p, cs=None, max_half=None,
+                s_min=0.0, s_max=None):
     """Detour around a blockage inside the corridor, on a live grid (frame T_grid_map * map): from the robot to the
     first route pose at least detour_rejoin_m past the blocked part whose surroundings are free. The corridor is the
     static c-space corridor (cs: path_shape.CSpace, see corridor_wall_grid) or, without it, discs of the per-pose half
-    width; max_half: never farther than this from the path (narrow passages: the detour stays inside the passage).
+    width; max_half: never farther than this from the path (narrow passages: the detour stays inside the passage);
+    s_min, s_max: the stretch of the route it may use (the current leg: a detour never skips a fold).
     Returns (polyline (K, 2) in the MAP frame, s_rejoin) or (None, reason)."""
     from scipy import ndimage
     res = grid.res
-    s_end = min(s_block + p["block_check_m"] + 6.0, route.length)
-    m = (route.s >= s_robot - 2.0) & (route.s <= s_end)
+    s_end = min(s_block + p["block_check_m"] + 6.0, route.length if s_max is None else s_max)
+    m = (route.s >= max(s_robot - 2.0, s_min)) & (route.s <= s_end)
     if m.sum() < 2:
         return None, "route too short"
     xy_map = np.c_[route.x[m], route.y[m]]
@@ -1030,8 +1104,9 @@ def path_with_yaw(P):
     return np.c_[P, np.r_[yaw, yaw[-1]]]
 
 
-def splice(route, s_from, detour_xy, s_rejoin):
-    """Path to send to the controller: the detour polyline then the route from s_rejoin to the end (map frame)."""
-    tail = route.poses(s_rejoin, None)
+def splice(route, s_from, detour_xy, s_rejoin, s_max=None):
+    """Path to send to the controller: the detour polyline then the route from s_rejoin to s_max (default the end; map
+    frame)."""
+    tail = route.poses(s_rejoin, s_max)
     D = path_with_yaw(detour_xy)
     return np.vstack([D, tail]) if len(tail) else D

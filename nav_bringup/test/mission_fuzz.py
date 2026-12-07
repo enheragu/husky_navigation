@@ -33,6 +33,10 @@ Invariants checked at every step (violation kinds):
   reroutes        re-route counter and excluded edges <= max_reroutes
   progress        progress never goes back more than rejoin_back_m (+ tolerance) between ticks unless a new route was
                   issued (re-route / rejoin connector) or the operator drove the robot
+  waypoint        a fold of the route (a waypoint it turns back at) is passed only after the robot was within
+                  goal_stuck_tol_m (+ 0.5 m) of it, unless the operator drove the robot
+  stuck           "no progress" is reported only when the progress on the current route really grew less than
+                  stuck_min_progress_m (+ 1 m) in the last stuck_s
   reroute         no re-route of an edge already excluded in the same mission (a wasted re-route); no "no
                   alternative" because the blocked point lies on a route segment without a graph edge (approach /
                   connector); no re-route longer than max(reroute_max_factor x the remaining length, the remaining +
@@ -784,6 +788,16 @@ class Run(object):
             if dj > p["rejoin_max_offset_m"] + 1.0:
                 self.violate("rejoin", "%s -> FOLLOWING with the robot %.1f m off the route and no connector (%s)" % (
                     self.prev_state, dj, m.message))
+        self.check_folds(prog, operator)
+        if m.route is not self.prev_route or st in M.WAITS:
+            self.prog_hist = []
+        if m.route is not None:
+            self.prog_hist = [q for q in self.prog_hist if q[0] >= t - p["stuck_s"]] + [(t, prog)]
+            if st == M.BLOCKED and self.prev_state in M.ACTIVE and (m.message or "").startswith("no progress"):
+                gain = prog - min(q[1] for q in self.prog_hist)
+                if gain > p["stuck_min_progress_m"] + 1.0:
+                    self.violate("stuck", "%s, but the progress grew %.1f m in the last %.0f s" % (
+                        m.message, gain, t - self.prog_hist[0][0]))
         self.prev_prog, self.prev_state, self.prev_route = prog, st, m.route
         # a re-route much longer than what was left only after the operator accepted it (sim 2026-12-03 seed 129:
         # 104 m -> 1074 m silently)
@@ -820,6 +834,27 @@ class Run(object):
             self.max_stall = max(self.max_stall, t - self.stall["t0"])
         else:
             self.stall = None
+
+    def check_folds(self, prog, operator):
+        """Waypoints (route anchors) where the route turns back by > 120 deg: not skipped."""
+        r = self.mission.route
+        if r is not self.fold_route:
+            self.fold_route, self.fold_min = r, {}
+            for a in (r.anchors if r is not None else ()):
+                i, j = r.index_at(r.s[a] - 1.0), r.index_at(r.s[a] + 1.0)
+                u, v = (r.x[a] - r.x[i], r.y[a] - r.y[i]), (r.x[j] - r.x[a], r.y[j] - r.y[a])
+                c = (u[0] * v[0] + u[1] * v[1]) / max(math.hypot(*u) * math.hypot(*v), 1e-9)
+                if 1.0 < r.s[a] < r.length - 1.0 and c < -0.5:
+                    self.fold_min[a] = 1e9
+        for a in list(self.fold_min):
+            d = self.fold_min[a] = min(self.fold_min[a], math.hypot(self.robot.x - r.x[a], self.robot.y - r.y[a]))
+            if operator:
+                del self.fold_min[a]
+            elif prog > r.s[a] + 1.0:
+                del self.fold_min[a]
+                if d > self.p["goal_stuck_tol_m"] + 0.5:
+                    self.violate("waypoint", "progress %.1f m, past the waypoint at %.1f m, with the robot never closer "
+                                 "than %.1f m to it" % (prog, r.s[a], d))
 
     def route_gap(self, s0, s1):
         """Distance between the route points at arc lengths s0 and s1 (small where the route folds back on itself:
@@ -864,6 +899,7 @@ class Run(object):
         self.status_sent_t = -1e9
         self.wait_fine_t0 = None
         self.prev_prog = self.prev_state = self.prev_route = None
+        self.fold_route, self.fold_min, self.prog_hist = None, {}, []
         self.paused_prog, self.drove_since_pause = None, False
         self.wait_xy = None
         self.stall = None

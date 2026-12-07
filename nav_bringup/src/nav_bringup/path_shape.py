@@ -279,20 +279,46 @@ def _running_min(a, half):
     return ndimage.minimum_filter1d(np.asarray(a, float), size=2 * half + 1, mode="nearest")
 
 
-def _door_anchor(P, s, door, p, cs):
-    """Indices and positions that make the path cross a door straight and perpendicular (or None)."""
+def door_passes(P, door, p):
+    """Every pass of the path P (N, 2) through a door: [(k, lo, hi)], k = the pose nearest to the door's centre, lo .. hi
+    = the poses that belong to the pass (between the turns back). One per stretch of the path near the door and, inside
+    it, per crossing of the doorway line: the door may close between the way out and the way back, and closed glass is
+    invisible to the LiDAR."""
+    P = np.asarray(P, float)[:, :2]
+    v = P - [door["x"], door["y"]]
+    d = np.hypot(v[:, 0], v[:, 1])
+    if door.get("heading_deg") is None:
+        u, touch = d, np.inf                                  # no doorway line: away from the door's centre and back
+    else:
+        h = math.radians(float(door["heading_deg"]))
+        u, touch = np.abs(-math.sin(h) * v[:, 0] + math.cos(h) * v[:, 1]), 0.2
+    out = []
+    for a, b in _runs(d <= p["door_route_max_m"] + 0.5):
+        w = u[a:b]
+        before, after = np.minimum.accumulate(w), np.minimum.accumulate(w[::-1])[::-1]
+        turn = (w - np.maximum(before, after) >= 0.25) & (np.maximum(before, after) <= touch)
+        cuts = [0] + [int(a + i + np.argmax(w[i:j])) for i, j in _runs(turn)] + [len(P) - 1]
+        for lo, hi in zip(cuts[:-1], cuts[1:]):
+            i0, i1 = max(lo, a), min(hi + 1, b)
+            k = int(i0 + np.argmin(d[i0:i1]))
+            if d[k] <= p["door_route_max_m"]:
+                out.append((k, lo, hi))
+    return out
+
+
+def _door_anchor(P, s, door, p, cs, k, lo, hi):
+    """Indices and positions that make the path cross a door straight and perpendicular on the pass (k, lo, hi) of
+    door_passes (or None)."""
     c = np.array([door["x"], door["y"]], float)
-    d = np.hypot(P[:, 0] - c[0], P[:, 1] - c[1])
-    k = int(np.argmin(d))
-    if d[k] > p["door_route_max_m"] or door.get("heading_deg") is None:
+    if door.get("heading_deg") is None:
         return None
     h = math.radians(float(door["heading_deg"]))
     n = np.array([-math.sin(h), math.cos(h)])               # doorway line direction (cos h, sin h) rotated +90 deg
-    k0, k1 = max(k - 4, 0), min(k + 4, len(P) - 1)
+    k0, k1 = max(k - 4, lo), min(k + 4, hi)
     if np.dot(P[k1] - P[k0], n) < 0:
         n = -n
     sel = np.flatnonzero(np.abs(s - s[k]) <= p["door_straight_m"])
-    sel = sel[(sel > 0) & (sel < len(P) - 1)]
+    sel = sel[(sel > lo) & (sel < hi)]
     if len(sel) == 0:
         return None
     Q = c[None] + (s[sel] - s[k])[:, None] * n[None]
@@ -414,8 +440,8 @@ def shape_polyline(P0, cs, params=None, fixed=None, doors=(), nar=None):
     fx |= D0 < 0.05                                           # off the walkable ground (approach segments): kept
     P = Pe.copy()
     door_info = []
-    for dr in doors or ():
-        a = _door_anchor(P, s0, dr, p, cs)
+    for dr, ps in [(dr, ps) for dr in doors or () for ps in door_passes(P, dr, p) or [None]]:
+        a = None if ps is None else _door_anchor(P, s0, dr, p, cs, *ps)
         if a is None:
             door_info.append({"name": dr.get("name"), "anchored": False})
             continue
@@ -558,7 +584,11 @@ def annotate(route, cs, params=None, doors=(), zones=()):
         # each side's smallest free space within +-narrow_window_m (before 2026-12-03 per pose: two obstacles staggered
         # along the path, one on each side, were never seen as a passage; predeploy sim seed 105, v0005 (213, 76))
         h = int(round(p["narrow_window_m"] / max(float(np.median(np.diff(route.s))), 1e-3)))
-        raw |= (_running_min(route.side_l, h) + _running_min(route.side_r, h)) < p["narrow_width_m"]
+        # a pose ON an obstacle (a graph edge across a bin in a plaza) has no free space across it but is no passage
+        # either: its neighbours tell (else the detour round the bin would be limited to narrow_detour_half_m)
+        on = route.gclear <= 0.1
+        sl, sr = np.where(on, np.inf, route.side_l), np.where(on, np.inf, route.side_r)
+        raw |= (_running_min(sl, h) + _running_min(sr, h)) < p["narrow_width_m"]
     if route.segments and len(route.seg_s0):
         for j, sg in enumerate(route.segments):
             w = sg.get("width_p10_m")
@@ -572,15 +602,13 @@ def annotate(route, cs, params=None, doors=(), zones=()):
         raw |= np.hypot(route.x - z["x"], route.y - z["y"]) <= r
     route.doors = []
     for dr in doors or ():
-        d = np.hypot(route.x - dr["x"], route.y - dr["y"])
-        k = int(np.argmin(d))
-        if d[k] > p["door_route_max_m"]:
-            continue
-        sd = float(route.s[k])
-        q = dict(dr)
-        q.update(s=sd, dist_m=round(float(d[k]), 2), index=k)
-        route.doors.append(q)
-        raw |= np.abs(route.s - sd) <= p["door_zone_m"]
+        for i, (k, _, _) in enumerate(door_passes(xy, dr, p)):
+            sd = float(route.s[k])
+            q = dict(dr)
+            q.update({"s": sd, "dist_m": round(float(np.hypot(route.x[k] - dr["x"], route.y[k] - dr["y"])), 2),
+                      "index": k, "pass": i})
+            route.doors.append(q)
+            raw |= np.abs(route.s - sd) <= p["door_zone_m"]
     route.doors.sort(key=lambda q: q["s"])
     narrow = raw.copy()
     if raw.any() and p["narrow_pad_m"] > 0:

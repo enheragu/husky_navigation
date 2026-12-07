@@ -35,6 +35,9 @@ Policies (parameters in MISSION_DEFAULTS):
   `near_slow_m` of the footprint (ahead and to the sides) caps the speed at `near_speed`, held `near_hold_s` after the
   last sighting; on top of it, an obstacle in front scales the speed down further (`prox_*`). No motion prediction:
   slow enough that people can step aside and the robot can stop;
+- folds (the route turns back on itself: out to a waypoint and back along the same path; route_core.Route.folds): the
+  controller gets one leg at a time, and the blockage check and the detours stay inside it, so the waypoint is never
+  skipped; the next leg starts within `fold_reach_m` of the fold (or stuck / blocked within `goal_stuck_tol_m` of it);
 - route shaping (path_shape): every route (start, re-route, rejoin) is shaped inside the static configuration space
   (shorter, smoother, away from the edges of the walkable ground) before it is followed; the corridor and the detours
   use the same static c-space;
@@ -43,7 +46,7 @@ Policies (parameters in MISSION_DEFAULTS):
   `narrow_speed_max`), the controller switches to `narrow` (TebNarrow: footprint + 12 cm), live obstacles within the
   footprint + `narrow_margin_m` that protrude into the static free space beside the path block the passage, detours stay inside the passage (`narrow_detour_half_m`),
   else stop and wait (BLOCKED, `block_narrow`) and then the usual re-route;
-- doors (map annotations, kind puerta, on the route): approach slowly (`door_approach_speed`), stop with the front
+- doors (map annotations, kind puerta, on the route; every pass through a door on its own, path_shape.door_passes): approach slowly (`door_approach_speed`), stop with the front
   `door_stop_m` before the door line (DOOR_WAIT), cross (DOOR_CROSSING, `door_cross_speed`, narrow controller) once the
   doorway is seen free for `door_open_confirm_s` (glass «acristalada»: also at least `door_glass_wait_s` waited, and a
   glass door that is not automatic needs the operator: ~door_confirm / a fresh dead-man press); after
@@ -211,6 +214,7 @@ class Mission(object):
         self.t_state = 0.0
         self.t_start = None
         self.s_rejoin = None
+        self.detour_rt = None             # DETOUR: the detour as a Route, to check that it stays free (None: not checked)
         self.detour_ll = None             # DETOUR: the detour being driven, [[lat, lon], ...] up to the rejoin point
         self.t_blocked = None
         self.block_ep = None              # blockage episode {"t0", "s0", "t_last"} (same blockage across re-entries)
@@ -235,6 +239,7 @@ class Mission(object):
         self.last_xy = None
         self.block_info = None
         self.prog = (0.0, None)           # (best progress, time it last increased)
+        self.leg_sent = None              # the tracker's leg of the last path sent to the controller
         self.stuck = False
         self.prox_d = None
         self.near = (None, 0)              # (distance m, cells) of the unexpected obstacles at the last tick
@@ -261,6 +266,7 @@ class Mission(object):
             self.no_alt = None
             self.long_reroute = None
             self.reroute_ok = False
+            self.stuck = False                    # (a later blockage by a person clears when the person leaves)
         self.state = state
         self.t_state = t
         if msg:
@@ -321,14 +327,38 @@ class Mission(object):
                     self.route.narrow_at(s, s + self.p["narrow_lookahead_m"]))
 
     def _send_route(self, cmds, from_s=None):
-        s = self.tracker.s if from_s is None else from_s
-        P = self.route.poses(max(s - 0.5, 0.0), None)
+        tr = self.tracker
+        s = tr.s if from_s is None else from_s
+        P = self.route.poses(max(s - 0.5, tr.leg_start), tr.leg_end)
         if len(P) < 2:
-            P = self.route.poses(max(self.route.length - 1.0, 0.0), None)
+            P = self.route.poses(max(tr.leg_end - 1.0, tr.leg_start), tr.leg_end)
+        self.leg_sent = tr.leg
         self.narrow_on = self._narrow_now(s) or self.state == DOOR_CROSS
         cmds.append(("send_path", P, "narrow" if self.narrow_on else "route"))
         self.last_sent = "route"
         self.sent_once = True
+
+    def _next_leg(self, t, why, cmds, pose):
+        """At a fold (or as close as it gets): follow the next leg from the robot's position."""
+        if self.leg_sent == self.tracker.leg:
+            self.tracker.advance()
+        if pose is not None:
+            self.tracker.update(pose[:2])
+        self.s_rejoin = None
+        self.block_ep = None
+        self.log("mission: turning back at %.1f m (%s)" % (self.tracker.s, why))
+        if self.state != DOOR_CROSS:
+            self._set(t, FOLLOWING, "turning back at %.1f m (%s)" % (self.tracker.s, why))
+        self._send_route(cmds)
+        return cmds
+
+    def _goal_distance(self, pose):
+        """Distance left to the route's end: along the route, or straight when that is larger (a robot beside the end)."""
+        d = self.tracker.remaining
+        if pose is not None:
+            d = max(d, math.hypot(pose[0] - self.route.x[-1], pose[1] - self.route.y[-1])) if \
+                d <= self.p["reroute_min_remaining_m"] else d
+        return d
 
     def _speed(self, status):
         v = min(float(self.spec.get("max_speed") or self.p["max_speed"]), self.p["max_speed"])
@@ -411,7 +441,10 @@ class Mission(object):
         r, xy = self.route, np.asarray(pose[:2], float)
         k0 = r.index_at(max(self.tracker.s - self.p["rejoin_back_m"], 0.0))
         d = np.hypot(r.x[k0:] - xy[0], r.y[k0:] - xy[1])
-        k = k0 + int(np.argmin(d))
+        # stretches about as close (the way out to a waypoint and the way back): the first one
+        near = np.flatnonzero(d <= d.min() + self.rp["track_tie_m"])
+        near = near[:int(np.argmax(np.r_[np.diff(near) > 1, True])) + 1]
+        k = k0 + int(near[np.argmin(d[near])])
         s_join = float(r.s[k])
         # (also near the end of the route: before 2026-12-03 a robot driven > 2 m off the route next to its end was
         # "at the goal" without going there: fuzz v3 seeds 144 / 206 / 558)
@@ -434,7 +467,7 @@ class Mission(object):
             cmds.append(("route", new))
             self.log("mission: rejoin through a %.0f m connector (robot %.1f m off the route)" % (con.length, d.min()))
         else:
-            self.tracker.s = s_join               # >= the progress - rejoin_back_m by construction
+            self.tracker.seek(s_join)             # >= the progress - rejoin_back_m by construction
         return True
 
     # ------------------------------------------------------------------ tick
@@ -458,7 +491,6 @@ class Mission(object):
         if pose_ok:
             s, xt = self.tracker.update(pose[:2])
             if self.last_xy is not None:
-                import math
                 self.travelled += math.hypot(pose[0] - self.last_xy[0], pose[1] - self.last_xy[1])
             self.last_xy = (pose[0], pose[1])
         else:
@@ -605,6 +637,12 @@ class Mission(object):
             res = self._door_active(t, s, dr, lv, obs, cmds)
             if res is not None:
                 return res
+        if self.state in ACTIVE:
+            if self.leg_sent != self.tracker.leg:             # the tracker reached the fold
+                return self._next_leg(t, "fold reached", cmds, pose if pose_ok else None)
+            if ctrl_new and ctrl.get("state") == "succeeded" and pose_ok and \
+                    self.tracker.fold_distance(pose) <= p["goal_tolerance_m"]:
+                return self._next_leg(t, "the controller finished the leg", cmds, pose)
         if self.state == FOLLOWING and nar != self.narrow_on and self.sent_once:
             self.log("mission: %s narrow-passage mode at %.1f m" % ("entering" if nar else "leaving", s))
             self._send_route(cmds)            # the controller of the new mode
@@ -613,7 +651,10 @@ class Mission(object):
             if self.prog[1] is None or s > self.prog[0] + p["stuck_min_progress_m"]:
                 self.prog = (max(s, self.prog[0]), t)
             elif t - self.prog[1] > p["stuck_s"]:
-                if self.tracker.remaining <= p["goal_stuck_tol_m"]:
+                if pose_ok and self.tracker.fold_distance(pose) <= p["goal_stuck_tol_m"]:
+                    self.prog = (s, t)
+                    return self._next_leg(t, "no progress for %.0f s" % p["stuck_s"], cmds, pose)
+                if self._goal_distance(pose if pose_ok else None) <= p["goal_stuck_tol_m"]:
                     return self._at_goal(t, pose if pose_ok else None, lv, cmds,
                                          near="no progress for %.0f s" % p["stuck_s"])
                 self.prog = (s, t)
@@ -627,20 +668,26 @@ class Mission(object):
         else:
             self.prog = (s, None)
         # goal reached?
-        if self.tracker.remaining <= p["goal_tolerance_m"] and (ctrl.get("state") == "succeeded" or
-                                                                  self.tracker.remaining <= 0.3):
+        if self._goal_distance(pose if pose_ok else None) <= p["goal_tolerance_m"] and \
+                (ctrl.get("state") == "succeeded" or self.tracker.remaining <= 0.3):
             return self._at_goal(t, pose if pose_ok else None, lv, cmds)
         blk = None
         if live_ok and self.state != DETOUR:
             blk, ncell = RC.first_blocked(self.route, s, live["grid"], live["lethal"], live["T_grid_map"], self.rp,
-                                          robot_pose=pose if pose_ok else None)
+                                          robot_pose=pose if pose_ok else None, s_max=self.tracker.leg_end)
             blk = self._narrow_blocked(s, live, blk, pose if pose_ok else None)
-            blk = self._not_the_door(dr, blk)
+            blk = self._not_the_door(blk)
             self.block_info = None if blk is None else {"s": blk, "cells": ncell, "dist_m": blk - s}
         elif live_ok and self.state == DETOUR and self.s_rejoin is not None:
             blk, ncell = RC.first_blocked(self.route, max(s, self.s_rejoin), live["grid"], live["lethal"],
-                                          live["T_grid_map"], self.rp)
-            blk = self._not_the_door(dr, blk)
+                                          live["T_grid_map"], self.rp, s_max=self.tracker.leg_end)
+            blk = self._not_the_door(blk)
+            if blk is None and pose_ok and t - self.t_detour_try >= p["detour_retry_s"] and \
+                    self._detour_blocked(pose, live):
+                # more of the obstacle is seen now than when the detour was planned: planned again from here
+                blk, _ = RC.first_blocked(self.route, s, live["grid"], live["lethal"], live["T_grid_map"], self.rp,
+                                          robot_pose=pose, s_max=self.tracker.leg_end)
+                blk = s + 0.5 if blk is None else blk
         # detour finished
         if self.state == DETOUR and self.s_rejoin is not None and s >= self.s_rejoin - 0.5:
             self._set(t, FOLLOWING, "back on the route")
@@ -657,7 +704,7 @@ class Mission(object):
                 self.log("mission: controller failed (%s %s), retry %d" % (oc, ctrl.get("message"), self.ctrl_fail))
                 self._send_route(cmds)
                 return cmds
-            if self.tracker.remaining <= p["goal_stuck_tol_m"]:
+            if self._goal_distance(pose if pose_ok else None) <= p["goal_stuck_tol_m"]:
                 return self._at_goal(t, pose if pose_ok else None, lv, cmds,
                                      near="the controller failed %d times" % self.ctrl_fail)
             if blk is None:
@@ -736,7 +783,7 @@ class Mission(object):
         2026-12-03 the live cells were tested against the static obstacles + narrow_static_tol_m, which also "explained"
         a box standing against the wall (sim lab corridor L3: squeezed past it, contact)."""
         p = self.p
-        s1 = s + self.rp["block_check_m"]
+        s1 = min(s + self.rp["block_check_m"], self.tracker.leg_end)
         if not p["narrow_mode"] or not self.route.narrow_at(s, s1):
             return blk
         m = (self.route.s >= s) & (self.route.s <= s1) & self.route.narrow
@@ -744,14 +791,15 @@ class Mission(object):
             return blk
         a, b = float(self.route.s[m].min()), float(self.route.s[m].max())
         bn, _ = RC.intrusions_in_sweep(self.route, a, b, live, self.rp, -p["narrow_margin_m"], p["narrow_intrude_m"],
-                                       robot_pose=pose)
+                                       robot_pose=pose, static=self.static_raw)
         if bn is None:
             return blk
         return bn if blk is None else min(blk, bn)
 
     # ------------------------------------------------------------------ doors
     def _door_key(self, d):
-        return str(d.get("id") or d.get("name"))
+        """One state per pass through the door (the way back waits for it again)."""
+        return str(d.get("id") or d.get("name")) + ("#%d" % d["pass"] if d.get("pass") else "")
 
     def _door_state(self, d):
         return self.door_st.setdefault(self._door_key(d), {"state": "pending"})
@@ -781,13 +829,15 @@ class Mission(object):
             return self.p["door_approach_speed"]
         return float("inf")
 
-    def _not_the_door(self, d, blk):
-        """A blockage at a door not passed yet is the door itself (closed): the door logic handles it."""
-        if d is None or blk is None or self._door_state(d)["state"] == "passed":
+    def _not_the_door(self, blk):
+        """A blockage at a door not passed yet is the door itself (closed): the door logic handles it, also when it is
+        not the next one (the second door of a vestibule, seen closed while crossing the first)."""
+        if blk is None or not self.p["doors"]:
             return blk
         hl = self.rp["robot_length_m"] / 2.0
-        if d["s"] - hl - self.p["door_own_m"] <= blk <= d["s"] + 0.6:
-            return None
+        for d in self.route.doors:
+            if self._door_state(d)["state"] != "passed" and d["s"] - hl - self.p["door_own_m"] <= blk <= d["s"] + 0.6:
+                return None
         return blk
 
     def _door_back(self):
@@ -1008,20 +1058,27 @@ class Mission(object):
         s_blk = blk
         for _ in range(max(int(self.p["detour_chain_max"]), 1)):
             D, info = RC.plan_detour(self.route, s, pose[:2], s_blk, live["grid"], live["lethal"], live["unknown"],
-                                     live["T_grid_map"], rp, cs=self.cs, max_half=mh)
+                                     live["T_grid_map"], rp, cs=self.cs, max_half=mh, s_min=self.tracker.leg_start,
+                                     s_max=self.tracker.leg_end)
             if D is None:
                 return None, info if s_blk == blk else "%s; the blocked stretch goes on to %.1f m ahead" % (
                     info, s_blk - s)
             if int(self.p["detour_chain_max"]) <= 0:         # 0: no check (the behaviour before 2026-12-02)
                 break
-            nxt, _ = RC.first_blocked(self.route, info, live["grid"], live["lethal"], live["T_grid_map"], self.rp)
+            nxt, _ = RC.first_blocked(self.route, info, live["grid"], live["lethal"], live["T_grid_map"], self.rp,
+                                      s_max=self.tracker.leg_end)
             if nxt is None:
                 break
             s_blk = max(nxt, s_blk + 0.25)
         else:
             return None, "blocked stretch too long for a detour (to %.1f m ahead)" % (s_blk - s)
-        P = RC.splice(self.route, s, D, info)
+        P = RC.splice(self.route, s, D, info, self.tracker.leg_end)
+        self.leg_sent = self.tracker.leg
         self.s_rejoin = info
+        Q = RC.path_with_yaw(D)
+        self.detour_rt = RC.Route(Q[:, 0], Q[:, 1], np.zeros(len(Q)), Q[:, 2], np.full(len(Q), np.nan), [])
+        if self._detour_blocked(pose, live):      # already grazing an obstacle when planned: left to the controller
+            self.detour_rt = None
         self.detour_ll = self._latlon(D, tol_m=0.05)
         self.sent_once = True
         self._set(t, DETOUR, "detour of %.1f m around a blockage %.1f m ahead%s" % (
@@ -1029,6 +1086,15 @@ class Mission(object):
         self.last_sent = "detour"
         self.narrow_on = bool(narrow or self._narrow_now(s))
         return [("send_path", P, "narrow" if self.narrow_on else "detour")], ""
+
+    def _detour_blocked(self, pose, live):
+        """A live obstacle on what is left of the detour being driven."""
+        d = self.detour_rt
+        if d is None or len(d.s) < 2:
+            return False
+        k = int(np.argmin(np.hypot(d.x - pose[0], d.y - pose[1])))
+        return RC.first_blocked(d, float(d.s[k]), live["grid"], live["lethal"], live["T_grid_map"], self.rp,
+                                robot_pose=pose)[0] is not None
 
     def _blocked_edge(self, s_b):
         """The graph edge to exclude for a blockage at arc length s_b: the edge of the route segment there; on a
@@ -1047,7 +1113,9 @@ class Mission(object):
 
     def _reroute(self, t, s, pose, blk, cmds, live=None):
         accepted, self.reroute_ok = self.reroute_ok, False      # the operator accepted a long re-route (once)
-        rem0 = self.tracker.remaining if self.tracker else max(self.route.length - s, 0.0)
+        if pose is not None and self.tracker.fold_distance(pose) <= self.p["goal_stuck_tol_m"]:
+            return self._next_leg(t, "blocked", cmds, pose)
+        rem0 = self._goal_distance(pose)
         if rem0 <= self.p["goal_stuck_tol_m"]:
             return self._at_goal(t, pose, None, cmds, near="blocked %.1f m ahead" % max((blk or s) - s, 0.0)
                                  if blk is not None else "blocked")
@@ -1129,10 +1197,10 @@ class Mission(object):
         self.route = new
         self.warnings = new.warnings()
         self.door_st = {}                         # e.g. back through a door just passed: wait for it again
-        self.stuck = False
         self.block_ep = None
         self.tracker = RC.RouteTracker(new, self.rp)
         self.tracker.update(pose[:2])
+        self.prog = (self.tracker.s, None)        # the no-progress watchdog restarts with the new route's arc length
         self._set(t, FOLLOWING, "re-routed without edge %d (%.0f m)" % (eid, new.length))
         cmds.append(("route", new))
         self._send_route(cmds)

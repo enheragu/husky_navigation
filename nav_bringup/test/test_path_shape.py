@@ -152,6 +152,21 @@ class TestShape(unittest.TestCase):
         self.assertLess(np.abs(r2.y[m]).max(), 0.05)                     # through the doorway centre ...
         self.assertLess(np.abs(np.degrees(r2.yaw[np.abs(r2.s - sd) <= 0.8])).max(), 6.0)   # ... perpendicular
         self.assertTrue(r2.narrow_at(sd))
+        # out through the door and back: two passes, both straight through the doorway, however near the turn is
+        for x_turn in (22.0, 17.2, 16.4):
+            rb = RC.GraphRouter(graph()).plan_via([(5.0, 1.2 * math.sin(2.5)), (x_turn, 0.0), (5.0, 1.2 * math.sin(2.5))])
+            r4 = PS.shape_route(rb, cs, {}, doors=[door])
+            self.assertEqual([d["pass"] for d in r4.doors], [0, 1], x_turn)
+            (fold,) = r4.folds(RC.merged({}))
+            self.assertTrue(r4.doors[0]["s"] < fold < r4.doors[1]["s"])
+            for d in r4.doors:
+                self.assertLess(math.hypot(r4.x[d["index"]] - 15.0, r4.y[d["index"]]), 0.2)
+                self.assertTrue(r4.narrow_at(d["s"]))
+            # ... also without the doorway's direction
+            self.assertEqual(len(PS.shape_route(rb, cs, {}, doors=[dict(door, heading_deg=None)]).doors), 2)
+        # turning back in front of the door is one entry, as is a single crossing
+        rb = RC.GraphRouter(graph()).plan_via([(5.0, 0.0), (13.8, 0.0), (5.0, 0.0)])
+        self.assertEqual(len(PS.shape_route(rb, cs, {}, doors=[door]).doors), 1)
         # a door marked off the walkable ground is not forced
         bad = dict(door, x=15.0, y=2.0)
         r3 = PS.shape_route(r, cs, {}, doors=[bad])
@@ -230,7 +245,7 @@ class TestIntrusions(unittest.TestCase):
         x = np.arange(0.0, 12.0, 0.25)
         r = RC.Route(x, np.zeros_like(x), np.zeros_like(x), np.zeros_like(x), np.full(len(x), 1.2), [])
         r.narrow[np.argmin(np.abs(r.s - 6.1))] = True                  # 0.1 m past s + block_check_m (6 m)
-        m.route = r
+        m.route, m.tracker = r, RC.RouteTracker(r)
         live = Live()
         self.assertIsNone(m._narrow_blocked(0.0, live.obs(0.0), None))
         ok, msg, _ = m.start(0.0, {"mode": "via", "points": [(60.0, 0.0)]}, robot_xy=(0.0, 0.0))
@@ -280,7 +295,7 @@ class TestNarrowDoors(unittest.TestCase):
         cs = PS.CSpace(GRID, W, geo)
         m = M.Mission(RC.GraphRouter(graph()), dict({"blocked_wait_s": 3.0, "near_speed": 0.0}, **(params or {})),
                       log=self.logs.append)
-        m.set_cspace(cs, [door] if door else [], [])
+        m.set_cspace(cs, door if isinstance(door, list) else [door] if door else [], [])
         m.set_static_obstacles(GRID, geo, geo)            # the walls are the static map's obstacles
         self.live = Live()
         Xl, Yl = self.live.grid.centers()
@@ -359,6 +374,27 @@ class TestNarrowDoors(unittest.TestCase):
         self.drive(m2, rob2, 0.0, 3.0)
         self.assertTrue(any("detour of" in s for s in self.logs), self.logs[-5:])
 
+    def test_object_under_the_route_is_no_passage(self):
+        """The route over a known 0.8 m object in the open (a path graph edge across it, day route 2026-12-05 on v0006): not a
+        narrow passage, so the detour uses the whole corridor; the same object inside the pinch stays one."""
+        X, Y = GRID.centers()
+        for x0, narrow in ((12.0, False), (30.0, True)):
+            W, geo, _ = scene()
+            obj = (np.hypot(X - x0, Y) <= 0.45) | ((X >= 28) & (X <= 32) & (np.abs(Y) > 0.45))       # (pinch: 1.1 m)
+            cs = PS.CSpace(GRID, W & ~obj, geo | obj)
+            m = M.Mission(RC.GraphRouter(graph()), {"near_speed": 0.0}, log=self.logs.append, shape_params={"enable": False})
+            m.set_cspace(cs, [], [])
+            m.set_static_obstacles(GRID, cs.lethal, cs.lethal)
+            x = np.arange(x0 - 8.0, x0 + 8.0, 0.25)
+            r = PS.annotate(RC.Route(x, 0 * x, 0 * x, 0 * x, np.full(len(x), 4.0), []), cs, m.shp)
+            self.assertEqual(r.narrow_at(7.0, 9.0), narrow)
+            m.route, m.tracker, m.state = r, RC.RouteTracker(r), M.FOLLOWING
+            live = {"grid": GRID, "lethal": cs.lethal, "unknown": np.zeros(GRID.shape, bool), "T_grid_map": np.eye(4), "t": 0.0}
+            blk, _ = RC.first_blocked(r, 2.5, GRID, cs.lethal, np.eye(4), m.rp)
+            self.assertIsNotNone(blk)
+            res = m._try_detour(0.0, 2.5, (x0 - 5.5, 0.0, 0.0), blk, live, r.narrow_at(2.5, blk))
+            self.assertEqual(res[0] is None, narrow, res[1])
+
     def door_run(self, door, open_at=None, confirm_at=None, press_at=None, t_end=250.0, stop_when=None, blur=0.0):
         m = self.mission(door=door)
         ok, msg, _ = m.start(0.0, {"mode": "via", "points": [(40.0, 0.0)]}, robot_xy=(5.0, 1.2 * math.sin(2.5)))
@@ -420,6 +456,58 @@ class TestNarrowDoors(unittest.TestCase):
         self.assertEqual(m.state, M.DOOR_WAIT)
         self.assertTrue(m.feedback()["door"]["timeout"])
         self.assertTrue(any("not open after" in s for s in self.logs) or "not open after" in m.message)
+
+    def automatic_doors(self, doors, points, t_end=900.0):
+        """A run with automatic doors that open 2 s after the robot comes within 3 m and close 2 s after it leaves; glass
+        ones are never seen. Returns (mission, states, waits per door line, lines crossed while closed)."""
+        m = self.mission(door=doors)
+        ok, msg, _ = m.start(0.0, {"mode": "via", "points": points}, robot_xy=(5.0, 1.2 * math.sin(2.5)))
+        self.assertTrue(ok, msg)
+        rob, (X, Y) = Robot(m), self.live.grid.centers()
+        base = self.live.lethal.copy()
+        st = [{"open": False, "t": None} for _ in doors]
+        states, waits, broken, t = [], [], [], 0.0
+        while t < t_end and m.state not in M.TERMINAL:
+            x = rob.pose()[0]
+            self.live.lethal[:] = base
+            for d, q in zip(doors, st):
+                if (abs(x - d["x"]) <= 3.0) == q["open"]:
+                    q["t"] = None
+                else:
+                    q["t"] = t if q["t"] is None else q["t"]
+                    if t - q["t"] >= 2.0:
+                        q["open"], q["t"] = not q["open"], None
+                if not q["open"]:
+                    if abs(x - d["x"]) < 0.495:
+                        broken.append((round(t, 1), d["name"]))
+                    if not d["glass"]:
+                        self.live.lethal[(np.abs(X - d["x"]) <= 0.15) & (np.abs(Y) <= 3.0)] = True
+            _, t = self.drive(m, rob, t, t + 0.2)
+            if m.state == M.DOOR_WAIT and (not states or states[-1] != M.DOOR_WAIT):
+                waits.append((m.feedback()["door"] or {}).get("name"))
+            states.append(m.state)
+        return m, states, waits, broken
+
+    def test_door_out_and_back(self):
+        """Out through an automatic door and back: the robot stops and waits on both passes (before 2026-12-07 only on
+        one: on the other it relied on the door opening in time, and closed glass is never seen)."""
+        for glass in (True, False):
+            door = {"id": "d1", "name": "A", "x": 15.0, "y": 0.0, "heading_deg": 90.0, "width_m": 1.1, "door": "auto",
+                    "glass": glass}
+            for x_turn in (22.0, 16.6):
+                m, states, waits, broken = self.automatic_doors([door], [(x_turn, 0.0), (6.0, 0.0)])
+                self.assertEqual((m.state, broken), (M.SUCCEEDED, []), self.logs[-6:])
+                self.assertEqual(waits, ["A", "A"])
+                self.assertNotIn(M.BLOCKED, states)
+
+    def test_two_doors_in_a_row(self):
+        """A vestibule: the second door, seen closed 5 m ahead while crossing the first, is not a blockage."""
+        doors = [{"id": "d%d" % k, "name": n, "x": x, "y": 0.0, "heading_deg": 90.0, "width_m": 1.1, "door": "auto",
+                  "glass": False} for k, (n, x) in enumerate((("A", 15.0), ("B", 20.4)))]
+        m, states, waits, broken = self.automatic_doors(doors, [(26.0, 0.0), (6.0, 0.0)])
+        self.assertEqual((m.state, broken), (M.SUCCEEDED, []), self.logs[-6:])
+        self.assertEqual(waits, ["A", "B", "B", "A"])
+        self.assertFalse({M.BLOCKED, M.DETOUR} & set(states), self.logs[-8:])
 
     def test_door_glass(self):
         # automatic glass door (invisible when closed): crosses only after door_glass_wait_s
