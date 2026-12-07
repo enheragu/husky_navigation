@@ -5,6 +5,16 @@ Note: the version is defined in the `<version>` tag of each `package.xml` of thi
 
 Versioning note: semantic versioning. Minor releases mark visible feature jumps; patch releases cover bugfixes and maintenance updates, including docs/help polish that does not change behavior. Renamed packages, topics, services, launch arguments or session and map formats count as breaking changes. While in 0.x, a minor release may still break them; the entry says so.
 
+## [Unreleased](https://github.com/enheragu/husky_navigation/compare/v0.1.0...main)
+
+- Feature: the map's absolute position comes from the building outlines of the aerial LiDAR (about 1 m); the orthophoto alone was not enough on this campus.
+- Feature: new fixed objects, such as a fence, enter the map with the second day that sees them; before, one older run that had seen the gap was enough to erase them.
+- Feature: replay on the PC that loses no LiDAR scans however busy the machine is, and a check that rejects an odometry with gaps or jumps before it goes into a map.
+- Feature: the GUI can hide the robot's paths and draws the detour in progress. «Volver al lab» always goes to the lab; the handover point kind is removed.
+- Bugfix: paths of the graph go around bins and trees instead of over them, optional check against false steps on ramps and uneven ground.
+- Bugfix: out-and-back routes no longer skip the far waypoint, a route ends only when the robot is really at the goal, detours are checked again while driving, the robot waits at every pass through a door, fewer false blockages next to mapped obstacles.
+- Bugfix: GUI line between map tiles at half zooms, negative speed when reversing, nav_gui listed twice in the CPU table, FAST-LIO shown at 0 Hz in the simulation.
+
 ## [0.1.0](https://github.com/enheragu/husky_navigation/tree/v0.1.0) - 2026-12-04
 
 First release: mapping, localization and autonomous navigation for the Husky A200, developed and tested offline against recorded outings and in closed-loop simulation; not yet run on the robot.
