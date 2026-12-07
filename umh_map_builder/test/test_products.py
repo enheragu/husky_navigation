@@ -11,6 +11,7 @@ import tempfile
 import unittest
 
 import numpy as np
+from scipy import ndimage
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "src"))
@@ -215,6 +216,52 @@ class GeometryTest(unittest.TestCase):
         c = sub.crop_from(g, a, np.nan)
         di, dj = sub.offset_of(g)
         self.assertEqual(c[0, 0], a[dj, di])
+
+    def bin_scene(self, half_width_m, track_y):
+        """30 m paved corridor along x with a 0.6 m bin in the middle; the robot drives at y = track_y(x)."""
+        g = E.GridSpec(0.0, -5.0, 0.2, 150, 50)
+        y, x = np.mgrid[0:50, 0:150] * 0.2 + 0.1
+        y -= 5.0
+        walk = np.abs(y) < half_width_m
+        obj = (np.abs(x - 15.1) < 0.35) & (np.abs(y - 0.1) < 0.35)
+        cls = np.where(walk & ~obj, T.FREE, T.LETHAL).astype(np.uint8)
+        L = {"cls": cls, "surface": np.where(walk, T.SURF_PAVED, T.SURF_UNPAVED).astype(np.uint8),
+             "reasons": np.where(obj, T.R_OBSTACLE, 0).astype(np.uint16), "ground_z": np.zeros(g.shape, np.float32),
+             "slope_deg": np.zeros(g.shape, np.float32), "overhang_h": np.full(g.shape, np.nan, np.float32),
+             "clearance_m": ndimage.distance_transform_edt(cls != T.LETHAL).astype(np.float32) * 0.2}
+        px = np.arange(1.0, 29.0, 0.1)
+        ty = np.array([track_y(v) for v in px])
+        keep = np.isfinite(ty)
+        P = np.c_[px, ty, np.arctan2(np.gradient(ty), np.gradient(px))][keep]
+        return g, L, {"s": P}, {"s": T.sweep_footprint(P, g, 0.99, 0.67)}, np.c_[x[obj], y[obj]]
+
+    def test_centreline_goes_around_a_bin(self):
+        def to_bin(G, obj):
+            out = []
+            for e in G["edges"]:
+                P = np.asarray(e["points"])[:, :2]
+                Q = np.concatenate([a + (b - a) * np.linspace(0, 1, 50)[:, None] for a, b in zip(P[:-1], P[1:])])
+                out.append(np.c_[np.hypot(Q[:, None, 0] - obj[None, :, 0], Q[:, None, 1] - obj[None, :, 1]).min(1), Q])
+            return np.concatenate(out)
+
+        log = []
+        for side in (1.0, -1.0):        # the robot passed the bin at 1.5 m, on either side
+            g, L, poses, drv, obj = self.bin_scene(3.0, lambda x: side * 1.5 * np.exp(-((x - 15.0) / 3.0) ** 2))
+            before = PG.build_graph(g, L, drv, poses, {"detour_enable": False, "force_track": "narrow"}, log=log.append)
+            after = PG.build_graph(g, L, drv, poses, {"force_track": "narrow"}, log=log.append)
+            self.assertLess(to_bin(before, obj)[:, 0].min(), 0.2)           # over the bin
+            d = to_bin(after, obj)
+            self.assertGreater(d[:, 0].min(), 0.4)
+            at = d[np.abs(d[:, 1] - 15.1) < 0.3]
+            self.assertTrue((at[:, 2] * side > 0.5).all())                  # on the side the robot drove
+            self.assertEqual((len(after["nodes"]), len(after["edges"])), (len(before["nodes"]), len(before["edges"])))
+            self.assertEqual([e["driven"] for e in after["edges"]], [e["driven"] for e in before["edges"]])
+            self.assertLess(min(e["width_min_m"] for e in after["edges"]), min(e["width_min_m"] for e in before["edges"]))
+        # no room on either side (0.5 m): the centreline stays and the log says so
+        g, L, poses, drv, obj = self.bin_scene(0.8, lambda x: 0.0 if x < 13.0 else np.nan)
+        G = PG.build_graph(g, L, drv, poses, {"force_track": "narrow", "min_width_m": 0.0}, log=log.append)
+        self.assertLess(to_bin(G, obj)[:, 0].min(), 0.2)
+        self.assertIn("1 without room", log[-1])
 
     def test_thin_and_graph(self):
         m = np.zeros((60, 80), bool)

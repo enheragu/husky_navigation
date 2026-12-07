@@ -11,13 +11,16 @@ Method (ROS-free, works on any grid):
    adjacent junction cells merged), edges = cell chains between nodes;
 3. spurs shorter than spur_min_m pruned (unless their end was driven), degree-2 nodes merged, inferred edges
    narrower than min_width_m dropped, components without a driven edge dropped;
-4. attributes per edge from the layers under its cells; a session drove an edge if its trajectory passes within
+4. centrelines led around the lethal cells inside filled holes (a bin, a tree pit), on the driven side if there is one;
+5. attributes per edge from the layers under its cells; a session drove an edge if its trajectory passes within
    max(cover_min_m, half-width) of >= driven_fraction of the edge's cells."""
 import json
 import math
 
 import numpy as np
 from scipy import ndimage
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import dijkstra
 
 from . import traversability as T
 
@@ -30,6 +33,9 @@ GRAPH_DEFAULTS = {
     "center_margin_m": 0.05,      # configuration space: robot half width + this from non-walkable cells
     "center_hole_fill_m2": 8.0,   # configuration-space holes (inflated trees, planters) up to this are filled...
     "center_hole_keep_cells": 10, # ...unless a driven centre line passes within this many cells
+    "detour_enable": True,        # centrelines go around the lethal cells of filled holes (needs L["cls"])
+    "detour_clear_m": 1.0,        # distance to non-walkable / lethal cells that a detour looks for
+    "detour_pad_m": 4.0, "detour_extra_m": 4.0,   # search window around the blocked stretch, max extra length
     "min_component_m2": 20.0,
     "spur_min_m": 8.0,
     "min_width_m": 0.91,          # robot width + 2 x 0.12 m
@@ -443,6 +449,10 @@ def build_graph(grid, L, driven_masks, session_poses, params=None, log=print):
     # the rest an inferred extension)
     if split_by_coverage(g, D, dist_s, p, res):
         attrs_all(g, grid, L, D, dist_s, driven_any, p)
+    if p["detour_enable"]:
+        n, left = detour_objects(g, W, D, L["cls"], driven_any, track, p, res)
+        log("  path graph: %d edges led around lethal cells in filled holes, %d without room somewhere" % (n, left))
+        attrs_all(g, grid, L, D, dist_s, driven_any, p)
     # keep the components that contain a driven edge
     comp = g.components()
     good = {comp[e["u"]] for e in g.edges.values() if e["driven"]}
@@ -451,6 +461,128 @@ def build_graph(grid, L, driven_masks, session_poses, params=None, log=print):
             g.remove_edge(k)
     g.drop_isolated()
     return finalize(g, grid, L, p)
+
+
+def _cheapest(cost, a, b):
+    """Cheapest 8-connected pixel path (N, 2) from a to b over the finite cells of cost (per cell length), or None."""
+    ids = np.full(cost.shape, -1)
+    ok = np.isfinite(cost)
+    ids[ok] = np.arange(ok.sum())
+    if ids[tuple(a)] < 0 or ids[tuple(b)] < 0:
+        return None
+    rows, cols, vals = [], [], []
+    ny, nx = cost.shape
+    for dy, dx in ((0, 1), (1, 0), (1, 1), (1, -1)):
+        A = np.s_[0:ny - dy, max(0, -dx):nx - max(0, dx)]
+        B = np.s_[dy:ny, max(0, dx):nx - max(0, -dx)]
+        m = ok[A] & ok[B]
+        rows.append(ids[A][m])
+        cols.append(ids[B][m])
+        vals.append(math.hypot(dy, dx) * 0.5 * (cost[A][m] + cost[B][m]))
+    n = int(ok.sum())
+    M = coo_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), (n, n)).tocsr()
+    _, prev = dijkstra(M, directed=False, indices=ids[tuple(a)], return_predecessors=True)
+    out = [ids[tuple(b)]]
+    while out[-1] != ids[tuple(a)]:
+        if prev[out[-1]] < 0:
+            return None
+        out.append(prev[out[-1]])
+    return np.argwhere(ok)[out[::-1]]
+
+
+def detour_objects(g, W, D, cls, driven_any, track, p, res):
+    """Filling small holes keeps a bin or a tree from splitting a centreline, but leaves the centreline on top of it. The
+    stretches where the robot does not fit (half width + margin to non-walkable cells and to the lethal cells of filled
+    holes; the driven tracks always fit) are replaced by the cheapest way around (clearance up to detour_clear_m, driven
+    cells preferred, at most detour_extra_m longer); nodes there move to the nearest free cell. The graph keeps its nodes
+    and edges, and the edges the sessions that drove them. Returns (edges changed, edges that keep a stretch over an
+    obstacle: no room around)."""
+    Dt = ndimage.distance_transform_edt(W & ~((cls == T.LETHAL) & ~driven_any)) * res
+    free = W & ((Dt >= p["robot_width_m"] / 2.0 + p["center_margin_m"]) | track)
+    blocked = g.blocked = ~free
+    # a detour needs the real gap (2 x distance - one cell) of the robot + margins; elsewhere only the cells in use
+    line = np.zeros(W.shape, bool)
+    for e in g.edges.values():
+        line[e["pix"][:, 0], e["pix"][:, 1]] = True
+    centre = {n: np.round(nd["pix"].mean(0)).astype(int) for n, nd in g.nodes.items()}
+    for c in centre.values():
+        line[c[0], c[1]] = True
+    room = free & (track | line | (Dt >= (p["robot_width_m"] + res) / 2.0 + p["center_margin_m"]))
+    cost = np.where(room, 1.0 + 3.0 * np.clip(1.0 - Dt / p["detour_clear_m"], 0.0, 1.0), np.inf)
+    cost[driven_any & room] *= 0.6
+    pad = int(round(p["detour_pad_m"] / res))
+    lead = int(round(1.0 / res))
+    near = ndimage.distance_transform_edt(~room, return_distances=False, return_indices=True)
+
+    def way_around(a, z, pix):
+        box = np.r_[pix, [a], [z]]
+        lo, hi = np.maximum(box.min(0) - pad, 0), np.minimum(box.max(0) + pad + 1, W.shape)
+        w = _cheapest(cost[lo[0]:hi[0], lo[1]:hi[1]], a - lo, z - lo)
+        return None if w is None or _path_len(w, res) > _path_len(pix, res) + p["detour_extra_m"] else w + lo
+
+    def led_around(e, moved):
+        """(new pixels, replaced mask, ends without room, stretches without room) of an edge, or None: nothing blocked."""
+        pix, n = e["pix"], len(e["pix"])
+        b = blocked[pix[:, 0], pix[:, 1]].copy()
+        b[0] |= e["u"] in moved
+        b[-1] |= e["v"] in moved
+        if not b.any():
+            return None
+        lab, m = ndimage.label(ndimage.binary_dilation(b, iterations=lead))
+        out, new, at, ends, fails = [], [], 0, set(), 0
+        for k in range(1, m + 1):
+            q = np.flatnonzero(lab == k)
+            i0, i1 = max(q[0], at), q[-1]
+            if i1 < i0:
+                continue
+            # a stretch at an end goes to the node itself: the last pixel can lie on the object next to it
+            a = moved.get(e["u"], centre[e["u"]]) if i0 == 0 else pix[i0]
+            z = moved.get(e["v"], centre[e["v"]]) if i1 == n - 1 else pix[i1]
+            w = way_around(a, z, pix[i0:i1 + 1])
+            if w is None:
+                fails += 1
+                ends |= ({e["u"]} if i0 == 0 else set()) | ({e["v"]} if i1 == n - 1 else set())
+                w, r = pix[i0:i1 + 1], False
+            else:
+                r = True
+            out += [pix[at:i0], w]
+            new += [np.zeros(i0 - at, bool), np.full(len(w), r)]
+            at = i1 + 1
+        out, new = np.concatenate(out + [pix[at:]]), np.concatenate(new + [np.zeros(n - at, bool)])
+        keep = np.r_[True, np.any(np.diff(out, axis=0) != 0, axis=1)]
+        return out[keep], new[keep], ends, fails
+
+    moved = {}
+    for n, c in centre.items():
+        t = near[:, c[0], c[1]]
+        if not free[c[0], c[1]] and np.hypot(*(t - c)) * res <= p["detour_pad_m"] / 2.0:
+            moved[n] = t
+    while True:         # a node moves only if all its edges can follow it
+        res_e = {k: led_around(e, moved) for k, e in g.edges.items()}
+        stay = set()
+        for k, r in res_e.items():
+            if r is not None:
+                stay |= r[2] if len(r[0]) >= 2 else {g.edges[k]["u"], g.edges[k]["v"]}
+        stay &= set(moved)
+        if not stay:
+            break
+        for n in stay:
+            del moved[n]
+    changed = left = 0
+    for k, r in res_e.items():
+        if r is None:
+            continue
+        pix, new, _, fails = r
+        left += fails > 0
+        if new.any() and len(pix) >= 2:
+            e = g.edges[k]
+            e["cover_pix"] = e["pix"]
+            e["pix"] = pix
+            e["half"] = np.where(new, Dt[pix[:, 0], pix[:, 1]], D[pix[:, 0], pix[:, 1]])
+            changed += 1
+    for n, t in moved.items():
+        g.nodes[n]["pix"] = t[None]
+    return changed, left
 
 
 def split_by_coverage(g, D, dist_s, p, res):
@@ -512,10 +644,11 @@ def attrs_all(g, grid, L, D, dist_s, driven_any, p):
         pix = e["pix"]
         r, c = pix[:, 0], pix[:, 1]
         half = D[r, c]
+        free = e.get("half", half)          # detoured stretches: distance to the object too
         e["length_m"] = _path_len(pix, res)
-        e["width_min_m"] = float(max(2 * half.min() - res, 0.0))
-        e["width_p10_m"] = float(max(2 * np.percentile(half, 10) - res, 0.0))
-        e["width_median_m"] = float(max(2 * np.median(half) - res, 0.0))
+        e["width_min_m"] = float(max(2 * free.min() - res, 0.0))
+        e["width_p10_m"] = float(max(2 * np.percentile(free, 10) - res, 0.0))
+        e["width_median_m"] = float(max(2 * np.median(free) - res, 0.0))
         cl = L["clearance_m"][r, c].astype(float)
         e["clearance_min_m"] = float(np.nanmin(cl)) if np.isfinite(cl).any() else float("nan")
         sl = L["slope_deg"][r, c].astype(float)
@@ -533,13 +666,28 @@ def attrs_all(g, grid, L, D, dist_s, driven_any, p):
             from .covered import edge_cover
             e.update(edge_cover(L["cover"], pix))
         cov = {}
+        cr, cc = e.get("cover_pix", pix).T
         for nm, ds in dist_s.items():
-            ok = ds[r, c] <= np.maximum(p["cover_min_m"], half)
+            ok = ds[cr, cc] <= np.maximum(p["cover_min_m"], D[cr, cc])
             cov[nm] = float(ok.mean())
         e["coverage"] = cov
         e["sessions"] = sorted(nm for nm, f in cov.items() if f >= p["driven_fraction"])
         e["driven_cells_frac"] = float(np.mean(driven_any[r, c]))
         e["driven"] = len(e["sessions"]) > 0
+
+
+def _off_object(xs, xy, blocked, grid, reach=3):
+    """Smoothed points xs with those on blocked cells (and their neighbours, fading out) pulled back to the pixels xy."""
+    i, j, ok = grid.index(xs)
+    hit = np.zeros(len(xs), bool)
+    hit[ok] = blocked[j[ok], i[ok]]
+    i, j, ok = grid.index(xy)
+    hit[ok] &= ~blocked[j[ok], i[ok]]
+    if not hit.any():
+        return xs
+    d = np.abs(np.arange(len(xs))[:, None] - np.flatnonzero(hit)[None]).min(1)
+    w = np.clip(1.0 - np.maximum(d - reach, 0) / float(reach), 0.0, 1.0)[:, None]
+    return w * xy + (1.0 - w) * xs
 
 
 def _max_grade(pix, z, res, base_m=1.0):
@@ -585,6 +733,8 @@ def finalize(g, grid, L, p):
                 pad = np.r_[np.full(k, xy[0, c]), xy[:, c], np.full(k, xy[-1, c])]
                 xs[:, c] = np.convolve(pad, np.ones(2 * k + 1) / (2 * k + 1), mode="valid")
             xs[0], xs[-1] = xy[0], xy[-1]
+            if "half" in e:     # detour: the smoothing must not cut its corners over the object
+                xs = _off_object(xs, xy, g.blocked, grid)
             xy = xs
         keep = douglas_peucker(xy, p["simplify_m"])
         zk = z[keep]

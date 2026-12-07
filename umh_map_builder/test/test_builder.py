@@ -158,6 +158,58 @@ class MapgenTest(unittest.TestCase):
         # car seen in session 0 only, seen through 6 times in session 1 -> dynamic; 2 free -> kept; person -> dynamic
         self.assertEqual(m.tolist(), [True, False, True, False])
 
+    def test_recent_days_win(self):
+        p = mapgen.merged({})
+        days = np.array([1, 5, 5, 9])
+        seen, through, nothing = (9, 0), (0, 9), (0, 0)
+        cases = [
+            ([through, seen, seen, seen], False),          # new fence, seen on the last two days: stays
+            ([through, seen, seen, through], True),        # it left: removed
+            ([through, through, through, seen], True),     # only the last day: not confirmed yet
+            ([through, seen, seen, nothing], True),        # two sessions of one day count once
+            ([through, seen, through, seen], True),        # moved during day 5: that day does not confirm
+            ([seen, through, nothing, seen], True),        # came back once
+            ([seen, seen, nothing, (1, 0)], False),        # nobody saw through it
+            ([seen, seen, seen, through], True),           # an old object that left
+        ]
+        hit = np.array([[v[0] for v in c] for c, _ in cases], np.uint16)
+        free = np.array([[v[1] for v in c] for c, _ in cases], np.uint16)
+        self.assertEqual(mapgen.dynamic_mask(hit, free, p, days).tolist(), [d for _, d in cases])
+        # off, or without days: any session that saw through a voxel removes it
+        old = mapgen.dynamic_mask(hit, free, p)
+        self.assertEqual(old.tolist(), [True, True, True, True, True, True, False, True])
+        self.assertTrue(np.array_equal(mapgen.dynamic_mask(hit, free, mapgen.merged({"confirm_days": 0}), days), old))
+
+    def test_new_fence_enters_the_map(self):
+        """A fence put up after the first run: in the tiles once two later days saw it, not with two runs of one day."""
+        from umh_map_builder.sessions import SessionData
+        tmp = tempfile.mkdtemp()
+        try:
+            boxes = W.make_world(0)
+            fence = [(np.array([30.0, -4.2, 0.0]), np.array([36.0, -4.0, 1.5]))]
+            T = W.gt_trajectory(1, seed=1, laps=0.2)
+
+            def fence_voxels(t0s):
+                S, P = [], []
+                for i, t0 in enumerate(t0s):
+                    path, gt, st = W.write_session(tmp, "f%d_%d" % (len(os.listdir(tmp)), i), T, boxes, t0, seed=i,
+                                                   dynamic=fence if i else ())
+                    S.append(SessionData(path))
+                    P.append(gt[np.searchsorted(st, S[-1].stamps - 1e-6)])
+                out = tempfile.mkdtemp(dir=tmp)
+                _, stats, static, _ = mapgen.build_tiles(S, P, out, log=lambda *a: None)
+                x, y, z = static[:, 0], static[:, 1], static[:, 2]
+                return int(((x > 30) & (x < 36) & (np.abs(y + 4.1) < 0.3) & (z > 0.3) & (z < 1.6)).sum()), stats
+
+            day, t = 86400.0, 1.8e9
+            n, stats = fence_voxels([t, t + 4 * day, t + 8 * day])
+            self.assertGreater(n, 60)
+            self.assertGreater(stats["voxels_new_confirmed"], 60)
+            n_same, _ = fence_voxels([t, t + 4 * day, t + 4 * day + 3600])
+            self.assertLess(n_same, 0.1 * n)
+        finally:
+            shutil.rmtree(tmp)
+
 
 class NarrowFovLoopTest(unittest.TestCase):
     """A loop between a full-FOV session and a narrow-FOV one (36 x 22 deg forward wedge, like the multispectral

@@ -56,6 +56,7 @@ SURFACE_LAYERS = {   # elevation layers of versions whose sessions carry the clo
     "n_close": ("uint16", "obs", "close-range (2.5-6 m) observations of the cell (scans)"),
     "refl_close": ("float16", "", "median range-normalised Ouster reflectivity at 2.5-6 m (paving ~2-8, lawn 11-14)"),
     "tex_close": ("float16", "m", "median ring texture (second difference of z along a beam) at 2.5-6 m"),
+    "z_close": ("float32", "m", "ground height in the map frame from the close-range observations"),
 }
 COVER_LAYER = {"cover": ("uint8", "", "0 exterior / unknown, 1 covered (roof / ceiling <= 4.5 m overhead), 2 interior "
                                       "(covered and enclosed by walls)")}

@@ -4,7 +4,8 @@ removal with the keyframes' range images, 50 m tiles (binary PCD) and a top-view
 Dynamic test (per voxel, per session): a keyframe whose range image sees *through* the voxel (all returns of the
 3x3 pixel neighbourhood are farther than the voxel) gives free-space evidence; a return at the voxel's range gives
 hit evidence. A voxel is dynamic when, in some session, free >= min_free and free > hit (it was not re-observed
-when the area was seen again: people, cars that left), or when free > hit over all sessions."""
+when the area was seen again: people, cars that left), or when free > hit over all sessions. Exception: what the last
+`confirm_days` days that looked there all saw standing is new and fixed (a fence) and stays, whatever older days saw."""
 import collections
 import os
 
@@ -21,6 +22,7 @@ MAP_DEFAULTS = {
     "margin_m": 0.3, "margin_rel": 0.015,
     "min_free": 3,
     "dynamic_enable": True,
+    "confirm_days": 2, "confirm_min_hit": 3,     # 0: one session that saw through a voxel always removes it
     "sensor_height_m": 0.96,     # LiDAR above the ground (URDF: os_sensor 0.825 m above base_link, base_link 0.132 m)
     # fine tiles (sessions recorded with fine voxels in fine-map zones): voxel (None: the sessions' own) and the max
     # range of the fine points used; written to tiles_fine/ next to the 0.2 m tiles
@@ -213,13 +215,36 @@ def visibility(index, vox_xyz, kfs, p):
     return hit, free
 
 
-def dynamic_mask(hit, free, p):
+def session_days(sessions):
+    """UTC day number of each session: the sessions of one day count once (a car parked all day is not a new wall)."""
+    return np.array([int(sd.stamps[0] // 86400) if sd.n else -1 for sd in sessions], np.int64)
+
+
+def confirmed_mask(hit, free, days, p):
+    """Voxels that each of the last `confirm_days` days with evidence saw occupied (no session of the day saw through)."""
+    h, f = hit.astype(np.int32), free.astype(np.int32)
+    through = (f >= p["min_free"]) & (f > h)
+    left = np.full(len(h), p["confirm_days"])        # days still to confirm; -1: a recent day saw it free
+    for d in np.unique(days)[::-1]:
+        s = days == d
+        hs, fs = h[:, s].sum(1), f[:, s].sum(1)
+        is_free = through[:, s].any(1) | ((fs >= p["min_free"]) & (fs > hs))
+        is_occ = ~is_free & (hs >= p["confirm_min_hit"])
+        left = np.where((left > 0) & is_free, -1, np.where((left > 0) & is_occ, left - 1, left))
+    return left == 0
+
+
+def dynamic_mask(hit, free, p, days=None):
+    """days: day number per session (session_days); None: no confirmation by recent days."""
     if not p["dynamic_enable"]:
         return np.zeros(len(hit), bool)
     h, f = hit.astype(np.int32), free.astype(np.int32)
     per_session = np.any((f >= p["min_free"]) & (f > h), axis=1)
     overall = (f.sum(1) >= p["min_free"]) & (f.sum(1) > h.sum(1))
-    return per_session | overall
+    dyn = per_session | overall
+    if days is not None and p["confirm_days"] > 0:
+        dyn &= ~confirmed_mask(hit, free, days, p)
+    return dyn
 
 
 def build_tiles(sessions, poses, out_dir, params=None, tiles_only=None, log=print):
@@ -228,6 +253,7 @@ def build_tiles(sessions, poses, out_dir, params=None, tiles_only=None, log=prin
     p = merged(params)
     os.makedirs(os.path.join(out_dir, "tiles"), exist_ok=True)
     index = KeyframeIndex(sessions, poses)
+    days = session_days(sessions)
     tm = p["tile_m"]
     bt = p["block_tiles"] * tm
     if len(index.pos) == 0:
@@ -265,8 +291,9 @@ def build_tiles(sessions, poses, out_dir, params=None, tiles_only=None, log=prin
             stats["voxels_total"] += n
             kv = index.near_box(lo, hi, p["vis_range_m"])
             hit, free = visibility(index, acc["xyz"], kv, p)
-            dyn = dynamic_mask(hit, free, p)
+            dyn = dynamic_mask(hit, free, p, days)
             stats["voxels_dynamic"] += int(dyn.sum())
+            stats["voxels_new_confirmed"] += int((dynamic_mask(hit, free, p) & ~dyn).sum())
             stats["points_dynamic"] += int(acc["count"][dyn].sum())
             stats["points_total"] += int(acc["count"].sum())
             for s in range(len(sessions)):

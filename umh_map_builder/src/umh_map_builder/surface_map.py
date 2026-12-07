@@ -8,7 +8,8 @@ raw (range, log reflectivity) observations of the cells under the robot's own fo
   2. cells move to the map frame with the optimised pose of their reference keyframe;
 and all sessions' cells are written as 50 m tiles `surface/surf_<ix>_<iy>.npz` (x y z, n, refl, tex, n_tex, session)
 + `surface/index.yaml` (curves, counts). The products rasterise them (`rasterise`) onto their grid as the layers
-refl_close / tex_close / n_close, and traversability.surface_layer applies the close-range rule when enabled.
+refl_close / tex_close / n_close / z_close; traversability applies the close-range surface rule and clears false steps with
+them when enabled.
 Sessions without the stream contribute nothing (old sessions, or a map without any: no surface/ folder)."""
 import os
 
@@ -21,6 +22,7 @@ SURFACE_MAP_DEFAULTS = {
     "max_correction_log": 0.7,   # refits that move g by more than this (log units) anywhere are rejected (logged)
     "tile_m": 50.0,
 }
+Z_MAX_WEIGHT = 30.0          # z_close: observations of one session's cell that count (a long stop does not outvote the rest)
 RASTER_DEFAULTS = {"z_tol_m": 0.25}   # cells whose height is farther than this from the products' ground are dropped
 
 
@@ -171,13 +173,13 @@ class SurfaceSource(object):
 
 def rasterise(cells, grid, ground_z=None, params=None):
     """Cells -> layers on grid: n_close (sum of observations), refl_close (observation-weighted median), tex_close
-    (texture-weighted median, m). Cells farther than z_tol from ground_z (where both are known) are dropped."""
+    (texture-weighted median, m), z_close (observation-weighted mean height, m). Cells farther than z_tol from ground_z (where both are known) are dropped."""
     SU = _su()
     p = dict(RASTER_DEFAULTS)
     p.update(params or {})
     shape = grid.shape
     out = {"n_close": np.zeros(shape, np.float32), "refl_close": np.full(shape, np.nan, np.float32),
-           "tex_close": np.full(shape, np.nan, np.float32)}
+           "tex_close": np.full(shape, np.nan, np.float32), "z_close": np.full(shape, np.nan, np.float32)}
     if cells is None or len(cells["x"]) == 0:
         return out
     xy = np.c_[cells["x"], cells["y"]].astype(np.float64)
@@ -196,6 +198,13 @@ def rasterise(cells, grid, ground_z=None, params=None):
     out["n_close"] = tot.reshape(shape).astype(np.float32)
     uq, med, _ = SU._group_median(lin, refl, weights=np.maximum(n, 1e-6))
     out["refl_close"].ravel()[uq] = med
+    z = cells["z"][ins].astype(np.float64)
+    ok = np.isfinite(z) & (n > 0)
+    if ok.any():
+        w = np.minimum(n[ok], Z_MAX_WEIGHT)
+        sw = np.bincount(lin[ok], weights=w, minlength=grid.nx * grid.ny)
+        sz = np.bincount(lin[ok], weights=w * z[ok], minlength=grid.nx * grid.ny)
+        out["z_close"] = np.where(sw > 0, sz / np.maximum(sw, 1e-9), np.nan).reshape(shape).astype(np.float32)
     ok = np.isfinite(tex) & (ntex > 0)
     if ok.any():
         uq, med, _ = SU._group_median(lin[ok], tex[ok], weights=ntex[ok])

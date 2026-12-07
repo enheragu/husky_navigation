@@ -124,8 +124,12 @@ builds at idle priority (`chrt -i 0 nice -n 19 ionice -c3 python $B ...`).
      range image; if the whole 3x3 pixel neighborhood returned *behind* the voxel (margin max(0.3 m, 1.5 %) + code
      resolution) the keyframe saw through it (free), a return at the voxel's range is a re-observation (hit). A voxel
      is dynamic if in some session free >= 3 and free > hit (it was not re-observed when that session looked again:
-     people, the operator, cars that left) or if free > hit over all sessions. Removed voxels are counted per session
-     and drawn in red on the top view;
+     people, the operator, cars that left) or if free > hit over all sessions. **Recent days win**: a voxel that the
+     last `confirm_days` (2) days with evidence all saw standing stays, whatever older days saw, so a new fence enters
+     the map with the second outing that sees it (until then only the live layer knows it). The sessions of one UTC day
+     count once, and a day confirms only if it has >= `confirm_min_hit` hits and none of its sessions saw through. What
+     the last day saw gone is removed, as before. Removed voxels are counted per session and drawn in red on the top
+     view; `voxels_new_confirmed` in the report counts those kept by this rule;
    - 50 m tiles as binary PCD (`tiles/tile_<ix>_<iy>.pcd`: x y z reflectivity intensity count observations sessions)
      + `tiles/index.yaml`;
    - `georef.yaml`: `frame`, `datum`, `enu_origin` (lat, lon, alt), `T_enu_map` (identity: the map frame is that ENU
@@ -358,6 +362,10 @@ other). In a full build of the five sessions, the overlap consistency between th
 
 ## Open issues
 
+- **Recent days win** has not met a real case yet: v0006 covers two days (2026-11-30 and 2026-12-04), so nothing in it
+  can be confirmed, and its voxels do not change. With its four sessions taken as four days, the rule keeps 25.5 k of the
+  1.06 M removed voxels: compact objects (some of vehicle size), not the scattered points over lawns that a single
+  day adds; 32 of their cells are driven ones. A car parked in the same place on two outings would enter the map.
 - Dynamic removal works on keyframe range images: very thin or porous structure (foliage, fences) can collect
   free-space evidence; removed voxels above 2.2 m are mostly canopy edges. Ground-level removals (curbs seen at
   grazing angles) are small but not zero. A per-voxel normal / height-above-ground rule could refine it.

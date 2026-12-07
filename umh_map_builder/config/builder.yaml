@@ -44,6 +44,8 @@ map:
   vis_range_m: 30.0
   min_free: 3
   dynamic_enable: true
+  confirm_days: 2            # new fixed objects stay once the last 2 days that looked there saw them (0: never)
+  confirm_min_hit: 3
 acceptance:                  # incremental `add`
   min_inter_loops: 5
   distortion_segment_m: 10.0     # local geometry of the existing map: relative position of keyframes 10 m apart

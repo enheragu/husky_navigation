@@ -191,7 +191,69 @@ class CloseRuleTest(unittest.TestCase):
         self.assertEqual(out["refl_close"][0, 0], 6.0)        # weighted median (10 vs 5 observations)
         self.assertAlmostEqual(float(out["tex_close"][0, 0]), 0.001, places=6)
         self.assertEqual(out["refl_close"][5, 5], 7.0)
+        self.assertAlmostEqual(float(out["z_close"][0, 0]), 0.0, places=6)
+        self.assertTrue(np.isnan(out["z_close"][9, 9]))
         self.assertTrue(np.isnan(out["refl_close"][9, 9]))
+
+
+class CloseStepTest(unittest.TestCase):
+    """Ground whose voxels carry a false 0.10 m layer (x 8..10) and a real 0.15 m curb (x >= 20), both along y."""
+
+    def setUp(self):
+        pts, poses = lawn_scene()
+        self.grid, self.el, _ = elevation(pts, poses)
+        X, self.Y = self.grid.centers()
+        curb = np.where(X >= 20, 0.15, 0.0)
+        self.el["ground_z"] = (curb + np.where((X >= 8) & (X < 10), 0.10, 0.0)).astype(np.float32)
+        rng = np.random.default_rng(2)
+        self.el["z_close"] = (curb + rng.normal(0, 0.008, X.shape)).astype(np.float32)
+        self.el["n_close"] = np.full(X.shape, 20.0, np.float32)
+
+    def steps(self, **kw):
+        return (T.classify(self.el, RES, dict(surface_enable=False, **kw))["reasons"] & T.R_STEP) > 0
+
+    def test_false_layer_removed_curb_kept(self):
+        off, on = self.steps(), self.steps(step_close_enable=True)
+        for x in (7.9, 8.1, 9.9, 10.1):
+            self.assertTrue(at(self.grid, off, x, 10.0))
+            self.assertFalse(at(self.grid, on, x, 10.0))
+        rows = (self.Y[:, 0] > 2) & (self.Y[:, 0] < 18)
+        for x in (19.9, 20.1):
+            i = self.grid.index(np.array([[x, 10.0]]))[0][0]
+            self.assertTrue(off[rows, i].all() and on[rows, i].all())
+
+    def test_ramp(self):
+        """A 13 deg ramp has no steps, although its layered voxels do; a 0.10 m curb across it has."""
+        X, Y = self.grid.centers()
+        ramp = 0.163 * (X + Y)
+        for curb, steps in ((0.0, False), (0.10, True)):
+            z = ramp + np.where(X >= 15, curb, 0.0)
+            rng = np.random.default_rng(3)
+            self.el["ground_z"] = (z + rng.normal(0, 0.02, X.shape)).astype(np.float32)       # layered voxels
+            self.el["z_close"] = (z + rng.normal(0, 0.005, X.shape)).astype(np.float32)
+            off, on = self.steps(), self.steps(step_close_enable=True)
+            inner = (X > 3) & (X < 27) & (Y > 3) & (Y < 17)
+            self.assertTrue(off[inner].any())
+            self.assertFalse((on & inner & (np.abs(X - 15) > 0.6)).any())
+            edge = inner & (np.abs(X - 15) < 0.2)
+            self.assertEqual(bool(on[edge].all()), steps)
+            self.assertEqual(bool(on[edge].any()), steps)
+
+    def test_never_adds_a_step(self):
+        """Somebody's legs in the close-range ground (0.12 m, x 14..15) are not a step."""
+        X, _ = self.grid.centers()
+        self.el["z_close"][(X >= 14) & (X < 15)] += 0.12
+        off, on = self.steps(), self.steps(step_close_enable=True)
+        self.assertFalse((on & ~off).any())
+
+    def test_voxels_decide_without_close_ground(self):
+        for layer, v in (("n_close", 1.0), ("z_close", np.nan)):
+            keep = self.el[layer].copy()
+            self.el[layer][self.Y > 12] = v
+            on = self.steps(step_close_enable=True)
+            self.assertFalse(at(self.grid, on, 9.9, 10.0))
+            self.assertTrue(at(self.grid, on, 9.9, 15.0))
+            self.el[layer] = keep
 
 
 class IndoorCloseRuleTest(unittest.TestCase):

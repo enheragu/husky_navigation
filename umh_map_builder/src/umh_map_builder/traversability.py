@@ -17,6 +17,16 @@ TRAV_DEFAULTS = {
     "step2_max_m": 0.12,          # height jump within 0.4 m (a curb smeared over two cells by the voxels)
     "step_min_neighbours": 2,     # the jump must exist towards >= this many neighbours (one noisy cell is not a curb)
     "step2_min_neighbours": 3,    # same for the 0.4 m test (24 neighbours)
+    # the close-range ground (layer z_close, products of maps whose sessions carry the surface stream) clears a step
+    # where it covers the cell and most of its 5x5 window and has none there, the local slope removed: the 0.2 m voxels
+    # layer the ground by +-5-8 cm, and a ramp near slope_max_deg rises > step2_max_m across the window's diagonal
+    # (false steps on and beside driven paths). It never adds one: people are not removed from it.
+    "step_close_enable": False,
+    "step_close_min_obs": 3,
+    "step_close_min_cover": 0.75,   # fraction of the 5x5 window with close-range ground
+    "step_close_slope_window": 9,   # cells: local slope = median height difference between neighbours in this window
+    "step_close_flat_m": 0.05,      # no step: both step tests on the close-range ground stay within these limits
+    "step_close2_flat_m": 0.075,
     "obstacle_min_m": 0.15,       # in-cell points this high above the ground (in the body band) are an obstacle
     "obstacle_min_weight": 2.0,   # ... with at least this weighted point count (map voxels: raw points)
     "obstacle_single_min_m": 0.25,  # a single input point (voxel) in the body band counts only from this height
@@ -179,6 +189,54 @@ def step_layers(G, valid, min_neighbours=1, min_neighbours2=1):
     return out
 
 
+def close_flat(elev, p, cells):
+    """Which of `cells` (bool (ny, nx)) the close-range ground shows without a step: the cell and at least
+    step_close_min_cover of its 5x5 window have >= step_close_min_obs close-range observations with a height, and both
+    step tests (as step_layers) stay below their limits once the local slope is removed. The slope is the median height
+    difference between consecutive cells over step_close_slope_window: every cell of a ramp has it, while a curb is one
+    row of differences and leaves the median alone."""
+    out = np.zeros(cells.shape, bool)
+    ok = np.isfinite(elev["z_close"]) & (elev["n_close"] >= p["step_close_min_obs"])
+    near = ndimage.uniform_filter(ok.astype(np.float32), 5, mode="constant")
+    r, c = np.nonzero(cells & ok & (near >= p["step_close_min_cover"] - 1e-3))
+    if len(r) == 0:
+        return out
+    Z = np.where(ok, elev["z_close"], np.nan).astype(np.float32)
+    h = int(p["step_close_slope_window"]) // 2
+    slope = []
+    for axis in (1, 0):
+        g = np.full(Z.shape, np.nan, np.float32)
+        g[tuple(slice(None, -1) if a == axis else slice(None) for a in (0, 1))] = np.diff(Z, axis=axis)
+        g = np.pad(g, h, constant_values=np.nan)
+        W = np.stack([g[r + dj, c + di] for dj in range(2 * h + 1) for di in range(2 * h + 1)])
+        slope.append(np.nan_to_num(_nanmedian0(W)))
+    lim = p["res_m"] * np.tan(np.radians(p["slope_max_deg"]))      # steeper ground is the slope test's
+    f = np.minimum(1.0, lim / np.maximum(np.hypot(*slope), 1e-9))
+    P = np.pad(Z, 2, constant_values=np.nan)
+    d1, d2 = [], []
+    for dj in range(-2, 3):
+        for di in range(-2, 3):
+            if di or dj:
+                d = np.abs(P[r + 2 + dj, c + 2 + di] - Z[r, c] - f * (slope[0] * di + slope[1] * dj))
+                d = np.where(np.isfinite(d), d, 0.0)
+                d2.append(d)
+                if max(abs(di), abs(dj)) == 1:
+                    d1.append(d)
+    s1 = np.sort(np.stack(d1), axis=0)[-int(p["step_min_neighbours"])]
+    s2 = np.sort(np.stack(d2), axis=0)[-int(p["step2_min_neighbours"])]
+    out[r, c] = (s1 <= p["step_close_flat_m"]) & (s2 <= p["step_close2_flat_m"])
+    return out
+
+
+def _nanmedian0(a):
+    """Median along axis 0 ignoring NaN (NaN where a column has no value; np.nanmedian without its warning)."""
+    a = np.sort(a, axis=0)                     # NaN last
+    n = np.isfinite(a).sum(0)
+    k = np.arange(a.shape[1])
+    m = 0.5 * (a[np.maximum(n - 1, 0) // 2, k] + a[np.minimum(n // 2, a.shape[0] - 1), k])
+    return np.where(n > 0, m, np.nan)
+
+
 def smooth_mean(a, valid, size):
     """Mean of a over the valid cells of a size x size window (NaN where the window has none)."""
     w = valid.astype(np.float64)
@@ -329,7 +387,10 @@ def classify(elev, res, params=None, driven=None, free_evidence=None, cover=None
         # columns without any ground reference but with vertical extent are obstacles too
         obst |= ~np.isfinite(G) & np.isfinite(oh) & (oh >= p["obstacle_min_m"])
         reasons[obst] |= R_OBSTACLE
-        reasons[(s1 > p["step_max_m"]) | (s2 > p["step2_max_m"])] |= R_STEP
+        step = (s1 > p["step_max_m"]) | (s2 > p["step2_max_m"])
+        if p["step_close_enable"] and "z_close" in elev:
+            step &= ~close_flat(elev, p, step)
+        reasons[step] |= R_STEP
         reasons[slope > p["slope_max_deg"]] |= R_SLOPE
         reasons[(slope > p["slope_soft_deg"]) & (slope <= p["slope_max_deg"])] |= R_SOFT_SLOPE
         reasons[rough > p["rough_max_m"]] |= R_ROUGH

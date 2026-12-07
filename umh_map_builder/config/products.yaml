@@ -56,6 +56,9 @@ graph:
   center_margin_m: 0.05
   center_hole_fill_m2: 8.0       # config-space holes (inflated trees, planters) filled...
   center_hole_keep_cells: 10      # ...unless the robot drove within 2 m of them
+  detour_enable: true             # centrelines go around what is inside the filled holes (bins, trees)
+  detour_clear_m: 1.0             # clearance a detour looks for
+  detour_extra_m: 4.0             # max extra length of a detour
   min_component_m2: 20.0
   spur_min_m: 8.0           # dead ends shorter than this are pruned (unless their tip was driven)
   min_width_m: 0.91         # robot width + 2 x 0.12 m (inferred edges narrower than this are dropped)
