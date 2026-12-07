@@ -1,6 +1,6 @@
 """Absolute anchoring and GNSS biases: UTM, Georef (map-frame vs absolute lat/lon), the GNSS bias factor, RTK
-segmentation, the DTM vertical prior, the orthophoto fit and its acceptance rules, the open-sky test, annotations
-following a new version. stdlib unittest, Python 3.8 (numpy, scipy, gtsam, Pillow, PyYAML).
+segmentation, the DTM vertical prior, the building and orthophoto fits and their acceptance rules, the open-sky test,
+annotations following a new version. stdlib unittest, Python 3.8 (numpy, scipy, gtsam, Pillow, PyYAML).
 
   python -m unittest discover -s umh_map_builder/test -p 'test_anchoring.py'
 """
@@ -236,6 +236,55 @@ class ReferenceTest(unittest.TestCase):
         comp = [c for c in out4["checks"]["components"] if not c["main"]]
         self.assertEqual(len(comp), 1)
         self.assertAlmostEqual(comp[0]["dx_m"] - out4["dx_m"], -4.0, delta=0.5)
+
+
+    def test_building_fit(self):
+        """Buildings whose aerial outlines lie at map + (-1.5, -1.0): the facades the robots saw recover the shift on both
+        axes although every path runs east-west, trees do not count as facades, and a session whose surroundings are
+        4 m off makes the estimate fail."""
+        enu = EnuFrame(*ORIGIN)
+        ref, mu = write_reference(self.tmp, enu, dtm_h=92.0, N=50.0)
+        shift, boxes = np.array([-1.5, -1.0]), [(-90, 10, -50, 35), (-20, 10, 15, 40), (50, 10, 95, 30), (-70, -45, -30, -12),
+                                                (10, -40, 60, -12)]
+        res, E0, N0 = 0.5, *[float(np.floor(v)) - 200 for v in mu.map_to_utm(0.0, 0.0)]
+        EE, NN = np.meshgrid(E0 + (np.arange(800) + 0.5) * res, N0 + (np.arange(800) + 0.5) * res)
+        X, Y = mu.utm_to_map(EE, NN)
+        m = np.zeros(X.shape, bool)
+        for x0, y0, x1, y1 in boxes:
+            m |= (X > x0 + shift[0]) & (X < x1 + shift[0]) & (Y > y0 + shift[1]) & (Y < y1 + shift[1])
+        np.savez(os.path.join(self.tmp, "b.npz"), buildings=m, grid=np.array([E0, N0, res, 800, 800]))
+        ref.meta["buildings"] = {"source": "synthetic", "flight_date": "2023-08", "file": "b.npz"}
+        gz, rng, t = 92.0 + 50.0 - ORIGIN[2], np.random.default_rng(5), np.arange(0, 1, 0.004)
+
+        def world(move=(0.0, 0.0), only=slice(None)):
+            P = []
+            for x0, y0, x1, y1 in boxes[only]:
+                for a, b in (((x0, y0), (x1, y0)), ((x1, y0), (x1, y1)), ((x1, y1), (x0, y1)), ((x0, y1), (x0, y0))):
+                    q = np.array(a) + t[:, None] * (np.array(b, float) - a) + move
+                    P += [np.c_[q, np.full(len(q), gz + h)] for h in np.arange(0.2, 6.0, 0.2)]
+            P = np.concatenate(P)
+            return P + rng.normal(0, 0.03, P.shape)
+        trees = np.concatenate([rng.normal((x, 2.5, gz + 4.5), (1.2, 1.2, 1.0), (1500, 3)) for x in range(-90, 100, 20)])
+        self.assertLess(len(AN.facades(trees, np.c_[np.arange(-90.0, 100.0), np.zeros(190), np.full(190, gz)])), 20)
+
+        def traj(y):
+            T = np.tile(np.eye(4), (400, 1, 1))
+            T[:, 0, 3], T[:, 1, 3], T[:, 2, 3] = np.linspace(-110, 110, 400), y, gz + 0.074
+            return T
+        prm, quiet = {"bootstrap": 6, "facade_radius_m": 10.0}, lambda *a: None
+        trajs = [("north", traj(4.0)), ("south", traj(-6.0))]
+        out = AN.estimate_T(ref, enu, trajs, np.r_[world(), trees], [(0, 1)], prm, log=quiet)
+        self.assertTrue(out["accepted"], out["reasons"])
+        self.assertIn("facade", out["method"])
+        self.assertAlmostEqual(out["dx_m"], -1.5, delta=0.35)
+        self.assertAlmostEqual(out["dy_m"], -1.0, delta=0.35)
+        self.assertAlmostEqual(out["dz_m"], 0.0, delta=0.1)
+        bad = np.r_[world(only=slice(0, 3)), world(move=(4.0, 0.0), only=slice(3, 5))]
+        out = AN.estimate_T(ref, enu, trajs, bad, [(0, 1)], prm, log=quiet)
+        self.assertFalse(out["accepted"])
+        self.assertTrue(any("disagree" in r for r in out["reasons"]), out["reasons"])
+        out = AN.estimate_T(ref, enu, trajs, trees, [(0, 1)], prm, log=quiet)       # no facades, no orthophoto
+        self.assertFalse(out["accepted"])
 
 
 class FollowVersionTest(unittest.TestCase):

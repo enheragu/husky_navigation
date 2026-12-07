@@ -169,18 +169,23 @@ coordinates, map-frame lat/lon and everything already anchored on them (GUI laye
 stay as they are.
 
 - **Reference data**: `<map_root>/cache/reference/` (`anchoring.reference_dir`), `reference.yaml` (format
-  `umh_reference/1`): PNOA-MA orthophoto tiles (flight 2024-06, 0.2 m; CC BY 4.0 IGN) and the ICV / PNOA-LiDAR 2016
-  ground DTM (1 m, orthometric) with the geoid undulation (EGM2008 50.61 m). Without it the build runs without
-  `T_etrs89_map` and without DTM priors.
-- **Horizontal**: corrected base_link trajectories resampled every 0.5 m, only open-sky points (no voxel of the map
-  more than 2.5 m above the ground within 1.1 m: roofs, crowns and walls hide the path in the orthophoto; at least 500
-  points), scored by the orthophoto's path contrast (brightness at 0.4 m against its 6 m surroundings) over shifts of
-  +-8 m (0.4 m, then 0.1 m) and yaws of +-1.5 deg (0.25 deg), on the largest loop-connected component; the yaw is kept
-  only above twice its bootstrap sd (40 resamples of 50 m segments), the sigma is the bootstrap sd (floor 0.5 m =
-  PNOA spec).
+  `umh_reference/1`): building footprints of the PNOA-LiDAR 3rd coverage (flight 2023-08, 0.5 m grid, from the LAZ
+  tiles with `tools/aerial_buildings.py`), PNOA-MA orthophoto tiles (flight 2024-06, 0.2 m) and the ICV / PNOA-LiDAR
+  2016 ground DTM (1 m, orthometric) with the geoid undulation (EGM2008 50.61 m); all CC BY 4.0 IGN / ICV. Each one is
+  optional; without the folder the build runs without `T_etrs89_map` and without DTM priors.
+- **Horizontal**: the map's facade cells (0.4 m cells with static voxels over >= 1.5 m of height, 2.5-8 m above the
+  ground, on a line with their neighbours, within 30 m of a trajectory; at least 400) scored by their distance to the
+  building outlines (Gaussian, sigma 0.7 m) over shifts of +-8 m (0.4 m, then 0.1 m) and yaws of +-1.5 deg (0.25 deg),
+  on the largest loop-connected component. Walls in two directions fix both axes. The yaw is kept only above twice its
+  bootstrap sd (40 resamples of 50 m blocks), the sigma is the bootstrap sd (floor 1 m: the references themselves).
+- **Orthophoto**: without footprints or with too few facades, the same search scores the open-sky trajectory points
+  (every 0.5 m, no voxel of the map more than 2.5 m above the ground within 1.1 m; at least 500) by the orthophoto's
+  path contrast (brightness at 0.4 m against its 6 m surroundings). It is weak along the dominant path direction
+  (east-west on the campus), so with footprints its shift is only reported (`checks.orthophoto`).
 - **Vertical** (`dz`): DTM + N - map ground (base_link - 0.074 m) under the open-sky points.
-- **Acceptance**: the peak beats the best score more than 2 m away by >= 10 %, and every session (>= 300 points) of
-  the main component finds its own shift within 1.5 m of T. Components not linked by loops are fitted and reported
+- **Acceptance**: the peak beats the best score more than 2 m away by >= 10 %, and every session (>= 150
+  facade cells, or >= 300 points) of the main component finds its own shift within 1.5 m of T. Components not linked by
+  loops are fitted and reported
   separately. `anchoring.accept: force` stores a failed estimate as accepted (noted), `never` disables it. An `add`
   whose new estimate fails keeps the parent's accepted one (same frame).
 - **Use**: `geodesy.Georef(georef.yaml)`: `map_to_latlon` / `latlon_to_map` = map-frame lat/lon (what the GUI and the
@@ -282,8 +287,9 @@ components: a plain-GNSS run on one side of the block and an RTK run on the othe
 (synthetic DTM reference), built together, then a run around the whole block added incrementally: accepted without
 `--force`, the RTK group's bias recovered; an RTK run whose track is scaled 3 % / rotated 2 deg against its odometry
 is rejected on the GNSS shape. `test_anchoring.py` also checks UTM, `Georef`, the bias factor's Jacobian, RTK
-segmentation, the DTM prior, the orthophoto fit (synthetic ortho; shift recovered to 0.25 m, rules, components), the
-open-sky test and `annotations.follow_version`.
+segmentation, the DTM prior, the building fit (synthetic footprints; both axes recovered with every path east-west,
+trees ignored, a misplaced session rejected), the orthophoto fit (synthetic ortho; shift recovered to 0.25 m, rules,
+components), the open-sky test and `annotations.follow_version`.
 
 Synthetic results (2 x ~330 m, opposite directions, odometry scale +0.2 %, GNSS bias up to 4 m): 153 verified loops
 (0 false), loop error vs ground truth 0.01-0.2 m / ~0.1 deg; overlap residual correction median 0.011 m (GNSS-only
@@ -369,11 +375,12 @@ other). In a full build of the five sessions, the overlap consistency between th
   prior-weighted mean of the sessions' GNSS: components not linked by loops (the 2026 area vs the O loops) keep their
   own offsets until a linking session arrives (it is then absorbed by the re-anchoring as a rigid move of one
   component).
-- **Absolute anchoring is not accepted on the campus**: the orthophoto fit is weak along the dominant path direction
-  (east-west), so the acceptance rules reject it on the 2026 day + night maps (shift (1.2, 2.5) m without GNSS biases,
-  (1.0, -0.2) m with them; peak 1.08-1.09 x the best score 2 m away; the night run alone 3.5-4.3 m east, the same paths of the day and night runs give east offsets 3 m apart):
-  `T_etrs89_map` is stored with `accepted: false` and the absolute conversions stay identity (`anchoring.accept:
-  force` overrides). The DTM vertical check is robust (IQR 0.2 m; the map ground sits within ~0.15 m of the DTM). A
-  building-outline (Catastro) term or a CORS-RTK session would constrain east.
+- **Absolute anchoring** depends on buildings along the route: v0005 (-1.2, -0.4) m and v0006 (-1.7, -1.0) m, -0.1 deg
+  are accepted (peak 1.34 / 1.70 x the best score 2 m away, every session within 0.5 m of T). The absolute
+  accuracy is ~1 m, not the fit's: compared with each other, without our map, the 2023 flight lies 0.75-1 m west of the
+  2016 one (buildings and terrain) and ~1 m west and 0.5 m south of the orthophoto (ground brightness, the same in six
+  blocks). A session with verified RTK would settle it. Roof overhangs and buildings newer than the flight are not
+  modelled; a map without facades falls back to the orthophoto, which the rules
+  reject on these maps.
 - **RTK weight**: the reported RTK covariance cannot be used on the 2024 runs (see the RTK floor in the pipeline);
   the floors are 1 m until a run with verified time sync shows cm-level debiased residuals.
