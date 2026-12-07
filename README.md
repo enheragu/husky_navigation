@@ -136,9 +136,11 @@ Sessions come from the robot (`map_session_logger`, in every `robot.launch` mode
 
 ```bash
 deploy/predeploy_check.sh [--quick]           # PC: everything that can be checked without the robot
-deploy/push_to_robot.sh --map LATEST          # PC: packages, pinned FAST-LIO, wheels and a map version
-# on the robot (administrator):
-/media/administrator/data/nav_ws/src/husky_navigation/deploy/install_robot.sh   # idempotent, never uses sudo
+# on the robot (administrator): the code, as a git clone
+git clone https://github.com/enheragu/husky_navigation ~/eeha/husky_navigation      # later: git pull
+deploy/push_to_robot.sh --map LATEST          # PC: what is not in git: pinned FAST-LIO, wheels and a map version
+# on the robot again, in ~/eeha/husky_navigation:
+deploy/install_robot.sh                       # idempotent, never uses sudo
 deploy/check_robot.sh --mode localize         # read-only pre-flight check (0 FAIL = go)
 ```
 
@@ -146,7 +148,11 @@ See [docs/deployment.md](docs/deployment.md) and, for an outing, [docs/robot_run
 
 ### Run on the robot
 
+From the web manager (SLAM and Autonomy) or the navigation GUI, which start the robot's `slam` and `autonomy` services.
+By hand, with those services stopped:
+
 ```bash
+husky_nav_setup                                                          # this workspace in the terminal (test_utils)
 roslaunch husky_nav_robot robot.launch mode:=record                      # odometry + one map session per run
 roslaunch husky_nav_robot robot.launch mode:=localize                    # + localization in the map + black box
 roslaunch husky_nav_robot robot.launch mode:=nav                         # + navigation, dry run
@@ -178,7 +184,7 @@ of them run from `deploy/predeploy_check.sh` (about 85 min, `--quick` about 20-2
 | [lidar_localization.md](docs/lidar_localization.md) · [wheel_odom_fix.md](docs/wheel_odom_fix.md) | Localization and odometry |
 | [map_session_logger.md](docs/map_session_logger.md) · [umh_map_builder.md](docs/umh_map_builder.md) · [traversability_and_paths.md](docs/traversability_and_paths.md) | Sessions, map versions, map products and the path graph |
 | [nav_bringup.md](docs/nav_bringup.md) · [nav_gui.md](docs/nav_gui.md) · [nav_blackbox.md](docs/nav_blackbox.md) | Navigation stack, GUI, black box |
-| [husky_manager_integration.md](docs/husky_manager_integration.md) | Proposed changes to husky_manager and test_utils (recorder, overlay environment, EKF, twist_mux input, web manager link, joystick), not applied yet |
+| [husky_manager_integration.md](docs/husky_manager_integration.md) | How the stack fits in the robot's services (odometry, SLAM, autonomy, GUI) and what is still to change on the robot (recorder, twist_mux input, joystick) |
 | [husky_nav_replay.md](docs/husky_nav_replay.md) | Offline replay of recorded Ouster packets |
 
 Changes between versions: [CHANGELOG.md](CHANGELOG.md).
@@ -187,6 +193,6 @@ Changes between versions: [CHANGELOG.md](CHANGELOG.md).
 
 | Repository | Relation |
 |------------|----------|
-| [husky_manager](https://github.com/enheragu/husky_manager) | Robot services this stack runs on: base, sensors, the existing EKF localization and the web manager (port 5050); the changes this stack needs there are proposals in [husky_manager_integration.md](docs/husky_manager_integration.md) |
+| [husky_manager](https://github.com/enheragu/husky_manager) | Robot services this stack runs on: base, sensors, the odometry (with `wheel_odom_fix` of this repository) and the web manager (port 5050), which starts and shows the SLAM and the autonomy |
 | [multispectral_acquire](https://github.com/enheragu/multispectral_acquire) | Multispectral capture; its sessions can be turned into map sessions (`session_from_mult.py`); the navigation GUI shares its look and JS core |
-| [test_utils](https://github.com/enheragu/test_utils) | Shell environment, hardware IPs, systemd units and the time-base check after a cold boot (`post_boot_check.sh`) |
+| [test_utils](https://github.com/enheragu/test_utils) | Shell environment, hardware IPs, systemd units (`slam`, `autonomy` and `nav_gui` among them), safe shutdown and the time-base check after a cold boot (`post_boot_check.sh`) |

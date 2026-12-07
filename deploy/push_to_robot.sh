@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Pushes the husky_navigation robot packages, the pinned FAST-LIO source, the Python wheels and a map version from this
-# PC to the Husky (resumable rsync over ssh; re-run to resume or to update). It installs nothing: afterwards, on the
-# robot, run  /media/administrator/data/nav_ws/src/husky_navigation/deploy/install_robot.sh
+# Pushes to the Husky what is not in git: the pinned FAST-LIO source, the Python wheels and a map version (resumable
+# rsync over ssh; re-run to resume or to update). The code itself gets there with git, like the robot's other
+# repositories (clone or pull in ~/eeha/husky_navigation). It installs nothing: afterwards, on the robot, run
+# ~/eeha/husky_navigation/deploy/install_robot.sh
 #
 #   [ROBOT=<ip>] deploy/push_to_robot.sh [--map vNNNN|LATEST|none] [--dry-run] [--local DIR]
 #   [ROBOT=<ip>] deploy/push_to_robot.sh --annotations [--dry-run]     only sync the map's marked points (below)
@@ -19,26 +20,22 @@
 #                new or newer files only (rsync --update; nothing deleted: remove a route on both sides).
 #
 # What goes where on the robot (paths of deploy/install_robot.sh):
-#   NAV_WS/src/husky_navigation/  wheel_odom_fix lidar_localization map_session_logger umh_map_builder nav_bringup
-#                                 nav_gui nav_blackbox deploy docs (mirror: anything else there is deleted, e.g. a stray
-#                                 dev package)
 #   NAV_WS/vendor/FAST_LIO_7cc4175/  the files of deploy/fastlio/SHA256SUMS from FASTLIO_SRC (verified first)
 #   NAV_WS/wheels/               deploy/requirements-robot.txt + pip, downloaded here into DEPLOY_CACHE when missing
 #   NAV_WS/wheels_gui/           deploy/requirements-gui.txt (Flask stack of the GUI, the robot's versions; fallback only)
 #   MAP_ROOT/<version>/, MAP_ROOT/cache/   the map; the place database is built here first if missing
-# Never pushed: husky_nav_replay, dev/ (the ouster_ros messages stub would shadow the robot's driver).
 set -uo pipefail
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 ROBOT=${ROBOT:-10.1.85.107}
 RUSER=${RUSER:-administrator}
-NAV_WS_R=/media/administrator/data/nav_ws
-MAP_ROOT_R=/media/administrator/data/maps/umh
+REPO_R=/home/administrator/eeha/husky_navigation
+NAV_WS_R=/home/administrator/nav_ws
+MAP_ROOT_R=/home/administrator/maps/umh
 [ -n "${NAV_DEV_ENV:-}" ] || . "$(dirname "$(readlink -f "$0")")/../dev/dev_env.sh" || exit 1   # NAV_* paths of this PC
 MAP_ROOT_PC=${MAP_ROOT_PC:-$NAV_MAP_ROOT}
 DEPLOY_CACHE=${DEPLOY_CACHE:-$NAV_DEPLOY_CACHE}
 FASTLIO_SRC=${FASTLIO_SRC:-$NAV_FASTLIO_SRC}
 PC_PY=${PC_PY:-$NAV_PY38}     # Python 3.8 with pip 24 (place db, wheels)
-PKGS="wheel_odom_fix lidar_localization map_session_logger umh_map_builder nav_bringup nav_gui nav_blackbox deploy docs"
 SSH="ssh -o BatchMode=yes -o ServerAliveInterval=15 -o ConnectTimeout=10"
 
 MAP=LATEST; DRY=0; LOCAL=""; ANN_ONLY=0
@@ -49,11 +46,11 @@ while [ $# -gt 0 ]; do
         --dry-run) DRY=1 ;;
         --local) LOCAL=$(readlink -m "$2"); shift ;;
         --annotations) ANN_ONLY=1 ;;
-        -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,/^set -uo/p' "$0" | sed '$d'; exit 0 ;;
         *) echo "unknown argument $1"; exit 2 ;;
     esac; shift
 done
-if [ -n "$LOCAL" ]; then NAV_WS_R=$LOCAL$NAV_WS_R; MAP_ROOT_R=$LOCAL$MAP_ROOT_R; fi
+if [ -n "$LOCAL" ]; then REPO_R=$LOCAL$REPO_R; NAV_WS_R=$LOCAL$NAV_WS_R; MAP_ROOT_R=$LOCAL$MAP_ROOT_R; fi
 dest()   { if [ -n "$LOCAL" ]; then echo "$1"; else echo "$RUSER@$ROBOT:$1"; fi; }
 remote() { if [ -n "$LOCAL" ]; then bash -c "$1"; else $SSH "$RUSER@$ROBOT" "$1"; fi; }
 RSYNC=(rsync -a --partial -h -e "$SSH")
@@ -77,7 +74,7 @@ sync_annotations() {
     remote "mkdir -p '$ra'" || fail "cannot create $ra"
     rsync -a -e "$SSH" "$t/merged.json" "$(dest "$ra/pois.json.incoming")" || fail "cannot send the merged annotations"
     # last merge on the robot (a point marked there since the read above is kept), then the result back to the PC
-    local rpkg=$NAV_WS_R/src/husky_navigation/umh_map_builder/src
+    local rpkg=$REPO_R/umh_map_builder/src
     remote "cd '$ra' && if [ -f pois.json ]; then PYTHONPATH='$rpkg' $ROBOT_PY -m umh_map_builder.annotations merge \
             pois.json pois.json.incoming --out pois.json && rm pois.json.incoming; else mv pois.json.incoming pois.json; fi" \
         || fail "annotations merge on the robot failed"
@@ -104,11 +101,6 @@ if [ "$ANN_ONLY" = 1 ]; then
 fi
 
 step "checks on this PC"
-for p in $PKGS; do [ -d "$REPO/$p" ] || fail "$REPO/$p missing"; done
-for p in $PKGS; do
-    if find "$REPO/$p" -name package.xml -exec grep -lE '<name>(husky_nav_replay|ouster_ros)</name>' {} + | grep -q .; then
-        fail "a dev-only package is inside $p"; fi
-done
 (cd "$FASTLIO_SRC" 2>/dev/null && sha256sum -c --quiet --strict "$REPO/deploy/fastlio/SHA256SUMS") \
     || fail "FASTLIO_SRC=$FASTLIO_SRC is not the pinned FAST-LIO (deploy/fastlio/SHA256SUMS)"
 echo "FAST-LIO source verified: $FASTLIO_SRC"
@@ -155,9 +147,15 @@ fi
 
 if [ -z "$LOCAL" ]; then
     step "robot $RUSER@$ROBOT"
-    remote "hostname; df -h /media/administrator/data | tail -1" || fail "no ssh to $RUSER@$ROBOT (wired 10.1.85.107, WiFi ROBOT=192.168.88.234)"
+    remote "hostname; df -h / | tail -1" || fail "no ssh to $RUSER@$ROBOT (wired 10.1.85.107, WiFi ROBOT=192.168.88.234)"
 fi
-DIRS="$NAV_WS_R/src/husky_navigation $NAV_WS_R/vendor/FAST_LIO_7cc4175 $NAV_WS_R/wheels $NAV_WS_R/wheels_gui"
+here=$(git -C "$REPO" describe --always --dirty --tags 2>/dev/null)
+there=$(remote "git -C '$REPO_R' describe --always --dirty --tags 2>/dev/null")
+if [ -z "$there" ]; then
+    fail "no husky_navigation in $REPO_R: on the robot, git clone https://github.com/enheragu/husky_navigation $REPO_R"
+elif [ "$here" = "$there" ]; then echo "code: $there on both sides"
+else echo "WARNING: the robot has the code at $there, this PC at $here (push here, then git pull on the robot)"; fi
+DIRS="$NAV_WS_R/vendor/FAST_LIO_7cc4175 $NAV_WS_R/wheels $NAV_WS_R/wheels_gui"
 [ "$MAP" != none ] && DIRS="$DIRS $MAP_ROOT_R/cache"
 if [ "$DRY" = 1 ]; then
     for d in $DIRS; do remote "test -d '$d'" || echo "would create $d (and copy everything into it)"; done
@@ -169,15 +167,6 @@ push() {
     if [ "$DRY" = 1 ] && ! remote "test -d '$d'"; then echo "(dry run: $d does not exist yet, all would be copied)"; return 0; fi
     "${RSYNC[@]}" "$@" || fail "rsync failed: ${*: -2}"
 }
-
-step "packages -> $NAV_WS_R/src/husky_navigation"
-# bytecode is neither sent nor deleted there (a service running the nodes as root may own those __pycache__ folders)
-FILTER=(--filter='P __pycache__/' --exclude=__pycache__/ --exclude='*.pyc')
-for p in $PKGS; do FILTER+=(--include="/$p/***"); done
-FILTER+=(--exclude='*')
-push "$NAV_WS_R/src/husky_navigation" --delete --delete-excluded "${FILTER[@]}" "$REPO/" "$(dest "$NAV_WS_R/src/husky_navigation/")"
-info="pushed $(date -Is) from $(hostname):$REPO, git $(git -C "$REPO" describe --always --dirty 2>/dev/null || echo 'no commit'), $(git -C "$REPO" status --porcelain 2>/dev/null | wc -l) uncommitted path(s)"
-[ "$DRY" = 1 ] || remote "echo '$info' > '$NAV_WS_R/src/husky_navigation/PUSH_INFO'"
 
 step "FAST-LIO source -> $NAV_WS_R/vendor/FAST_LIO_7cc4175"
 push "$NAV_WS_R/vendor/FAST_LIO_7cc4175" --files-from=<(cut -c67- "$REPO/deploy/fastlio/SHA256SUMS") "$FASTLIO_SRC/" \
@@ -202,4 +191,4 @@ fi
 echo
 [ "$DRY" = 1 ] && { echo "dry run: nothing was changed"; exit 0; }
 echo "Done. On the robot (as administrator):"
-echo "  $NAV_WS_R/src/husky_navigation/deploy/install_robot.sh            (first time: --dry-run, then without)"
+echo "  $REPO_R/deploy/install_robot.sh            (first time: --dry-run, then without)"

@@ -33,15 +33,14 @@ destination or a route on a web map, and the robot plans along known paths and a
    and zeroed) sits between move_base_flex and twist_mux. Near unexplained obstacles (live obstacles more than 0.5 m
    from static-map structure, for example people) within 3 m of the footprint the speed is capped at 0.3 m/s (the
    route manager computes it, the gate applies it). Velocity path: dry run by default to `/nav/cmd_vel_dryrun`; armed
-   (a dead-man is required) to `/cmd_vel`, or to `/nav/cmd_vel` once the twist_mux proposal is applied. The gate also
+   (a dead-man is required) to `/cmd_vel`, or to `/nav/cmd_vel` once twist_mux has that input ([husky_manager_integration.md](husky_manager_integration.md)). The gate also
    holds the STOP latch (GUI or optional joystick button; released only explicitly: «Reanudar» in the GUI, its
    service or the optional resume button) and the run-time arming. Dead-man = L2 held with fresh `/joy` messages (a
    controller silent for more than 0.5 s counts as released); L2 released = route HELD, it continues on the next
    press; joystick takeover (L1 + stick) = route PAUSED, it continues on a fresh L2 press or «Reanudar»; every resume
    rejoins the route ahead. See [nav_bringup.md](nav_bringup.md).
 5. **Mission / UI** (`nav_gui`, [nav_gui.md](nav_gui.md)): navigation web page (port 5053, Flask-SocketIO + Leaflet,
-   same look and JS core as the cameras GUI), to be linked from the husky_manager web manager like the cameras GUIs
-   (proposal 6 of [husky_manager_integration.md](husky_manager_integration.md)): map (UMH tiles, traversability, graph,
+   same look and JS core as the cameras GUI), linked from the husky_manager web manager like the cameras GUIs: map (UMH tiles, traversability, graph,
    offline OSM layer), live pose / route / local occupancy, tap-to-go, routes, building search, marked points,
    relocalization, modes, arming, big STOP, "why is it stopped" details, black-box incidents. OSM is display and goal
    picking only; routes always come from the path graph. The GUI is not a safety device: missions continue if the
@@ -109,19 +108,17 @@ destination or a route on a web map, and the robot plans along known paths and a
 - Known data issues: the controller's wheel odometry is corrupted at ~1 m/s by the left-encoder fault (since at least
   March 2026); the UM7 rate-gyro bias warms up to ~+0.003 rad/s (its orientation output stays good; its reported gyro
   variance is too small for that bias); the Ouster gyro z has a -0.0067 to -0.0089 rad/s bias (≈ -0.43 °/s): never
-  fuse `/ouster/imu` yaw rate in a plain EKF (the robot's current `ekf_se_odom` does; see
-  `wheel_odom_fix/config/proposed_ekf_se_odom.yaml`); the Ouster accelerometer has a ~0.24 m/s² horizontal bias
+  fuse `/ouster/imu` yaw rate in a plain EKF; the Ouster accelerometer has a ~0.24 m/s² horizontal bias
   (≈ 1.4° of fake tilt; the map builder estimates it per session). The map has ghost ground layers at range and
   mirror floors indoors (polished floors, 0.5-2.6 m below); base_link sits 0.074 m above the mapped ground (the URDF
   says 0.132 m).
-- Nothing in this repo modifies `husky_manager`, `multispectral_acquire` or `test_utils`: integration changes (EKF
-  configuration, twist_mux, recorder, units) are proposals in
-  [husky_manager_integration.md](husky_manager_integration.md), applied by the owners of those repos.
+- The robot's services, their launch lines and sudo rules are in `test_utils` and `husky_manager`; how this stack fits in
+  them, and what is still to change on the robot: [husky_manager_integration.md](husky_manager_integration.md).
 
 ## Deployment
-A separate catkin overlay on the robot's data disk, chained on `husky_noetic_ws` (never modified), started by hand on
-top of the robot's services (`roslaunch husky_nav_robot robot.launch mode:=record|localize|nav`). `husky_nav_replay`
-and `dev/` are never shipped. Details: [deployment.md](deployment.md); outing plan:
+A git clone built in a catkin overlay of its own (`~/nav_ws`), chained on `husky_noetic_ws`, which holds only
+`wheel_odom_fix`. `robot.launch` is run by the robot's `slam` and `autonomy` services or by hand. `husky_nav_replay` and
+`dev/` are never built there. Details: [deployment.md](deployment.md); outing plan:
 [robot_runbook.md](robot_runbook.md).
 
 ## Development environment

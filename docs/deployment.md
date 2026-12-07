@@ -1,17 +1,16 @@
 # Robot deployment (`deploy/`)
 
-How the robot packages get onto the Husky (cpr-gnr107: Ubuntu 20.04, ROS Noetic, Python 3.8, i7-9700TE 8 threads,
-31 GB) and how they are started there. Nothing in the robot's existing setup changes: the stack is a separate catkin
-overlay, started by hand on top of the running husky_manager services. The permanent changes to husky_manager
-(EKF, twist_mux, recorder, GUI) are proposals in [husky_manager_integration.md](husky_manager_integration.md); the
-outing plan is [robot_runbook.md](robot_runbook.md). Status: checked on the PC against a fake robot layout; not yet
-installed on the robot ([Verification status](#verification-status)).
+How the stack gets onto the Husky (cpr-gnr107: Ubuntu 20.04, ROS Noetic, Python 3.8, i7-9700TE 8 threads, 31 GB) and
+how it is started there. The code is a git clone like the robot's other repositories; it is built in a catkin overlay
+of its own and run by the robot's services ([husky_manager_integration.md](husky_manager_integration.md)). The outing
+plan is [robot_runbook.md](robot_runbook.md). Status: installed and started in an Ubuntu 20.04 container with the
+robot's layout; not yet on the robot ([Verification status](#verification-status)).
 
 ## Files
 
 | path | |
 |---|---|
-| `deploy/push_to_robot.sh` | PC: rsync of the robot packages, the pinned FAST-LIO source, the Python wheels and a map version to the robot (resumable; `--map vNNNN\|LATEST\|none`, default LATEST: the version, its descriptor / place-database cache, built on the PC first if missing; the robot's `LATEST` moves only to a newer version; `--dry-run`; `--local DIR` for tests). With a map, or `--annotations` alone, it merges the map annotations (GUI marked points, `<map_root>/annotations/pois.json`) of robot and PC by id (newest edit wins, last merge on the robot, never overwrites newer robot-side points) and copies the GUI's reference routes (`<map_root>/annotations/reference_routes/*.geojson`) both ways, new or newer files only |
+| `deploy/push_to_robot.sh` | PC: rsync of what is not in git to the robot: the pinned FAST-LIO source, the Python wheels and a map version; it warns if the robot's clone is at another commit (resumable; `--map vNNNN\|LATEST\|none`, default LATEST: the version, its descriptor / place-database cache, built on the PC first if missing; the robot's `LATEST` moves only to a newer version; `--dry-run`; `--local DIR` for tests). With a map, or `--annotations` alone, it merges the map annotations (GUI marked points, `<map_root>/annotations/pois.json`) of robot and PC by id (newest edit wins, last merge on the robot, never overwrites newer robot-side points) and copies the GUI's reference routes (`<map_root>/annotations/reference_routes/*.geojson`) both ways, new or newer files only |
 | `deploy/install_robot.sh` | robot: idempotent installer of the overlay (`--dry-run`, `--tests`, `--fastlio-src DIR`); never sudo, prints the apt line |
 | `deploy/check_robot.sh` | robot: read-only pre-flight check (`--mode`, `--duration`), OK / WARN / FAIL lines, exit code = FAILs |
 | `deploy/predeploy_check.sh` | PC, before every push: unit tests of the robot packages (Python 3.8 venv + RoboStack 3.12, including the mission's randomized property tests), more property-test seeds, `map_check.py` of the version to push, a short simulation campaign and a shadow replay of 150 s of the night bag; under a resource policy (nice 19, 4 CPUs, 8 GB RAM cap: `nav_bringup/tools/resguard.py`); PASS / FAIL / INCONC (starved of CPU) / ABORT (RAM cap) per step, exit code = FAIL + ABORT steps (`--quick`: tests + fuzz + map) |
@@ -30,34 +29,34 @@ shadow runs.
 ## Layout on the robot
 
 ```
-/media/administrator/data/nav_ws/          NAV_WS: the overlay (data disk)
-  src/husky_navigation/                    pushed mirror: wheel_odom_fix lidar_localization map_session_logger
-                                           umh_map_builder nav_bringup nav_gui nav_blackbox deploy docs (+ PUSH_INFO)
+~/eeha/husky_navigation/                   git clone of this repository: the only copy of the code
+~/husky_noetic_ws/src/wheel_odom_fix       link to the clone's package: husky_manager's localization needs it
+~/nav_ws/                                  NAV_WS: the overlay
+  src/<package>                            links to the clone's packages (made by install_robot.sh)
   src/FAST_LIO/                            vendor copy + fast_lio.patch (made by install_robot.sh)
   vendor/FAST_LIO_7cc4175/                 pristine source pushed from the PC, checked against SHA256SUMS
   wheels/  pydeps/                         pinned wheels -> pip --target (offline, system python untouched)
   wheels_gui/  pydeps_gui/                 the GUI's Flask stack (used only if the system one is missing; never on
                                            PYTHONPATH: nav_gui_node puts it first on its own sys.path, $HUSKY_NAV_PYDEPS_GUI)
-  build/  devel/  logs/                    catkin_make Release; installer logs (pip, catkin_make, tests)
-/media/administrator/data/maps/umh/        map versions (+ cache/: Scan Context descriptors, place databases)
+  build/  devel/  logs/                    catkin_make Release; logs of the installer and of the GUI
+~/maps/umh/                                map versions (+ cache/: Scan Context descriptors, place databases)
+~/nav_routes/                              routes saved in the GUI
 /media/administrator/data/map_sessions/    one map session per run (map_session_logger)
 /media/administrator/data/blackbox/        black box: light/ (continuous light bags, <= 15 GB), incidents/ (<= 30 GB),
                                            ouster_metadata.json
 ```
 
-- **Data disk, not the system disk**: the robot already keeps its other large items there (rosbags, slam_eval, the
-  maps), and `install_robot.sh` only warns when the system disk has less than 2 GB free. The overlay takes ~0.3 GB
-  (pydeps 200 MB, wheels 63 MB, build + devel ~15 MB in the PC test build). husky_setup.sh mounts the disk
-  (`udisksctl mount`) when a shell is set up.
-- **Chain**: `/opt/ros/noetic` <- `/home/administrator/husky_noetic_ws/devel` (ouster_ros, husky_*, husky_manager,
-  multispectral_acquire) <- `nav_ws/devel`. Sourcing `nav_ws/devel/setup.bash` gives everything; husky_noetic_ws is
-  never modified or rebuilt. The installer checks that no overlay package shadows one of the base workspace, and that
-  `ouster_ros` still resolves to the driver (the repo's `dev/ouster_ros_stub` and `husky_nav_replay` are never pushed:
-  the push mirrors only the listed folders and deletes anything else under `src/husky_navigation`).
-- **Shell setup** on the robot (every terminal):
-  `source ~/husky_setup.sh && husky_ros_setup && source /media/administrator/data/nav_ws/devel/setup.bash`
-  (husky_ros_setup: husky_noetic_ws, ROS master `cpr-gnr107:11311`, data disk mount; then the overlay: packages + pydeps).
-- Remove: `rm -rf /media/administrator/data/nav_ws` (maps and sessions stay).
+- **The data disk only holds what is recorded.** Without it the SLAM and the autonomy work the same; there is no map
+  session («Map session: off» in the web manager) and the black box keeps only its RAM rings. On the system disk the
+  overlay takes ~0.3 GB and a map version ~0.6 GB with its cache.
+- **wheel_odom_fix only in the base workspace.** It is part of the robot's odometry, which must not depend on this
+  overlay. `install_robot.sh` and `check_robot.sh` fail if it is missing there or also in the overlay.
+- **Chain**: `/opt/ros/noetic` <- `~/husky_noetic_ws/devel` (ouster_ros, husky_*, husky_manager, multispectral_acquire,
+  wheel_odom_fix) <- `~/nav_ws/devel`. The installer checks that no other overlay package shadows one of the base
+  workspace, and that `ouster_ros` still resolves to the driver: `husky_nav_replay` and `dev/` are in the clone but never
+  linked.
+- **In a terminal**: `husky_nav_setup` (test_utils) adds the overlay to the usual environment.
+- Remove: `rm -rf ~/nav_ws` (the clone, maps and sessions stay).
 
 ## Python packages and Ubuntu 20.04's numpy 1.17.4
 
@@ -102,18 +101,19 @@ of depending on that ad-hoc folder:
 
 | mode | starts | needs |
 |---|---|---|
-| `record` (default) | FAST-LIO (respawn), wheel_odom_fix, `ekf_proposed` (the proposed ekf_se_odom as a second EKF, no TF), map_session_logger | sensors, joint_states |
-| `localize` | + lidar_localization (`transform_tolerance` 0.3 s) + the black box (`nav_blackbox`, `blackbox:=false` to leave it out) | + map + place database, `ekf_se_odom`'s odom -> base_link; ~1.7 GB RAM and ~15 GB free on the data disk for the black box |
-| `nav` | + nav_bringup: live layer (robot profile 3.3 Hz / 1.7 Hz / 20 m), move_base_flex + TEB, route manager, cmd_gate | + navigation apt packages, twist_mux |
+| `record` (default) | FAST-LIO (respawn), map_session_logger | sensors |
+| `localize` (`slam.service`) | + lidar_localization (`transform_tolerance` 0.3 s) + the black box (`nav_blackbox`, `blackbox:=false` to leave it out) | + map + place database, `ekf_se_odom`'s odom -> base_link; ~1.7 GB RAM and ~15 GB free on the data disk for the black box |
+| `autonomy` (`autonomy.service`) | only nav_bringup: live layer (robot profile 3.3 Hz / 1.7 Hz / 20 m), move_base_flex + TEB, route manager, cmd_gate | a running `localize`, navigation apt packages, twist_mux |
+| `nav` | `localize` + `autonomy` in one launch, by hand | both |
 
-The navigation GUI is separate: `roslaunch nav_gui nav_gui.launch` (port 5053; it can start / stop robot.launch itself
-with `nav_args` `allow_arm:=true`, never `armed:=true`), [nav_gui.md](nav_gui.md). Map versions need `products/web`
+By hand and as a service at once there would be two FAST-LIO: stop the services first (web manager). The navigation GUI
+is separate (`nav_gui.service`, port 5053), [nav_gui.md](nav_gui.md). Map versions need `products/web`
 (`umh_map_build.py products` builds it; older versions: `products --web-only`).
 
 Arguments: `map_root`, `map_version` (LATEST), `sessions_root`, `logger`, `session_scan_source` (`ouster_raw`:
 /ouster/points deskewed with FAST-LIO, all points with reflectivity in the os_sensor frame like the sessions of the
 current map; `fastlio_body`: FAST-LIO's own scan, every 4th point, no reflectivity, less CPU; FAST-LIO then publishes
-`/cloud_registered_body`), `ekf_proposed`, `wheel_odom_fix` (false once husky_manager runs them), `transform_tolerance`,
+`/cloud_registered_body`), `transform_tolerance`,
 `max_speed` (0.2), `near_speed` (0.3) / `near_slow_m` (3.0), `armed` (false), `armed_topic` (`/cmd_vel` currently,
 `/nav/cmd_vel` after the twist_mux proposal), `deadman_axis` (**2 = the DS4's L2 trigger**, held = autonomy;
 `deadman_axis_threshold` -0.5), `deadman_button` (-1), `no_deadman`, `allow_arm` (false: arm / disarm at run time from
@@ -124,15 +124,14 @@ operator's driving), `live_*`, `blackbox` (true), `blackbox_root` (`/media/admin
 - **Dry run by default**: `cmd_gate` publishes `/nav/cmd_vel_dryrun`, which nothing subscribes to.
   `armed:=true` (or arming at run time) needs an autonomy dead-man (`deadman_axis` >= 0, the default L2, or
   `deadman_button:=N`) or `no_deadman:=true`. A wrong `mode` aborts robot.launch; `armed:=true` without a dead-man,
-  or with `shadow:=true`, aborts in `nav_bringup/launch/nav.launch` (included in `mode:=nav`; the same checks, with
+  or with `shadow:=true`, aborts in `nav_bringup/launch/nav.launch` (included in `autonomy` and `nav`; the same checks, with
   `armed` false and no dead-man axis by default, apply to nav.launch on its own).
-- **No conflict with husky_manager**: robot.launch starts none of its nodes (no Ouster driver, no `ekf_se_*`, no
-  navsat_transform, no twist_mux, no move_base, no recorder); its own node names are `/laserMapping`,
-  `/wheel_odom_fix`, `/ekf_proposed`, `/map_session_logger`, `/lidar_localization`, `/blackbox`,
+- **No conflict with husky_manager**: robot.launch starts none of its nodes (no Ouster driver, no wheel odometry, no
+  `ekf_se_*`, no navsat_transform, no twist_mux, no recorder); its own node names are `/laserMapping`,
+  `/map_session_logger`, `/lidar_localization`, `/blackbox`,
   `/blackbox_light_rec`, `/nav/*`, `/move_base_flex`. FAST-LIO's TF (`camera_init -> body`) is a separate tree;
   `map -> odom` comes only from lidar_localization (currently nobody else publishes it: `ekf_se_map`'s TF goes to
-  `/tf_redundant`). husky_manager's old `nav.launch` (move_base on `/cmd_vel`) must not run in `mode:=nav`;
-  check_robot.sh fails if it does, or if anything else publishes `/cmd_vel`.
+  `/tf_redundant`). check_robot.sh fails if a move_base runs or anything else publishes `/cmd_vel`.
 
 ## Pre-flight (`deploy/check_robot.sh --mode record|localize|nav`)
 
@@ -191,25 +190,22 @@ A starved run is INCONC whatever its findings. Measured costs and the choice of 
 
 ## Verification status
 
-Not yet installed on the robot. Checked on the PC:
-- `push_to_robot.sh --local <fake robot root>` (with and without `--dry-run`): mirror, FAST-LIO files, wheels, map;
-  a stray `husky_nav_replay` in the destination is deleted; idempotent. The same for `nav_gui` and the 15 GUI wheels.
-- `install_robot.sh --dry-run` and a real run against that fake layout (`NAV_WS`, `BASE_WS`, `ROS_SETUP` pointed at
-  it, system python3.8): FAST-LIO verified, copied and patched, pydeps and pydeps_gui installed by pip-from-wheel,
-  both idempotent on the second run; the build step stops on the missing apt packages (the PC has no system ROS), as
-  designed. With the system Python 3.8 and no Flask, the GUI imports its stack from `pydeps_gui` (Flask 2.2 needs
-  click 8, so Ubuntu 20.04's click 7 must not come first on the path) and its demo back end runs.
-- The overlay's package set alone (the pushed packages + FAST-LIO + livox stub + husky_nav_robot) builds with
-  `catkin_make` against a plain RoboStack Noetic chain: it is self-contained.
-- `py_compile` of the robot nodes, modules and scripts with Python 3.8; the unit tests on Python 3.8 and 3.12 (as in
-  `predeploy_check.sh`). `roslaunch --nodes` / `--args` / `--dump-params` for the three modes, shadow and armed: nodes,
-  `cmd_gate/cmd_out` (`/nav/cmd_vel_dryrun`, `/nav/cmd_vel_shadow`, `/cmd_vel`, `/nav/cmd_vel`),
-  `transform_tolerance` 0.3, the reduced live profile, `scan_bodyframe_pub_en` only with `fastlio_body`; `mode:=foo`
-  and, in `mode:=nav`, `armed:=true` without dead-man and `armed` + `shadow` abort with their message.
+Not yet installed on the robot. Checked in a container with the robot's system (Ubuntu 20.04, GCC 9, PCL 1.10, Python
+3.8, numpy 1.17.4, the apt packages of `install_robot.sh`, no network) and its layout: the clone, a base workspace with
+husky_manager, `wheel_odom_fix` and the message stub of the Ouster driver, and map v0006.
+- `push_to_robot.sh --local` (without the map) and `install_robot.sh`: the dry run asks for `wheel_odom_fix` in the base
+  workspace and prints the line that fixes it; the install builds everything, FAST-LIO included, a second run changes
+  nothing but the incremental build, and the unit tests of the 7 packages pass (`--tests`).
+- The start lines of the services `roscore`, `localization`, `slam`, `autonomy` and `nav_gui`, as written in test_utils,
+  without sensors: every node comes up, the autonomy disarmed (`/nav/cmd_vel_dryrun`); stopping it leaves the SLAM
+  running, and all of them close cleanly. With and without the data disk.
+
+Checked on the PC:
+- `roslaunch --nodes` / `--dump-params` of every mode, shadow and armed; `mode:=foo`, `armed:=true` without dead-man and
+  `armed` + `shadow` abort with their message.
 - `check_robot.sh` against a private master with fake sensor topics: rates, stamp ages, PTP status, TF publishers;
   a bad case (IMU stamps 2 s old, a second `map -> odom`, a `/cmd_vel` publisher, no twist_mux) gives the FAILs.
 
-**Only the robot can verify**: the apt install and the catkin build on Ubuntu 20.04 (GCC 9, PCL 1.10, Boost 1.71),
-the system numpy / pip-from-wheel there, `rospack` / `roslaunch` with the real husky_noetic_ws, the systemd services,
-real topic rates and stamps, the TF tree with the live EKFs, CPU with the multispectral capture running, the joystick /
-twist_mux / dead-man chain and everything that moves the robot ([robot_runbook.md](robot_runbook.md)).
+**Only the robot can verify**: systemd itself starting and stopping the units, the real husky_noetic_ws and Ouster
+driver, real topic rates and stamps, the TF tree with the live EKFs, CPU with the multispectral capture running, the
+joystick / twist_mux / dead-man chain and everything that moves the robot ([robot_runbook.md](robot_runbook.md)).

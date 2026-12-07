@@ -1,7 +1,7 @@
 <launch>
   <!-- Robot bringup of the localization layer: FAST-LIO (respawning) + lidar_localization (+ wheel_odom_fix, whose
        /odometry/wheel_fixed the divergence guard compares with FAST-LIO). -->
-  <arg name="map_root" default="/media/administrator/data/maps/umh"/>
+  <arg name="map_root" default="/home/administrator/maps/umh"/>
   <arg name="map_version" default="LATEST"/>
   <arg name="wheel_odom_fix" default="true"/>
   <include file="$(find lidar_localization)/launch/fastlio.launch"/>

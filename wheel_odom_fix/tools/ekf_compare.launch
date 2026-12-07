@@ -1,8 +1,8 @@
 <launch>
-  <!-- Offline EKF comparison (sim time, bag of the EKF inputs from make_ekf_inputs.py): several ekf_se_odom
-       variants side by side, each on its own output topic and WITHOUT TF. Run by tools/ekf_compare.sh. -->
+  <!-- Offline EKF comparison (sim time, bag of the EKF inputs from make_ekf_inputs.py): ekf_se_odom before
+       and after the fix side by side, each on its own output topic and WITHOUT TF. Run by tools/ekf_compare.sh. -->
   <arg name="current" default="$(optenv NAV_HUSKY_MANAGER)/config/localization1.yaml" doc="husky_manager's ekf_se_odom config (NAV_HUSKY_MANAGER: dev/dev_env.sh)"/>
-  <arg name="proposed" default="$(find wheel_odom_fix)/config/proposed_ekf_se_odom.yaml"/>
+  <arg name="before" doc="its config before the encoder fix (v1.0.2; extracted by ekf_compare.sh)"/>
   <param name="/use_sim_time" value="true"/>
   <!-- URDF 2026-11-30 + ouster metadata: no rotations -->
   <node pkg="tf2_ros" type="static_transform_publisher" name="tf_imu_link" args="0.0462 0 0.271 0 0 0 base_link imu_link"/>
@@ -11,31 +11,16 @@
 
   <include file="$(find wheel_odom_fix)/launch/wheel_odom_fix.launch"/>
 
-  <!-- A: the robot's ekf_se_odom as is -->
+  <!-- husky_manager 1.0.2, before the fix -->
+  <node pkg="robot_localization" type="ekf_localization_node" name="ekf_before">
+    <rosparam command="load" file="$(arg before)"/>
+    <param name="publish_tf" value="false"/>
+    <remap from="odometry/filtered" to="ekf_before/odometry"/>
+  </node>
+  <!-- husky_manager's current config -->
   <node pkg="robot_localization" type="ekf_localization_node" name="ekf_current">
     <rosparam command="load" file="$(arg current)"/>
     <param name="publish_tf" value="false"/>
     <remap from="odometry/filtered" to="ekf_current/odometry"/>
-  </node>
-  <!-- B: same file, only odom0 replaced by /odometry/wheel_fixed (same flags: all 12, differential) -->
-  <node pkg="robot_localization" type="ekf_localization_node" name="ekf_current_wheelfix">
-    <rosparam command="load" file="$(arg current)"/>
-    <param name="odom0" value="odometry/wheel_fixed"/>
-    <param name="publish_tf" value="false"/>
-    <remap from="odometry/filtered" to="ekf_current_wheelfix/odometry"/>
-  </node>
-  <!-- C: the proposal (config/proposed_ekf_se_odom.yaml) -->
-  <node pkg="robot_localization" type="ekf_localization_node" name="ekf_proposed">
-    <rosparam command="load" file="$(arg proposed)"/>
-    <param name="publish_tf" value="false"/>
-    <remap from="odometry/filtered" to="ekf_proposed/odometry"/>
-  </node>
-  <!-- D: proposal variant: UM7 yaw + UM7 gyro rate (as reported), wheel_fixed vx, vy only -->
-  <node pkg="robot_localization" type="ekf_localization_node" name="ekf_proposed_um7rate">
-    <rosparam command="load" file="$(arg proposed)"/>
-    <rosparam param="odom0_config">[false, false, false, false, false, false, true, true, false, false, false, false, false, false, false]</rosparam>
-    <rosparam param="imu0_config">[false, false, false, false, false, true, false, false, false, false, false, true, false, false, false]</rosparam>
-    <param name="publish_tf" value="false"/>
-    <remap from="odometry/filtered" to="ekf_proposed_um7rate/odometry"/>
   </node>
 </launch>

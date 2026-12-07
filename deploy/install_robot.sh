@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Installer of the husky_navigation overlay workspace on the Husky (cpr-gnr107: Ubuntu 20.04, ROS Noetic, Python 3.8).
-# Idempotent: every item is checked first and only (re)done when it differs; safe to re-run after each push.
+# Idempotent: every item is checked first and only (re)done when it differs; safe to re-run after each git pull or push.
 # Runs as the robot user (administrator), never as root, and never calls sudo: the apt packages it needs are printed
 # for the user to install. Nothing is written outside NAV_WS (system python, ~/.local, husky_noetic_ws untouched).
 #
@@ -10,9 +10,11 @@
 #   deploy/install_robot.sh --fastlio-src DIR   take FAST-LIO from DIR instead of NAV_WS/vendor (verified the same way;
 #                                        e.g. /media/administrator/data/slam_eval/catkin_ws/src/FAST_LIO)
 #
-# Layout (NAV_WS; deploy/push_to_robot.sh fills src/husky_navigation, vendor/ and wheels/ from the PC):
-#   src/husky_navigation/   wheel_odom_fix lidar_localization map_session_logger umh_map_builder nav_bringup nav_gui
-#                           nav_blackbox deploy docs
+# The code is this git clone (~/eeha/husky_navigation, the only copy on the robot). wheel_odom_fix is the exception to the
+# overlay: husky_manager's localization needs it, so it is linked and built in BASE_WS and never here (checked below).
+#
+# Layout (NAV_WS; deploy/push_to_robot.sh fills vendor/ and wheels/ from the PC):
+#   src/<package>           links to the packages of this clone (made here)
 #   src/FAST_LIO            copy of vendor/FAST_LIO_7cc4175 + deploy/fastlio/fast_lio.patch (made here)
 #   vendor/FAST_LIO_7cc4175 hku-mars/FAST_LIO 7cc4175 + ikd-Tree e2e3f4e, checked against deploy/fastlio/SHA256SUMS
 #   wheels/  pydeps/        pinned wheels (deploy/requirements-robot.txt) -> pip --target pydeps (env hook of
@@ -23,7 +25,8 @@
 # Items:
 #   system   Ubuntu 20.04, ROS Noetic, Python 3.8, numpy, base workspace, data disk, free space
 #   apt      packages the stack needs; the missing ones are printed as one sudo apt install line
-#   sources  pushed packages complete; no dev-only package (husky_nav_replay, the ouster_ros messages stub)
+#   sources  links to the packages; no dev-only package (husky_nav_replay, the ouster_ros messages stub);
+#            wheel_odom_fix in the base workspace
 #   fastlio  FAST-LIO source verified and patched into src/FAST_LIO (redone only when the source or patch changes)
 #   pydeps   kiss-icp, gtsam, scipy from wheels/ into pydeps/ (redone only when requirements-robot.txt changes)
 #   gui      Flask stack: the system one (cameras GUI) or pydeps_gui/ from wheels_gui/ (requirements-gui.txt)
@@ -31,17 +34,17 @@
 #   verify   rospack finds every package in the overlay, ouster_ros still the driver's, Python imports, FAST-LIO binary
 #   map      map version, products and place database present (report only; push_to_robot.sh copies them)
 set -uo pipefail
-NAV_WS=${NAV_WS:-/media/administrator/data/nav_ws}
+NAV_WS=${NAV_WS:-/home/administrator/nav_ws}
 BASE_WS=${BASE_WS:-/home/administrator/husky_noetic_ws}
 ROS_SETUP=${ROS_SETUP:-/opt/ros/noetic/setup.bash}
 DATA_DISK=${DATA_DISK:-/media/administrator/data}
-MAP_ROOT=${MAP_ROOT:-/media/administrator/data/maps/umh}
+MAP_ROOT=${MAP_ROOT:-/home/administrator/maps/umh}
 PY=${PYTHON:-python3}
 JOBS=${JOBS:-4}
 FASTLIO_COMMIT=7cc4175de6f8ba2edf34bab02a42195b141027e9
-SRC=$NAV_WS/src/husky_navigation
+SRC=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)
 DEPLOY=$SRC/deploy
-ROBOT_PKGS="wheel_odom_fix lidar_localization map_session_logger umh_map_builder nav_bringup nav_gui nav_blackbox"
+ROBOT_PKGS="lidar_localization map_session_logger umh_map_builder nav_bringup nav_gui nav_blackbox"
 ALL_PKGS="$ROBOT_PKGS husky_nav_robot livox_ros_driver fast_lio"
 FORBIDDEN_PKGS="husky_nav_replay ouster_ros"
 # apt: build / run of the overlay (record + localize) | navigation (mode:=nav) | map builder renders (optional)
@@ -58,7 +61,7 @@ while [ $# -gt 0 ]; do
         --dry-run) MODE=dry ;;
         --tests) TESTS=1 ;;
         --fastlio-src) FASTLIO_SRC=$2; shift ;;
-        -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,/^set -uo/p' "$0" | sed '$d'; exit 0 ;;
         *) echo "unknown argument $1"; exit 2 ;;
     esac; shift
 done
@@ -114,17 +117,30 @@ fi
 
 echo "[sources]"
 for p in $ROBOT_PKGS deploy/husky_nav_robot deploy/fastlio/livox_ros_driver; do
-    [ -f "$SRC/$p/package.xml" ] && ok "$p" || err "$SRC/$p missing: run deploy/push_to_robot.sh on the PC"
+    link=$NAV_WS/src/$(basename "$p")
+    if [ ! -f "$SRC/$p/package.xml" ]; then err "$SRC/$p missing: incomplete clone (git status)"
+    elif [ "$(readlink "$link")" = "$SRC/$p" ]; then ok "$p linked"
+    elif [ -e "$link" ] && [ ! -L "$link" ]; then err "$link is not a link: move it away (the only copy is $SRC/$p)"
+    elif [ "$MODE" = dry ]; then todo "link $link -> $SRC/$p"
+    else mkdir -p "$NAV_WS/src" && ln -sfn "$SRC/$p" "$link" && did "$p linked"; fi
 done
+loc=$(in_base rospack find wheel_odom_fix 2>/dev/null)
+if [ -n "$loc" ] && [ "$(readlink -f "$loc")" = "$SRC/wheel_odom_fix" ]; then ok "wheel_odom_fix in the base workspace"
+else
+    [ -n "$loc" ] && why="resolves to $loc, not to this clone" || why="is not in the base workspace"
+    err "wheel_odom_fix $why (husky_manager's localization needs it there):"
+    echo "          ln -sfn $SRC/wheel_odom_fix $BASE_WS/src/wheel_odom_fix && cd $BASE_WS && catkin_make"
+fi
+[ -e "$NAV_WS/src/wheel_odom_fix" ] && err "wheel_odom_fix is also in the overlay: rm $NAV_WS/src/wheel_odom_fix"
 for f in requirements-robot.txt fastlio/SHA256SUMS fastlio/fast_lio.patch; do
-    [ -f "$DEPLOY/$f" ] || err "$DEPLOY/$f missing (push_to_robot.sh)"
+    [ -f "$DEPLOY/$f" ] || err "$DEPLOY/$f missing: incomplete clone (git status)"
 done
 bad=""
 if [ -d "$NAV_WS/src" ]; then
     while IFS= read -r x; do
         n=$(sed -n 's:.*<name>\(.*\)</name>.*:\1:p' "$x" | head -1)
         for f in $FORBIDDEN_PKGS; do [ "$n" = "$f" ] && bad="$bad $x"; done
-    done < <(find "$NAV_WS/src" -name package.xml -not -path '*/.git/*' 2>/dev/null)
+    done < <(find -L "$NAV_WS/src" -name package.xml -not -path '*/.git/*' 2>/dev/null)
 fi
 [ -z "$bad" ] && ok "no dev-only package in the overlay" \
     || err "dev-only packages in the overlay (they would shadow the robot's drivers), remove them:$bad"
@@ -261,7 +277,7 @@ fi
 
 if [ "$TESTS" = 1 ] && [ "$MODE" = apply ] && [ "$errors" -eq 0 ]; then
     echo "[tests]"
-    for p in $ROBOT_PKGS; do
+    for p in wheel_odom_fix $ROBOT_PKGS; do
         log=$(logfile "test_$p")
         if in_overlay bash -c "cd '$SRC' && OMP_NUM_THREADS=1 nice -n 10 $PY -m unittest discover -s $p/test" \
              > "$log" 2>&1; then ok "$p: $(grep -E '^Ran ' "$log")"
@@ -273,7 +289,7 @@ echo
 if [ "$MODE" = dry ]; then echo "dry run: $diffs change(s) would be made, $errors error(s), $warns warning(s)"
 else echo "$changed change(s), $errors error(s), $warns warning(s)"; fi
 if [ "$errors" -eq 0 ] && [ "$MODE" = apply ]; then
-    echo "Use it (every shell):  source /home/administrator/husky_setup.sh && husky_ros_setup && source $NAV_WS/devel/setup.bash"
+    echo "Use it: the slam and autonomy services (web manager, navigation GUI). In a terminal: husky_nav_setup"
     echo "Then:                  $DEPLOY/check_robot.sh --mode record   (docs/robot_runbook.md)"
 fi
 exit $(( errors > 0 ))

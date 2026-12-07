@@ -13,7 +13,7 @@ light_max_gb: 15.0          # <root>/light continuous bags (~1.5 MB/min estimate
 min_free_gb: 15.0           # no heavy dump below this free space on the data disk
 grid_hz: 1.0                # /nav/live_traversability/grid -> /blackbox/live_grid
 costmap_hz: 0.5             # /move_base_flex/local_costmap/costmap -> /blackbox/local_costmap
-gui_api_log: /media/administrator/data/nav_gui_logs/nav_gui_api.jsonl
+gui_api_log: /home/administrator/nav_ws/logs/nav_gui_api.jsonl
 ouster_metadata_service: /ouster/get_metadata
 ouster_metadata_search: /media/administrator/data/rosbags
 triggers:

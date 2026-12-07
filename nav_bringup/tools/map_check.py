@@ -417,7 +417,7 @@ def write(rep, version, out_dir):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--map-root", default="/media/administrator/data/maps/umh")
+    ap.add_argument("--map-root", default="/home/administrator/maps/umh")
     ap.add_argument("--version", default="LATEST")
     ap.add_argument("--out", help="report folder (default ./map_check_<version>)")
     ap.add_argument("--strict", action="store_true", help="WARNs count in the exit code too")

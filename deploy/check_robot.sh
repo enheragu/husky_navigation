@@ -10,10 +10,10 @@
 # map -> odom, move_base, a second FAST-LIO), running stack, CPU / memory. The full time-base check of the capture
 # system is test_utils' post_boot_check.sh (run it after a cold boot).
 set -uo pipefail
-NAV_WS=${NAV_WS:-/media/administrator/data/nav_ws}
+NAV_WS=${NAV_WS:-/home/administrator/nav_ws}
 ROS_SETUP=${ROS_SETUP:-/opt/ros/noetic/setup.bash}
 DATA_DISK=${DATA_DISK:-/media/administrator/data}
-MAP_ROOT=${MAP_ROOT:-/media/administrator/data/maps/umh}
+MAP_ROOT=${MAP_ROOT:-/home/administrator/maps/umh}
 SESSIONS=${SESSIONS:-/media/administrator/data/map_sessions}
 BLACKBOX_ROOT=${BLACKBOX_ROOT:-/media/administrator/data/blackbox}
 PY=${PYTHON:-python3}
@@ -45,7 +45,7 @@ if [ -f "$NAV_WS/devel/setup.bash" ]; then
     # shellcheck source=/dev/null
     source "$NAV_WS/devel/setup.bash"
     set -u
-    ok "overlay $NAV_WS ($(cat "$NAV_WS/src/husky_navigation/PUSH_INFO" 2>/dev/null | cut -c1-90))"
+    ok "overlay $NAV_WS, code $(git -C "$(dirname "$(readlink -f "$0")")" describe --always --dirty --tags 2>/dev/null)"
 else fail "overlay not built ($NAV_WS/devel/setup.bash): deploy/install_robot.sh"; fi
 export ROS_MASTER_URI=$MASTER
 pyv=$($PY -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])' 2>/dev/null)
@@ -70,7 +70,12 @@ print("GUI Flask %s (%s)" % (flask.__version__, flask.__file__.rsplit("/", 2)[0]
     || warn "navigation GUI: Flask / Flask-SocketIO not importable (install_robot.sh: pydeps_gui)"
 if (exec 3<>/dev/tcp/127.0.0.1/5053) 2>/dev/null; then info "navigation GUI answers on :5053"
 else info "navigation GUI not running (roslaunch nav_gui nav_gui.launch; docs/nav_gui.md)"; fi
-for p in wheel_odom_fix lidar_localization map_session_logger umh_map_builder nav_bringup nav_gui nav_blackbox husky_nav_robot fast_lio; do
+case "$(rospack find wheel_odom_fix 2>/dev/null)" in
+    "") fail "package wheel_odom_fix not found: husky_manager's localization needs it in the base workspace" ;;
+    "$NAV_WS"/*) fail "wheel_odom_fix is in the overlay: it belongs only in the base workspace (install_robot.sh)" ;;
+    *) ok "wheel_odom_fix from the base workspace" ;;
+esac
+for p in lidar_localization map_session_logger umh_map_builder nav_bringup nav_gui nav_blackbox husky_nav_robot fast_lio; do
     loc=$(rospack find "$p" 2>/dev/null)
     case "$loc" in "$NAV_WS"/*) ;; "") fail "package $p not found" ;; *) warn "package $p from $loc, not the overlay" ;; esac
 done
@@ -101,7 +106,7 @@ if grep -qs " $DATA_DISK " /proc/mounts; then
     if [ "$g" -lt 5 ]; then fail "data disk: $g GB free"; elif [ "$g" -lt 60 ]; then warn "data disk: $g GB free (a SLAM bag takes ~55 GB/h)"
     else ok "data disk: $g GB free"; fi
     mkdir -p "$SESSIONS" 2>/dev/null; [ -w "$SESSIONS" ] && ok "sessions folder $SESSIONS writable" || fail "$SESSIONS not writable"
-else fail "data disk not mounted at $DATA_DISK (udisksctl mount -b /dev/disk/by-label/data)"; fi
+else need "record" "no map session nor black box: data disk not mounted at $DATA_DISK (udisksctl mount -b /dev/disk/by-label/data)"; fi
 if [ -d "$DATA_DISK" ]; then          # black box (robot.launch mode:=localize / nav): light bags + incident folders
     mkdir -p "$BLACKBOX_ROOT" 2>/dev/null
     if [ -w "$BLACKBOX_ROOT" ]; then
@@ -140,7 +145,7 @@ except Exception as e:
 pubs = dict(pubs)
 nodes = set(n for _, ns in list(pubs.items()) + subs for n in ns)
 rospy.init_node("check_robot", anonymous=True, disable_signals=True)
-ours = {"/laserMapping", "/wheel_odom_fix", "/ekf_proposed", "/map_session_logger", "/lidar_localization",
+ours = {"/laserMapping", "/map_session_logger", "/lidar_localization",
         "/nav/live_traversability", "/nav/route_manager", "/nav/cmd_gate", "/move_base_flex", "/blackbox",
         "/blackbox_light_rec"}
 running = sorted(ours & nodes)
@@ -275,7 +280,7 @@ else:
     out("OK", "/cmd_vel: %s" % ("published by /nav/cmd_gate" if pubs.get("/cmd_vel") else "no publisher"))
 for n in ("/move_base", "/move_base_node"):
     if n in nodes:
-        out("FAIL", "%s is running (husky_manager nav.launch): never together with nav_bringup" % n)
+        out("FAIL", "%s is running: never together with nav_bringup" % n)
 fl = [n for n in nodes if "laserMapping" in n or "fastlio" in n.lower()]
 if fl and "/map_session_logger" not in nodes and "/lidar_localization" not in nodes:
     out("FAIL", "a FAST-LIO is already running (%s): stop it before robot.launch (only one may run)" % ", ".join(fl))
@@ -291,8 +296,6 @@ else:
     out("FAIL" if nav else "WARN", "no /twist_mux node (husky_base.service)")
 if running:
     out("info", "robot.launch nodes running: %s" % ", ".join(running))
-    if "/ekf_proposed" in running and "/ekf_se_odom" in nodes:
-        out("info", "ekf_proposed runs next to ekf_se_odom (comparison); drop it once ekf_se_odom uses the proposed config")
 PYEOF
 )
 while IFS= read -r line; do

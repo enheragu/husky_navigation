@@ -2,7 +2,7 @@
   <!-- lidar_localization: map -> odom from FAST-LIO (/Odometry, /cloud_registered) + scan-to-map registration in the
        prior UMH map, status for the planner. Needs FAST-LIO (launch/fastlio.launch) and the robot's EKF publishing
        odom -> base_link (robot_localization ekf_se_odom); it must be the only map -> odom publisher. -->
-  <arg name="map_root" default="/media/administrator/data/maps/umh"/>
+  <arg name="map_root" default="/home/administrator/maps/umh"/>
   <arg name="map_version" default="LATEST"/>
   <arg name="place_db" default="" doc="empty: MAP_ROOT/cache/lidar_localization/VERSION_placedb.npz (built if missing)"/>
   <arg name="config" default="$(find lidar_localization)/config/localization.yaml"/>

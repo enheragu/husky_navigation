@@ -12,6 +12,7 @@ import math
 import os
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -152,7 +153,7 @@ class TestModel(unittest.TestCase):
              "deadman_label": "L2"}
         c = card(s, {"backend": "process", "running": True, "mode": "localize"})
         self.assertEqual((c["key"], c["primary"]["action"]), ("nav_off", "start_nav"))
-        self.assertIn("mode:=localize", c["text"])
+        self.assertIn("se localiza en el mapa", c["text"])
         self.assertIsNone(card(s, {"backend": "none"})["primary"])
         # takeover in progress
         self.m.on_joy_cmd()
@@ -805,6 +806,55 @@ class TestModes(unittest.TestCase):
                         "/proc/%d/cmdline" % pid).read():
                     os.kill(pid, signal.SIGKILL)
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+class TestUnits(unittest.TestCase):
+    """mode_control systemd: the slam and autonomy services, against a fake systemctl with their dependencies."""
+
+    def setUp(self):
+        self.active, self.calls, self.deny = set(), [], False
+        self.mc = modes.ModeControl("systemd", run=self.systemctl)
+
+    def systemctl(self, cmd, **_):
+        if cmd[0] == "sudo":
+            self.assertEqual(cmd[:3], ["sudo", "-n", "systemctl"])
+            action, unit = cmd[3:]                               # one unit per call: the exact sudoers rules
+            self.calls.append("%s %s" % (action, unit))
+            if self.deny:
+                return subprocess.CompletedProcess(cmd, 1, "sudo: a password is required")
+            if action == "restart":
+                self.active |= {unit} | ({"slam.service"} if unit == "autonomy.service" else set())     # Wants=
+            else:
+                self.active -= {unit} | ({"autonomy.service"} if unit == "slam.service" else set())     # PartOf=
+            return subprocess.CompletedProcess(cmd, 0, "")
+        self.assertEqual(cmd[:2], ["systemctl", "is-active"])
+        out = ["active" if u in self.active else "inactive" for u in cmd[2:]]
+        return subprocess.CompletedProcess(cmd, 0 if "inactive" not in out else 3, "\n".join(out) + "\n")
+
+    def go(self, mode):
+        self.calls = []
+        ok, msg = self.mc.start(mode) if mode else self.mc.stop()
+        self.assertTrue(ok, msg)
+        st = self.mc.status()
+        return self.calls, (st["running"], st["mode"])
+
+    def test_modes(self):
+        self.assertEqual(self.mc.status()["modes"], ["localize", "nav"])
+        self.assertFalse(self.mc.status()["running"])
+        self.assertFalse(self.mc.start("record")[0])                      # the SLAM always records its session
+        self.assertEqual(self.go("localize"), (["restart slam.service"], (True, "localize")))
+        self.assertEqual(self.go("nav"), (["restart autonomy.service"], (True, "nav")))     # the SLAM is not restarted
+        self.assertEqual(self.go("nav"), ([], (True, "nav")))
+        self.assertEqual(self.go("localize"), (["stop autonomy.service"], (True, "localize")))
+        self.go("nav")
+        self.assertEqual(self.go(None), (["stop autonomy.service", "stop slam.service"], (False, None)))
+        self.assertEqual(self.go("nav"), (["restart autonomy.service"], (True, "nav")))     # it starts the SLAM
+
+    def test_no_permission(self):
+        self.deny = True
+        ok, msg = self.mc.start("nav")
+        self.assertFalse(ok)
+        self.assertIn("password", msg)
 
 
 class TestHealth(unittest.TestCase):

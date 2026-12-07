@@ -75,7 +75,7 @@ class LocalizationNode(object):
         self.fastlio_node = gp("~fastlio_node", "/laserMapping")
         self.lock = threading.RLock()
         # ---------------------------------------------------------------- map
-        map_root = os.path.expanduser(gp("~map_root", "/media/administrator/data/maps/umh"))
+        map_root = os.path.expanduser(gp("~map_root", "/home/administrator/maps/umh"))
         version = resolve_version(map_root, gp("~map_version", "LATEST"))
         db_path = gp("~place_db", "") or os.path.join(map_root, "cache", "lidar_localization", "%s_placedb.npz" % version)
         t0 = rospy.get_time()

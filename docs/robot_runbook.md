@@ -1,7 +1,7 @@
 # Robot outing runbook (Husky cpr-gnr107)
 
 Ordered plan of the next outings: exact commands, what to expect, what to record and when to abort. Installation and
-design: [deployment.md](deployment.md); proposed changes to husky_manager:
+design: [deployment.md](deployment.md); the robot's services:
 [husky_manager_integration.md](husky_manager_integration.md); navigation: [nav_bringup.md](nav_bringup.md); navigation
 GUI: [nav_gui.md](nav_gui.md). Status: none of these outings has been run yet; the stack is not installed on the robot.
 
@@ -10,13 +10,14 @@ GUI: [nav_gui.md](nav_gui.md). Status: none of these outings has been run yet; t
 ```bash
 # PC: from the root of this repository
 # robot: ssh administrator@10.1.85.107 (lab cable) or administrator@192.168.88.234 (WiFi Husky5G)
-NAVWS=/media/administrator/data/nav_ws; D=$NAVWS/src/husky_navigation/deploy
+NAV=~/eeha/husky_navigation; NAVWS=~/nav_ws; D=$NAV/deploy
 # in EVERY robot terminal that uses the navigation:
-source ~/husky_setup.sh && husky_ros_setup && source /media/administrator/data/nav_ws/devel/setup.bash
+source ~/husky_setup.sh && husky_ros_setup && husky_nav_setup
 B=/media/administrator/data/bench; mkdir -p $B          # results of the bench / CPU tests
 ```
-- `robot.launch` is started by hand on top of the robot's services (roscore, husky_base, sensors, localization),
-  which are left untouched. Ctrl-C stops all of it; driving with the controller always keeps working (twist_mux,
+- In these first outings `robot.launch` is started by hand, to see its log and pass arguments, with the `slam` and
+  `autonomy` services stopped (web manager): two FAST-LIO must never run at once. The other services (roscore,
+  husky_base, sensors, localization) stay on. Ctrl-C stops all of it; driving with the controller always keeps working (twist_mux,
   priority 10).
 - The controller (DS4 through ds4drv, `xpad_wireless` layout measured in the 2026-11-30 bags: 15 buttons, 6 axes):
   **L1** (button 4) = teleop enable, R1 (5) = turbo, left stick = drive. **Autonomy dead-man = L2** (axis 2: +1
@@ -32,23 +33,30 @@ B=/media/administrator/data/bench; mkdir -p $B          # results of the bench /
   off, flat battery, out of range) = stop ~0.5 s after its last message (when a lost controller stops publishing is
   measured in step 0b). The GUI is not a safety device: if the WiFi is lost the mission continues; the safety is the
   controller (dead-man and priority).
-- Navigation GUI (optional in outing 1, the operator's tool in outing 2): on the robot
-  `roslaunch nav_gui nav_gui.launch` (inside `tmux`, so that it survives the ssh session) and on the phone / laptop
-  `http://192.168.88.234:5053/` (Husky5G). It can start and stop robot.launch (section «Robot», view «Avanzado»:
-  «Grabar mapa» / «Localizar» / «Navegar» / «Parar todo»); a robot.launch started in a terminal is shown as well. The
+- Navigation GUI (optional in outing 1, the operator's tool in outing 2): `nav_gui.service`
+  starts it at boot; on the phone / laptop, `http://192.168.88.234:5053/` (Husky5G) or the button of the web manager. Its
+  buttons «Localizar» / «Navegar» / «Parar todo» (section «Robot», view «Avanzado») drive the services, not a
+  robot.launch started in a terminal: do not press them while one runs. The
   «Robot» controls (modes, «Armar»), «Detalles» and «Depuración» used below are in the view «Avanzado».
 - Emergency stop button (red mushroom on the robot) always within reach in the tests with motors.
 
 ## 0. Installation (lab, robot on the network; once and after every change of the repo)
+
+Robot, the code (first time; later `git pull` in the clone and `catkin_make` in husky_noetic_ws). husky_manager's
+localization needs `wheel_odom_fix` in the base workspace:
+```bash
+git clone https://github.com/enheragu/husky_navigation ~/eeha/husky_navigation
+ln -sfn ~/eeha/husky_navigation/wheel_odom_fix ~/husky_noetic_ws/src/wheel_odom_fix && cd ~/husky_noetic_ws && catkin_make
+```
 
 PC:
 ```bash
 deploy/predeploy_check.sh --quick          # before every push: tests (py3.8 + 3.12, incl. the mission's randomized ones),
                                            # map checks; without --quick (~85 min) also the simulation and the shadow replay
 deploy/push_to_robot.sh --dry-run          # what would be copied (ROBOT=192.168.88.234 over WiFi)
-deploy/push_to_robot.sh                    # packages, FAST-LIO, wheels and the map version in LATEST; resumable
+deploy/push_to_robot.sh                    # FAST-LIO, wheels and the map version in LATEST; resumable
 ```
-Expected: "FAST-LIO source verified", the list of wheels, rsync of packages / FAST-LIO / wheels / map (a few hundred
+Expected: "FAST-LIO source verified", the list of wheels, "code: ... on both sides", rsync of FAST-LIO / wheels / map (a few hundred
 MB the first time, most of it the map version), "robot LATEST: <version>" and "Done".
 
 Robot:
@@ -57,7 +65,7 @@ $D/install_robot.sh --dry-run              # what it would do; prints the missin
 sudo apt update && sudo apt install <the list it prints>     # run by the user; the script never uses sudo
 $D/install_robot.sh --tests                # installs (FAST-LIO, pydeps, catkin_make) and runs the unit tests
 ```
-Expected: `[verify]` all `ok` (rospack of the 10 packages inside nav_ws, `ouster_ros` the driver's,
+Expected: `[verify]` all `ok` (rospack of the 9 packages inside nav_ws, `ouster_ros` the driver's,
 "python imports: numpy 1.17.4, scipy 1.8.1 (.../nav_ws/pydeps), kiss-icp 1.3.0"), `[tests]` the 7 robot packages
 `Ran N tests` without failures, and at the end "0 error(s)". If the build fails: log in `$NAVWS/logs/catkin_make_*.log`.
 
@@ -85,7 +93,7 @@ rosconsole set /husky_node ros.husky_base debug
 # T2: fault messages ("Dropping overflow measurement from encoder")
 rostopic echo /rosout_agg | grep -i -B2 -A8 overflow | tee $B/overflow_$(date +%F_%H%M).txt
 # T3: position vs velocity per side, live (10 s windows)
-python3 $NAVWS/src/husky_navigation/wheel_odom_fix/tools/encoder_check.py --window 10 --csv $B/encoder_$(date +%F_%H%M).csv
+python3 $NAV/wheel_odom_fix/tools/encoder_check.py --window 10 --csv $B/encoder_$(date +%F_%H%M).csv
 # T4: light bag of the test
 rosbag record -O $B/bench_encoder_$(date +%F_%H%M).bag /joint_states /status /diagnostics_agg /rosout_agg \
   /husky_velocity_controller/odom /husky_velocity_controller/cmd_vel /cmd_vel /imu/data
@@ -106,20 +114,20 @@ Abort (Ctrl-C in T5 / emergency stop): noises, the robot moves on the stands, dr
 Afterwards: `python3 .../encoder_check.py --bag $B/bench_encoder_*.bag --window 60` (summary) and set the log back to
 info: `rosconsole set /husky_node ros.husky_base info`. Bag + CSV + overflow_*.txt = material for Clearpath.
 
-### 1.2 Driving ~15 min with `mode:=record` (wheel_odom_fix + proposed EKF live)
+### 1.2 Driving ~15 min with `mode:=record` (the fixed odometry live)
 
 ```bash
 $D/check_robot.sh --mode record
-# SLAM recorder (if it already has the topics of proposal 1 of husky_manager_integration.md):
+# SLAM recorder (if it already has the topics of husky_manager_integration.md, «Recorder»):
 /media/administrator/data/rosbags/record_slam_bag.sh start
 # if it does NOT have them, also a small bag with ours:
-rosbag record -O /media/administrator/data/rosbags/nav_$(date +%F_%H%M).bag /odometry/wheel_fixed /ekf_proposed/odometry \
+rosbag record -O /media/administrator/data/rosbags/nav_$(date +%F_%H%M).bag /odometry/wheel_fixed /odometry/dead_reckoning \
   /Odometry /localization/status /localization/pose /localization/events /rosout_agg
 roslaunch husky_nav_robot robot.launch mode:=record
-python3 $NAVWS/src/husky_navigation/wheel_odom_fix/tools/encoder_check.py --window 30    # optional, live
+python3 $NAV/wheel_odom_fix/tools/encoder_check.py --window 30    # optional, live
 ```
 Expected: in the log "map_session_logger ...: scan_source=ouster_raw", `rostopic hz /Odometry` ~10 Hz,
-`rostopic hz /odometry/wheel_fixed` = the rate of `/joint_states`, `rostopic hz /ekf_proposed/odometry` ~20 Hz,
+`rostopic hz /odometry/wheel_fixed` = the rate of `/joint_states`, `rostopic hz /odometry/dead_reckoning` ~20 Hz,
 and a new session that grows by ~1 keyframe per meter:
 `S=$(ls -td /media/administrator/data/map_sessions/*/ | head -1); wc -l $S/keyframes.csv`.
 `$D/check_robot.sh --mode record` with everything running: no FAIL, CPU idle.
@@ -128,7 +136,7 @@ Route: ~15 min, at least 10 min at >= 0.85 m/s (turbo) to trigger the fault; par
 (day / night of 2026-11-30: exit hall -> outer loop), so that the session closes loops with the map, and some new
 stretch (map growth). At the end: Ctrl-C in robot.launch (the session is closed: `closed: true` in `$S/session.yaml`),
 stop the recorder (`record_slam_bag.sh stop`) and
-`python3 $NAVWS/src/husky_navigation/map_session_logger/scripts/session_tool.py info $S`.
+`python3 $NAV/map_session_logger/scripts/session_tool.py info $S`.
 
 Abort the test (not the robot): `/Odometry` < 9 Hz sustained, CPU idle < 25 %, the logger without keyframes while the
 robot moves, disk warnings from the logger (< 2 GB free).
@@ -153,7 +161,7 @@ DEGRADED (time, place). `check_robot.sh --mode localize` during the test: `map -
 
 With the capture recording as on a dataset day (web manager, Storing on) and `mode:=localize` running:
 ```bash
-python3 $NAVWS/src/husky_navigation/lidar_localization/tools/cpu_monitor.py $B/cpu_localize_$(date +%F_%H%M).json --period 5
+python3 $NAV/lidar_localization/tools/cpu_monitor.py $B/cpu_localize_$(date +%F_%H%M).json --period 5
 top -b -d 5 -n 120 > $B/top_$(date +%F_%H%M).txt
 $D/check_robot.sh --mode localize
 ```
@@ -174,8 +182,8 @@ Back at the lab: copy the sessions and the bags to the PC ([After each outing](#
 ## Outing 2: first autonomous routes
 
 Follows the test plan of [nav_bringup.md](nav_bringup.md#first-robot-test-plan). Requirements: outing 1 without open
-problems, navigation packages installed, `check_robot.sh --mode nav` without FAIL, ideally proposals 3-5 of
-husky_manager_integration.md applied (with 5, `armed_topic:=/nav/cmd_vel` in everything below; without it, `/cmd_vel`).
+problems, navigation packages installed, `check_robot.sh --mode nav` without FAIL, ideally with the twist_mux
+input of husky_manager_integration.md (then `armed_topic:=/nav/cmd_vel` in everything below; without it, `/cmd_vel`).
 Routes on the wide path of the 2026-11-30 outings (scenario S1; 140 m on v0005, edges 106-38-104-103-179-35-101-32-33-152,
 corridor at least 4.2 m wide): start 38.276495, -0.689117; end 38.276308, -0.690523; a 41 m stretch from the square to
 38.276506, -0.689494 (map x, y in v0005: (93, -27.2), (-30, -48), (60, -26)). Use the lat/lon: they work in any map
@@ -225,7 +233,7 @@ ground or the tree crowns.
 
 **Step 2 (controller chain, robot on the ground, still)**:
 `roslaunch husky_nav_robot robot.launch mode:=nav armed:=true max_speed:=0.2` (dead-man L2; add
-`armed_topic:=/nav/cmd_vel` if proposal 5 is applied), or from the GUI:
+`armed_topic:=/nav/cmd_vel` if twist_mux has that input), or from the GUI:
 «Navegar» and then «Armar». Without a route: `/cmd_vel` (or `/nav/cmd_vel`) silent. A 5 m route from the GUI: the robot
 does NOT move until L2 is pressed; on release it stops in < 0.1 s and continues on the next press; L1 with the stick
 centered -> twist_mux picks the joystick, the robot stops, the mission goes to PAUSED; releasing L1 with L2 pressed does
@@ -312,5 +320,5 @@ deploy/push_to_robot.sh --map LATEST                 # the new version to the ro
 A rejected session leaves the map as it was, with a report of the reason (few loops with the map, bent map): review it
 before `--force`. Short sessions, or indoor-only ones without loops with the map, cannot be placed.
 Evaluation of wheel_odom_fix / the EKF of the outing: as in [wheel_odom_fix.md](wheel_odom_fix.md) (`small.npz` extract
-of the bag -> `tools/eval_offline.py`, and `/ekf_proposed/odometry` against `/odometry/dead_reckoning` with `/Odometry`
-as the reference).
+of the bag -> `tools/eval_offline.py`, and `/odometry/dead_reckoning` against `/husky_velocity_controller/odom` with
+`/Odometry` as the reference).

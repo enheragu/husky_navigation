@@ -36,11 +36,11 @@ def ensure_flask():
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dummy", action="store_true", help="demo back end without ROS")
-    ap.add_argument("--map-root", default=os.environ.get("NAV_GUI_MAP_ROOT", "/media/administrator/data/maps/umh"))
+    ap.add_argument("--map-root", default=os.environ.get("NAV_GUI_MAP_ROOT", "/home/administrator/maps/umh"))
     ap.add_argument("--map-version", default="LATEST")
     ap.add_argument("--host", default="::")
     ap.add_argument("--port", type=int, default=5153)
-    ap.add_argument("--routes", default=os.environ.get("NAV_GUI_ROUTES", "/media/administrator/data/nav_routes"))
+    ap.add_argument("--routes", default=os.environ.get("NAV_GUI_ROUTES", "/home/administrator/nav_routes"))
     ap.add_argument("--annotations", default="")
     ap.add_argument("--log-dir", default="")
     a, _ = ap.parse_known_args([x for x in sys.argv[1:] if not x.startswith("__") and ":=" not in x])

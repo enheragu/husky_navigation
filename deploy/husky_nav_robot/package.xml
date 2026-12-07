@@ -4,18 +4,16 @@
   <version>0.1.0</version>
   <description>
     Robot deployment glue of husky_navigation on the Husky A200: launch/robot.launch (one bringup with the modes record /
-    localize / nav, on top of the running husky_manager services) and the environment hook that puts the overlay's
+    localize / autonomy / nav, run by the slam and autonomy services of test_utils) and the environment hook that puts the overlay's
     pip --target folder (pydeps: kiss-icp, gtsam, scipy) on PYTHONPATH. Installer, push and pre-flight scripts are in
     the deploy/ folder around this package.
   </description>
   <maintainer email="enrique.he.ag@gmail.com">quique</maintainer>
   <license>TODO</license>
   <buildtool_depend>catkin</buildtool_depend>
-  <exec_depend>wheel_odom_fix</exec_depend>
   <exec_depend>lidar_localization</exec_depend>
   <exec_depend>map_session_logger</exec_depend>
   <exec_depend>nav_bringup</exec_depend>
   <exec_depend>nav_blackbox</exec_depend>
   <exec_depend>fast_lio</exec_depend>
-  <exec_depend>robot_localization</exec_depend>
 </package>

@@ -66,7 +66,7 @@ def tf_matrix(ts):
 class RosBackend(object):
     def __init__(self):
         gp = rospy.get_param
-        self.map_root = os.path.expanduser(gp("~map_root", "/media/administrator/data/maps/umh"))
+        self.map_root = os.path.expanduser(gp("~map_root", "/home/administrator/maps/umh"))
         self.map_version = resolve_version(self.map_root, gp("~map_version", "LATEST"))
         vdir = os.path.join(self.map_root, self.map_version)
         with open(os.path.join(vdir, "georef.yaml")) as f:

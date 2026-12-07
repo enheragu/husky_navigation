@@ -247,10 +247,11 @@ def card(s, mode=None):
     if not s.get("nav_running"):
         ctl = mode.get("backend") not in (None, "none")
         cur = mode.get("mode") if mode.get("running") else None
-        text = ("robot.launch está en mode:=%s: arranca la navegación para enviar rutas." % cur) if cur else \
+        text = "El robot se localiza en el mapa: arranca la navegación para enviar rutas." if cur == "localize" else \
+            "Se está grabando el mapa: arranca la navegación para enviar rutas." if cur else \
             "Solo se ve la localización (si la hay)."
         if not ctl:
-            text += " Arráncala en el robot (robot.launch mode:=nav)."
+            text += " Arráncala en el robot."
         return C("nav_off", "info", "Navegación no arrancada", text,
                  _act("start_nav", "Arrancar navegación") if ctl else None, [], True)
     if stale:
@@ -734,8 +735,9 @@ class NavModel(object):
             prev = self.mode
             self.mode = dict(mode)
             if prev and (prev.get("running"), prev.get("mode")) != (mode.get("running"), mode.get("mode")):
-                self.events.add("modo", "robot.launch: %s" % (("mode:=%s" % mode.get("mode")) if mode.get("running")
-                                                              else "parado"), "info")
+                names = {"record": "grabar mapa", "localize": "localizar", "nav": "navegar"}
+                self.events.add("modo", "modo: %s" % (names.get(mode.get("mode"), mode.get("mode"))
+                                                      if mode.get("running") else "parado"), "info")
 
     def user_event(self, text, level="info"):
         with self.lock:

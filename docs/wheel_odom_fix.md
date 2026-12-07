@@ -45,8 +45,6 @@ velocities is 0.99 over 0–300 s and 0.96 over 300–600 s. After that it drops
 |---|---|
 | `nodes/wheel_odom_fix_node` | rospy wrapper; params = `Config` fields + `odom_frame`, `base_frame`, `publish_tf`, `joint_topic`, `imu_topic`, `odom_topic`; logs status changes (`ok`, `imu_stale`) |
 | `config/wheel_odom_fix.yaml`, `launch/wheel_odom_fix.launch` | measured parameters; `roslaunch wheel_odom_fix wheel_odom_fix.launch [publish_tf:=true]` |
-| `launch/live_compare.launch` | live test on the robot: wheel_odom_fix + proposed EKF on `/ekf_proposed/odometry`, no TF |
-| `config/proposed_ekf_se_odom.yaml` | PROPOSED replacement for husky_manager `config/localization1.yaml` (below) |
 | `test/test_core.py` | 16 unit tests: `python -m unittest discover -s wheel_odom_fix/test` (Python 3.8 and 3.12) |
 | `tools/encoder_check.py` | left-encoder fault check on `/joint_states`, live or from bags: per window and side, position advance / integrated velocity and frozen samples (`core.encoder_windows`; bench test in [robot_runbook.md](robot_runbook.md)) |
 | `tools/eval_offline.py` | offline evaluation from a `small.npz` extract against KISS-ICP / FAST-LIO trajectories, plus the gyro analysis |
@@ -123,17 +121,16 @@ Read-out:
   −860° (day) and −717° (night). The robot's `ekf_se_odom` fuses it as vyaw (`imu1`, `differential: true`, which
   has no effect on velocities). FAST-LIO estimates this bias online; a plain EKF velocity input does not.
 
-## robot_localization: current vs proposed (offline)
-The robot's configuration is husky_manager `config/localization1.yaml` (read only here), which runs as `ekf_se_odom`
-and publishes `/odometry/dead_reckoning`. It fuses three sources:
+## robot_localization: before and after (offline)
+husky_manager's `config/localization1.yaml` runs as `ekf_se_odom` and publishes `/odometry/dead_reckoning`. Up to its
+version 1.0.2 it fused three sources:
 - `husky_velocity_controller/odom`: all 12 pose and twist components, `differential: true`. Both its positions and
   its twist carry the encoder fault.
 - UM7: roll, pitch, yaw absolute, plus the angular rates.
 - `/ouster/imu`: angular rates, including the biased yaw rate.
 
-The proposal is [`wheel_odom_fix/config/proposed_ekf_se_odom.yaml`](../wheel_odom_fix/config/proposed_ekf_se_odom.yaml).
-Everything else stays as in `localization1.yaml` (frames, 2D mode, 20 Hz, noise matrices, remap to
-`odometry/dead_reckoning`, TF). It changes three inputs:
+It now takes the wheels from this package. Everything else is unchanged (frames, 2D mode, 20 Hz, noise matrices, remap
+to `odometry/dead_reckoning`, TF). It changes three inputs:
 1. `odom0: odometry/wheel_fixed`, fusing **vx, vy, vyaw** only (absolute, not differential). The vyaw is the
    bias- and scale-corrected UM7 rate.
 2. `imu0: imu/data`, fusing **yaw** only (absolute). Roll and pitch are ignored in 2D mode anyway, and the UM7 rate is
@@ -144,13 +141,12 @@ Everything else stays as in `localization1.yaml` (frames, 2D mode, 20 Hz, noise 
 so they inherit the fix.
 
 How the comparison was run:
-- robot_localization 2.7.7, `tools/ekf_compare.sh` with a private master on :11421 and sim time at 4×; the current
-  configuration is read from husky_manager (`$NAV_HUSKY_MANAGER/config/localization1.yaml`, or the launch argument
-  `current:=<file>`).
+- robot_localization 2.7.7, `tools/ekf_compare.sh` with a private master on :11421 and sim time at 4×. The tool
+  compares husky_manager's current file (`$NAV_HUSKY_MANAGER`) with the one of its tag v1.0.2.
 - Inputs: `tools/make_ekf_inputs.py` rebuilds `/joint_states`, `/imu/data`, `/ouster/imu` and the controller odom from
   `small.npz`, with the robot's frames and covariances. Static TFs come from the URDF.
 - Every variant runs side by side on one playback, without TF.
-- Check of the method: the current config re-run offline reproduces the robot's recorded `/odometry/dead_reckoning`
+- Check of the method: the old config re-run offline reproduces the robot's recorded `/odometry/dead_reckoning`
   to the centimeter (same ATE to 0.01 m).
 
 Day outing, against FAST-LIO (0–1597 s) | KISS-ICP (whole outing):
@@ -158,10 +154,10 @@ Day outing, against FAST-LIO (0–1597 s) | KISS-ICP (whole outing):
 | ekf_se_odom variant | ATE m | drift /100 m (median, p95) | yaw /100 m |
 |---|---|---|---|
 | robot `/odometry/dead_reckoning` (recorded) | 51.6 \| 62.7 | 28.8 %, 42.8 % | 2.8° |
-| A: current config, re-run offline | 51.6 \| 62.7 | 28.8 %, 42.8 % | 2.7° |
-| B: current config, only `odom0` → `odometry/wheel_fixed` | 7.4 \| 9.7 | 2.9 %, 24.2 % | 2.7° |
-| **C: proposed** | **7.4 \| 9.7** | **3.0 %, 24.2 %** | **2.8°** |
-| D: proposed + UM7 vyaw instead of wheel_fixed vyaw | 7.4 \| 9.7 | 3.0 %, 24.2 % | 2.7° |
+| A: old config, re-run offline | 51.6 \| 62.7 | 28.8 %, 42.8 % | 2.7° |
+| B: old config, only `odom0` → `odometry/wheel_fixed` | 7.4 \| 9.7 | 2.9 %, 24.2 % | 2.7° |
+| **C: the config in use** | **7.4 \| 9.7** | **3.0 %, 24.2 %** | **2.8°** |
+| D: C + UM7 vyaw instead of wheel_fixed vyaw | 7.4 \| 9.7 | 3.0 %, 24.2 % | 2.7° |
 | `/odometry/wheel_fixed` itself (ROS node, offline) | 7.4 \| 9.8 | 3.0 %, 24.2 % | 2.7° |
 
 Night outing (same configs), against FAST-LIO | KISS-ICP:
@@ -169,13 +165,13 @@ Night outing (same configs), against FAST-LIO | KISS-ICP:
 | ekf_se_odom variant | ATE m | drift /100 m (median, p95) |
 |---|---|---|
 | robot `/odometry/dead_reckoning` (recorded) | 43.9 \| 42.9 | 28.8 %, 44.6 % |
-| A: current config, re-run offline | 43.9 \| 42.9 | 28.8 %, 44.6 % |
-| B / C (proposed) / D | 6.7 \| 7.0 | 3.4–3.5 %, 24 % |
+| A: old config, re-run offline | 43.9 \| 42.9 | 28.8 %, 44.6 % |
+| B / C (in use) / D | 6.7 \| 7.0 | 3.4–3.5 %, 24 % |
 | `/odometry/wheel_fixed` itself | 6.8 \| 7.1 | 3.4 %, 24 % |
 
 - Replacing the wheel odometry input removes 85 % of the dead-reckoning error on both outings.
 - B, C and D are equivalent in ATE because the UM7 absolute yaw dominates the heading.
-- C is the recommendation: it does not depend on two gyros with known biases, and it fuses only what each sensor
+- C is the one in use: it does not depend on two gyros with known biases, and it fuses only what each sensor
   measures well.
 - The remaining error is the UM7 heading (magnetic disturbances). It is the job of the LiDAR layer
   ([lidar_localization](lidar_localization.md)), not of this odometry.
@@ -183,15 +179,10 @@ Night outing (same configs), against FAST-LIO | KISS-ICP:
   extract.
 
 ## Deployment
-- Robot side: Python 3.8, rospy, nav_msgs, sensor_msgs, tf2_ros; no compiled code. It is installed with the overlay
-  ([deployment.md](deployment.md)).
-- Live test without touching the running system: `robot.launch` (every mode, with its default `ekf_proposed:=true`) or
-  `roslaunch wheel_odom_fix live_compare.launch` starts `wheel_odom_fix` and the proposed EKF as a second node
-  (`/ekf_proposed/odometry`, no TF). Drive ~15 min at ~1 m/s (long enough for the encoder fault to show) while
-  recording `/odometry/wheel_fixed`, `/ekf_proposed/odometry`, `/odometry/dead_reckoning` and `/odometry/combined` (or
-  the full SLAM bag), and compare against FAST-LIO ([robot_runbook.md](robot_runbook.md), outing 1).
-- Permanent switch of `ekf_se_odom` to the proposal, with the checks after applying it:
-  [husky_manager_integration.md](husky_manager_integration.md), item 3.
+- Robot side: Python 3.8, rospy, nav_msgs, sensor_msgs, tf2_ros; no compiled code. It is linked into the robot's base
+  workspace (`husky_noetic_ws`), not into this repository's overlay, and started by husky_manager's
+  `localization_manager.launch` together with the EKF that reads it ([deployment.md](deployment.md)).
+- Checked through that launch file on the inputs of the 2026-11-30 day outing: ATE 7.4 m against FAST-LIO, as C above.
 - Not yet done on the robot: the live test; the bench test of the left encoder with the wheels off the ground
   ([robot_runbook.md](robot_runbook.md), outing 1), which checks that the `/joint_states` velocities stay correct
   when the fault shows; a check of the UM7 yaw sign and convention (expected unchanged: same driver settings).

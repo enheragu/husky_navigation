@@ -1804,7 +1804,7 @@
         var m = S.mode || {};
         if (m.running && m.mode) return ES.modes[m.mode] || m.mode;
         if (m.backend === 'none') return (S.live && S.live.nav) ? 'Navegar (arrancado fuera de esta página)' : (S.live && S.live.loc && !S.live.loc.stale ? 'Localizar (arrancado fuera de esta página)' : 'desconocido (control de modos desactivado)');
-        return 'parado (robot.launch no está en marcha)';
+        return 'parado';
     }
     function robotSummary() {
         var m = S.mode || {}, a = S.armed;
@@ -2015,12 +2015,14 @@
         if (!m) return;
         S.mode = m;
         var info = m.backend === 'none' ? 'Control de modos desactivado (' + (CFG.sim ? 'simulación' : 'configuración') + ')' :
+            m.backend === 'systemd' ? 'Servicios del robot: ' + (!m.running ? 'SLAM y autonomía parados' : m.mode === 'nav' ? 'SLAM y autonomía en marcha' : 'SLAM en marcha, autonomía parada') :
             m.running ? 'robot.launch mode:=' + m.mode + ' (' + (m.owner || '?') + (m.pid ? ', pid ' + m.pid : '') + ')' : 'robot.launch parado';
         $('mode-info').textContent = info;
         $('mode-info').title = m.message || '';
         var vo = viewOnly(), vw = T(ES.off.view_only, { owner: S.ctl.owner }), nw = T(ES.off.modes_none, { why: CFG.sim ? 'simulación' : 'configuración' });
         document.querySelectorAll('#mode-btns [data-mode]').forEach(function (b) {
             var cur = !!m.running && m.mode === b.dataset.mode;
+            b.hidden = !!m.modes && m.modes.indexOf(b.dataset.mode) < 0;
             b.classList.toggle('on', cur);
             setAvail(b, m.backend !== 'none' && !cur && !vo, m.backend === 'none' ? nw : cur ? ES.off.mode_current : vw);
         });

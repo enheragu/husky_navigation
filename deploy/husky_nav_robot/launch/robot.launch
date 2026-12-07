@@ -1,19 +1,22 @@
 <launch>
-  <!-- husky_navigation on the Husky: ONE bringup with modes, started BY HAND on top of the running husky_manager
-       services (roscore, husky_base = controller + twist_mux + teleop, sensors = Ouster / UM7 / GNSS, localization =
-       ekf_se_odom / ekf_se_map / navsat_transform). It starts none of their nodes: no Ouster driver, no EKF named
-       ekf_se_*, no twist_mux, no move_base (never run husky_manager's old nav.launch with mode:=nav). Run
-       deploy/check_robot.sh first (docs/robot_runbook.md).
+  <!-- husky_navigation on the Husky: ONE bringup with modes, on top of the robot's other services (roscore, husky_base
+       = controller + twist_mux + teleop, sensors = Ouster / UM7 / GNSS, localization = wheel_odom_fix / ekf_se_odom /
+       ekf_se_map / navsat_transform). It starts none of their nodes: no Ouster driver, no wheel odometry, no EKF, no
+       twist_mux. Run by the services of test_utils, started from the web manager or the navigation GUI:
+         slam.service      mode:=localize
+         autonomy.service  mode:=autonomy allow_arm:=true
+       or by hand in a terminal (docs/robot_runbook.md; deploy/check_robot.sh first), never both at once.
 
-       mode:=record    FAST-LIO (/Odometry, respawn) + wheel_odom_fix (/odometry/wheel_fixed) + the proposed EKF as
-                       a second EKF (/ekf_proposed/odometry, no TF) + map_session_logger (one session per run in
-                       sessions_root): on every outing, it grows the lifelong map.
+       mode:=record    FAST-LIO (/Odometry, respawn) + map_session_logger (one session per run in sessions_root): on
+                       every outing, it grows the lifelong map.
        mode:=localize  record + lidar_localization (the only map -> odom, /localization/status, /localization/pose)
                        + the black box (nav_blackbox: light rosbag of the navigation topics split every 5 min into
                        blackbox_root/light, RAM ring of the Ouster packets, one folder per incident in
                        blackbox_root/incidents; blackbox:=false leaves it out; docs/robot_runbook.md "Black box").
-       mode:=nav       localize + nav_bringup (live traversability layer, move_base_flex + TEB, route manager, cmd_gate).
-                       DRY RUN unless armed:=true: the gate publishes /nav/cmd_vel_dryrun, which nothing listens to
+       mode:=autonomy  only nav_bringup (live traversability layer, move_base_flex + TEB, route manager, cmd_gate), next
+                       to a running mode:=localize: it can be stopped and started without losing the localization.
+       mode:=nav       localize + autonomy in one launch.
+                       autonomy / nav: DRY RUN unless armed:=true: the gate publishes /nav/cmd_vel_dryrun, which nothing listens to
                        (shadow:=true: also ignore the joystick, to compare with the operator's driving).
                        armed:=true publishes to armed_topic (/cmd_vel = twist_mux "external", priority 1, today) and
                        needs an autonomy dead-man: deadman_axis:=2 (default: the DS4's L2 trigger held, ds4drv layout
@@ -28,8 +31,8 @@
        roslaunch husky_nav_robot robot.launch mode:=nav                                     (dry run)
        roslaunch husky_nav_robot robot.launch mode:=nav armed:=true max_speed:=0.2           (L2 held = autonomy)
        roslaunch husky_nav_robot robot.launch mode:=nav allow_arm:=true                       (arm from the GUI) -->
-  <arg name="mode" default="record" doc="record | localize | nav"/>
-  <arg name="map_root" default="/media/administrator/data/maps/umh"/>
+  <arg name="mode" default="record" doc="record | localize | autonomy | nav"/>
+  <arg name="map_root" default="/home/administrator/maps/umh"/>
   <arg name="map_version" default="LATEST"/>
   <arg name="sessions_root" default="/media/administrator/data/map_sessions"/>
   <arg name="logger" default="true" doc="map_session_logger (every mode)"/>
@@ -37,11 +40,6 @@
        doc="ouster_raw: /ouster/points deskewed with FAST-LIO (all points + reflectivity, os_sensor frame, like the
             sessions of the current map); fastlio_body: FAST-LIO's own deskewed scan (every 4th point, no reflectivity,
             less CPU)"/>
-  <arg name="ekf_proposed" default="true"
-       doc="second EKF with the proposed ekf_se_odom config (/ekf_proposed/odometry, no TF) for comparison; false
-            once husky_manager's ekf_se_odom runs that config (docs/husky_manager_integration.md)"/>
-  <arg name="wheel_odom_fix" default="true"
-       doc="false once husky_manager starts wheel_odom_fix itself (with its ekf_se_odom switch)"/>
   <arg name="transform_tolerance" default="0.3" doc="lidar_localization map -> odom future-dating (>= 0.3 s for TEB)"/>
   <arg name="max_speed" default="0.2" doc="autonomy speed cap m/s (route manager, TEB, gate; >= 0.79 rejected)"/>
   <arg name="near_speed" default="0.3" doc="speed cap while a live obstacle the static map does not explain (people) is
@@ -71,20 +69,18 @@
   <arg name="live_window_m" default="20.0"/>
 
   <!-- argument checks (a wrong value aborts the launch with the message) -->
-  <arg name="_mode_ok" value="$(eval mode in ('record', 'localize', 'nav') or int('mode must be record, localize or nav'))"/>
+  <arg name="_mode_ok" value="$(eval mode in ('record', 'localize', 'autonomy', 'nav') or int('mode must be record, localize, autonomy or nav'))"/>
+  <arg name="_slam" value="$(eval mode != 'autonomy')"/>
   <arg name="_localize" value="$(eval mode in ('localize', 'nav'))"/>
-  <arg name="_nav" value="$(eval mode == 'nav')"/>
+  <arg name="_nav" value="$(eval mode in ('autonomy', 'nav'))"/>
 
   <!-- odometry: FAST-LIO (respawned; lidar_localization restarts it on divergence) -->
-  <include file="$(find lidar_localization)/launch/fastlio.launch">
+  <include if="$(arg _slam)" file="$(find lidar_localization)/launch/fastlio.launch">
     <arg name="body_cloud" value="$(eval logger and session_scan_source == 'fastlio_body')"/>
   </include>
-  <!-- wheel odometry from the wheel velocities + UM7 yaw, alone or with the proposed EKF next to ekf_se_odom -->
-  <include if="$(eval wheel_odom_fix and ekf_proposed)" file="$(find wheel_odom_fix)/launch/live_compare.launch"/>
-  <include if="$(eval wheel_odom_fix and not ekf_proposed)" file="$(find wheel_odom_fix)/launch/wheel_odom_fix.launch"/>
 
   <!-- one map session per run -->
-  <include if="$(arg logger)" file="$(find map_session_logger)/launch/map_session_logger.launch">
+  <include if="$(eval logger and _slam)" file="$(find map_session_logger)/launch/map_session_logger.launch">
     <arg name="out_root" value="$(arg sessions_root)"/>
     <arg name="scan_source" value="$(arg session_scan_source)"/>
   </include>

@@ -3,7 +3,7 @@ page or the map tiles) and per error reported by a browser: time, client address
 (success, message, code and a few key fields; never the route geometry), duration. Size-capped and rotated
 (<file>, <file>.1 ... .<backups>); the last lines also stay in memory for «Copiar diagnóstico».
 
-  <log_dir>/nav_gui_api.jsonl      (robot default /media/administrator/data/nav_gui_logs; simulation: its out dir)
+  <log_dir>/nav_gui_api.jsonl      (robot default /home/administrator/nav_ws/logs; simulation: its out dir)
 """
 import collections
 import json

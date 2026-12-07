@@ -69,7 +69,7 @@ class RouteManager(object):
         gp = rospy.get_param
         self.map_frame = gp("~map_frame", "map")
         self.base_frame = gp("~base_frame", "base_link")
-        self.map_root = os.path.expanduser(gp("~map_root", "/media/administrator/data/maps/umh"))
+        self.map_root = os.path.expanduser(gp("~map_root", "/home/administrator/maps/umh"))
         self.version = resolve_version(self.map_root, gp("~map_version", "LATEST"))
         gpath = gp("~graph", "") or os.path.join(self.map_root, self.version, "products", "path_graph",
                                                   "path_graph.yaml")

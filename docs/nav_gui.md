@@ -65,7 +65,7 @@ messages come at ~200 Hz. The gate counts the dead-man as held only if the last 
 stamp within `deadman_timeout_s` 0.5 s: 8x the measured worst gap) and shows it pressed. Releasing L2 is itself a
 message: the stop comes within one control cycle (50 ms gate + the next joy message), not after 0.5 s; the timeout only
 covers a silent or lost controller. The robot's joy_node autorepeat must stay on (20 Hz measured, set by
-husky_control's teleop config; [husky_manager_integration.md](husky_manager_integration.md) item 7 asks to keep
+husky_control's teleop config; [husky_manager_integration.md](husky_manager_integration.md), «Joystick», asks to keep
 `autorepeat_rate` explicit there).
 
 **Known limit, to measure in the runbook test**: joy_node autorepeat republishes the *last* state of the input device.
@@ -73,7 +73,7 @@ If the controller vanishes but ds4drv keeps the virtual device and its last stat
 yet declared dead), /joy keeps saying "L2 held" until ds4drv notices (it then removes the device or resets it to
 neutral, and the stop comes 0.5 s or one message later). How long that takes on the robot (switch the controller off,
 walk out of range) is measured in the runbook test with the wheels in the air before any armed run; if it exceeds
-~1 s, shorten the Bluetooth link supervision timeout of the pad (proposal in husky_manager_integration.md item 7).
+~1 s, shorten the Bluetooth link supervision timeout of the pad (husky_manager_integration.md, «Joystick»).
 
 ## The page
 
@@ -426,7 +426,7 @@ Every `/api/*` command (POST / DELETE; not the state polls, the page or the tile
 size), `response` (`success`, `message`, `code`, `point`, `detail`, lengths, snapped points, robot check, notes; never
 the geometry), `status`, `ms`. Rotated at 2 MB (`.1` to `.3`). Browser errors (`window.onerror`, unhandled rejections,
 failed requests) are POSTed to `/api/client_log` and logged the same way (a line in the event log at most every 10 s).
-`log_dir`: robot default `/media/administrator/data/nav_gui_logs` (launch arg `log_dir`), simulation `<out dir>`
+`log_dir`: robot default `/home/administrator/nav_ws/logs` (launch arg `log_dir`), simulation `<out dir>`
 (`sim_run.sh`), demo `--log-dir` (default `nav_gui_logs` next to the routes folder).
 
 «Copiar diagnóstico» («Depuración») copies (or offers to download, for example on plain-http phones) the state
@@ -537,43 +537,44 @@ connected): `full` (on every (re)connection), `live` (with the card; at most 2 H
 `hb` (1 s heartbeat for the page's stale watchdog), `lastgo` (the last route sent, for «Reintentar» in any browser),
 `sync` {what: pois \| routes \| refs} (reload that list).
 
-**Modes and arming.** The GUI starts and stops `robot.launch` itself by default (`mode_control:=process`, no sudo: its
-own child in a new session, log `<mode_log_dir>/robot_launch_<mode>_<time>.log`; stop = SIGINT to its process group so
+**Modes and arming.** On the robot (`nav_gui.service`, `mode_control:=systemd`) the GUI uses the services of the web
+manager: «Localizar» = `slam`, «Navegar» = `slam` + `autonomy`, «Parar todo» stops both; going back from «Navegar» to
+«Localizar» stops only the autonomy, so the robot stays localized. «Grabar mapa» is not offered: the SLAM always records
+its map session. It needs husky_manager's sudo rules. Started by hand, the GUI runs `robot.launch` itself
+(`mode_control:=process`, the default; no sudo: its own child in a new session, log `<mode_log_dir>/robot_launch_<mode>_<time>.log`; stop = SIGINT to its process group so
 the map session closes cleanly, then SIGTERM / SIGKILL after 25 s). A robot.launch started in a terminal is detected
-(from /proc) and shown, and can be stopped if it runs as the same user. `mode:=nav` from the GUI gets
-`allow_arm:=true` (launch arg `nav_args`) but never `armed:=true`: it starts disarmed (dry run,
+(from /proc) and shown, and can be stopped if it runs as the same user. `none` disables mode control. In every case
+the autonomy gets `allow_arm:=true` (the unit, or the launch arg `nav_args`) but never `armed:=true`: it starts disarmed (dry run,
 `/nav/cmd_vel_dryrun`), and «Armar» switches the gate's output at run time, refused unless a dead-man is configured,
-the STOP is released and no route is being driven. `mode_control:=systemd` uses the units `husky_nav_<mode>.service`
-of the husky_manager proposal ([husky_manager_integration.md](husky_manager_integration.md) item 6); `none` disables
-mode control.
+the STOP is released and no route is being driven.
 
 ## Run it
 
-**Robot** (after `deploy/push_to_robot.sh` + `install_robot.sh`; any terminal with the overlay sourced):
+**Robot**: `nav_gui.service` starts it at boot; `http://<robot>:5053/` (Husky5G or the lab network), or the «Navigation
+GUI» button of the web manager. By hand, with the service stopped:
 
 ```bash
-roslaunch nav_gui nav_gui.launch          # http://<robot>:5053/ (Husky5G or the lab network)
+husky_nav_setup && roslaunch nav_gui nav_gui.launch
 ```
 
 | launch arg | default | |
 |---|---|---|
 | `flask_host`, `flask_port` | `::`, 5053 | dual stack (IPv4 + IPv6) |
-| `map_root`, `map_version` | `/media/administrator/data/maps/umh`, `LATEST` | the map shown and snapped to |
-| `routes_dir` | `/media/administrator/data/nav_routes` | saved routes |
+| `map_root`, `map_version` | `/home/administrator/maps/umh`, `LATEST` | the map shown and snapped to |
+| `routes_dir` | `/home/administrator/nav_routes` | saved routes |
 | `annotations_dir` | `""` = `<map_root>/annotations` | marked points and guide routes |
-| `log_dir` | `/media/administrator/data/nav_gui_logs` | API log, incidents |
+| `log_dir` | `/home/administrator/nav_ws/logs` | API log, incidents |
 | `snap_max_m` | 100.0 | farthest adjusted destination |
 | `mode_control` | `process` | `process` \| `systemd` \| `none` |
-| `mode_log_dir` | `/media/administrator/data/nav_ws/logs` | robot.launch logs (`process`) |
+| `mode_log_dir` | `/home/administrator/nav_ws/logs` | robot.launch logs (`process`) |
 | `nav_args` | `allow_arm:=true` | extra robot.launch args for `mode:=nav` |
 | `osm_online` | `true` | offer the online OSM background |
 | `deadman_label` | `L2` | the dead-man's name in the texts |
 | `sim` | `false` | simulation tools |
 
 The node respawns and runs with `OMP_NUM_THREADS=1`. It needs nothing else running (it shows what is there and can
-start robot.launch). Until the husky_manager proposal (a `nav_gui.service` and a link in the web manager) is applied,
-start it by hand in a `tmux` or `screen` (it must outlive the ssh session); robot.launch started from the GUI is in its
-own session and survives a GUI restart.
+start the SLAM and the autonomy). By hand, start it in a `tmux` or `screen` (it must outlive the ssh session); a
+robot.launch it starts is in its own session and survives a GUI restart.
 
 **Network access.** The GUI listens dual-stack, so besides the WiFi or LAN IP it is reachable over the Husarnet VPN by
 host name (IPv6 only, names in `/etc/hosts`). No authentication (same as the cameras GUI): only expose it on private

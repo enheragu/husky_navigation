@@ -1,12 +1,14 @@
-"""Start / stop of the robot stack (robot.launch mode:=record | localize | nav) from the GUI (ROS-free; Python 3.8+).
+"""Start / stop of the robot stack (robot.launch) from the GUI (ROS-free; Python 3.8+).
 
 Back ends (~mode_control):
-  process  (default, no sudo): the GUI starts `roslaunch husky_nav_robot robot.launch mode:=<m> <args>` itself, in
+  systemd  (the robot's nav_gui.service): the units slam (mode:=localize) and autonomy (mode:=autonomy, on top of it),
+           the same ones as in the web manager, with `sudo -n systemctl restart|stop <unit>.service` (husky_manager's
+           sudoers rules) and their state from `systemctl is-active`. Modes: localize = slam, nav = slam + autonomy;
+           going from nav to localize stops only the autonomy, so the localization is kept.
+  process  (default, no sudo; modes record | localize | nav): the GUI starts `roslaunch husky_nav_robot robot.launch mode:=<m> <args>` itself, in
            its own session (setsid), log in log_dir; stop = SIGINT to its process group (map_session_logger closes its
            session cleanly), SIGTERM / SIGKILL after a timeout. A robot.launch started elsewhere (a terminal, an
            earlier GUI) is found in /proc and shown; the GUI stops it only if it runs as the same user.
-  systemd  (proposal, docs/husky_manager_integration.md): `sudo -n systemctl start|stop husky_nav_<mode>.service`,
-           state from `systemctl is-active`; needs the units and the sudoers lines.
   none     display only (simulation, bag replays).
 The GUI never adds `armed:=true`: arming is the velocity gate's run-time switch (allow_arm), not a launch argument.
 """
@@ -16,6 +18,8 @@ import subprocess
 import time
 
 MODES = ("record", "localize", "nav")
+UNIT_MODES = ("localize", "nav")          # systemd: the SLAM always records its map session
+SLAM, AUTONOMY = "slam.service", "autonomy.service"
 
 
 def parse_launch(cmdline):
@@ -52,13 +56,13 @@ def find_robot_launch(proc="/proc"):
 
 class ModeControl(object):
     def __init__(self, backend="process", launch=("roslaunch", "husky_nav_robot", "robot.launch"), log_dir=None,
-                 mode_args=None, units=None, stop_timeout_s=25.0, proc="/proc"):
+                 mode_args=None, stop_timeout_s=25.0, proc="/proc", run=subprocess.run):
         if backend not in ("process", "systemd", "none"):
             raise ValueError("mode control backend must be process, systemd or none")
         self.backend, self.launch, self.log_dir = backend, list(launch), log_dir
         self.mode_args = dict(mode_args or {})        # mode -> extra arguments, e.g. {"nav": "allow_arm:=true"}
-        self.units = dict(units or {m: "husky_nav_%s.service" % m for m in MODES})
-        self.stop_timeout_s, self.proc = stop_timeout_s, proc
+        self.stop_timeout_s, self.proc, self.run = stop_timeout_s, proc, run
+        self.modes = UNIT_MODES if backend == "systemd" else MODES
         self.child = None                             # subprocess.Popen started by this GUI
         self.started = None
         self.last_msg = ""
@@ -66,13 +70,13 @@ class ModeControl(object):
     # ------------------------------------------------------------------ state
     def status(self):
         st = {"backend": self.backend, "running": False, "mode": None, "pid": None, "owner": None, "args": {},
-              "message": self.last_msg, "modes": list(MODES)}
+              "message": self.last_msg, "modes": list(self.modes)}
         if self.backend == "none":
             return st
         if self.backend == "systemd":
-            for m, u in self.units.items():
-                if self._systemctl("is-active", u)[0]:
-                    st.update(running=True, mode=m, owner="systemd")
+            slam, autonomy = self._active()
+            if slam or autonomy:
+                st.update(running=True, mode="nav" if autonomy else "localize", owner="systemd")
             return st
         if self.child is not None and self.child.poll() is not None:
             self.last_msg = "robot.launch terminó (código %s)" % self.child.returncode
@@ -89,17 +93,17 @@ class ModeControl(object):
 
     # ------------------------------------------------------------------ actions
     def start(self, mode, extra=""):
-        if mode not in MODES:
+        if mode not in self.modes:
             return False, "modo desconocido: %s" % mode
         if self.backend == "none":
             return False, "control de modos desactivado en este backend"
         if self.backend == "systemd":
-            for m, u in self.units.items():
-                if m != mode:
-                    self._systemctl("stop", u, sudo=True)
-            ok, out = self._systemctl("restart", self.units[mode], sudo=True)
-            self.last_msg = "systemd %s: %s" % (self.units[mode], "ok" if ok else out)
-            return ok, self.last_msg
+            slam, autonomy = self._active()
+            if mode == "nav":                             # autonomy.service starts slam.service if it is not running
+                todo = [] if slam and autonomy else [("restart", AUTONOMY)]
+            else:
+                todo = ([("stop", AUTONOMY)] if autonomy else []) + ([] if slam else [("restart", SLAM)])
+            return self._apply(todo)
         cur = self.status()
         if cur["running"]:
             if cur["mode"] == mode:
@@ -133,10 +137,7 @@ class ModeControl(object):
         if self.backend == "none":
             return False, "control de modos desactivado en este backend"
         if self.backend == "systemd":
-            res = [self._systemctl("stop", u, sudo=True) for u in self.units.values()]
-            ok = all(r[0] for r in res)
-            self.last_msg = "systemd stop: %s" % ("ok" if ok else "; ".join(r[1] for r in res if not r[0]))
-            return ok, self.last_msg
+            return self._apply([("stop", AUTONOMY), ("stop", SLAM)])
         found = find_robot_launch(self.proc)
         if not found:
             self.child = None
@@ -177,10 +178,25 @@ class ModeControl(object):
                 time.sleep(0.2)
         return "pid %d no se para" % pid
 
-    def _systemctl(self, action, unit, sudo=False):
-        cmd = (["sudo", "-n"] if sudo else []) + ["systemctl", action, unit]
+    def _active(self):
+        """(slam, autonomy): are the units active (or starting)?"""
+        out = self._systemctl("is-active", SLAM, AUTONOMY)[1].split()
+        return tuple(s in ("active", "activating") for s in out) if len(out) == 2 else (False, False)
+
+    def _apply(self, todo):
+        """Run the (action, unit) list in order, up to the first failure."""
+        for action, unit in todo:
+            ok, out = self._systemctl(action, unit, sudo=True)
+            if not ok:
+                self.last_msg = "%s %s: %s" % (action, unit, out or "error")
+                return False, self.last_msg
+        self.last_msg = ", ".join("%s %s" % t for t in todo) or "ya estaba en marcha"
+        return True, self.last_msg
+
+    def _systemctl(self, action, *units, sudo=False):
+        cmd = (["sudo", "-n"] if sudo else []) + ["systemctl", action] + list(units)
         try:
-            r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60,
+            r = self.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60,
                                universal_newlines=True)
         except (OSError, subprocess.TimeoutExpired) as e:
             return False, str(e)

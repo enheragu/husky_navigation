@@ -148,7 +148,7 @@ reaction to each status is in [nav_bringup.md](nav_bringup.md) (route manager).
 On the robot, `robot.launch mode:=localize` is the normal way ([deployment.md](deployment.md)); it sets
 `transform_tolerance` to 0.3 s. The layer alone, and a forced relocalization:
 ```bash
-roslaunch lidar_localization bringup.launch map_root:=/media/administrator/data/maps/umh   # FAST-LIO + wheel_odom_fix + node
+roslaunch lidar_localization bringup.launch map_root:=/home/administrator/maps/umh   # FAST-LIO + wheel_odom_fix + node
 rosservice call /localization/relocalize
 ```
 The node needs the robot's EKF publishing `odom -> base_link` and must be the only `map -> odom` publisher. Only one
@@ -290,11 +290,9 @@ Python wheels). This package needs on the robot:
 
 **husky_manager.** On the robot nothing else publishes `map -> odom` (`ekf_se_map` runs with `world_frame: odom` and
 its TF remapped to `/tf_redundant`; checked in the 2026-11-30 bags), so the node runs next to the robot's localization
-unchanged. Two proposals in [husky_manager_integration.md](husky_manager_integration.md) (items 3 and 4) make this
-explicit and improve the bridge after a FAST-LIO failure: `ekf_se_map` with `publish_tf: false` (two `map -> odom`
-publishers make TF jump between them), and `ekf_se_odom` on `/odometry/wheel_fixed`. The second matters here because
-after a FAST-LIO failure the map pose is carried by the EKF's `odom -> base_link` until the relocalization: the
-current dead reckoning drifts ~30 % of the distance, the proposed one ~3 % ([wheel_odom_fix.md](wheel_odom_fix.md)).
+unchanged. After a FAST-LIO failure the map pose is carried by the EKF's `odom -> base_link` until the relocalization,
+so its drift matters here: ~3 % of the distance with `ekf_se_odom` on `/odometry/wheel_fixed`, ~30 % with the
+controller's odometry ([wheel_odom_fix.md](wheel_odom_fix.md)).
 
 ## Open issues
 

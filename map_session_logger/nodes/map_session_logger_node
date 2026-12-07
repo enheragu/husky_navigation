@@ -60,7 +60,12 @@ class LoggerNode(object):
         # FAST-LIO extrinsic: sensor pose in the body frame (extrinsic_T/R of the FAST-LIO config)
         self.T_body_sensor = tq_matrix(gp("~T_body_sensor", [-0.006253, 0.011775, -0.007645, 0, 0, 0, 1]))
         extr = self._extrinsics(base, gnss_frame, gp("~T_base_scan", None), gp("~gnss_antenna_in_base", None))
-        os.makedirs(self.out_root, exist_ok=True)
+        self.disabled = False
+        try:
+            os.makedirs(self.out_root, exist_ok=True)
+        except OSError as e:               # data disk not mounted: no session, the rest of the SLAM goes on
+            rospy.logerr("map_session_logger: cannot create %s (%s): no map session in this run", self.out_root, e)
+            self.disabled = True
         meta = {"robot": gp("~robot", "husky_a200"),
                 "source": {"kind": "live", "node": rospy.get_name(), "scan_source": self.source,
                            "odom_topic": gp("~odom_topic", "/Odometry"), "odom_time_offset_s": self.time_offset,
@@ -84,7 +89,6 @@ class LoggerNode(object):
         self.R_scan_imu = None
         self.imu_frame_param = gp("~imu_frame_rotation", None)
         self.last_stamp = None
-        self.disabled = False
         rospy.Subscriber(meta["source"]["odom_topic"], Odometry, self.on_odom, queue_size=50)
         topic = {"fastlio_body": gp("~cloud_body_topic", "/cloud_registered_body"),
                  "fastlio_world": gp("~cloud_world_topic", "/cloud_registered"),

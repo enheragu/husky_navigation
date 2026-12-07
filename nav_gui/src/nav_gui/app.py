@@ -629,7 +629,7 @@ def create_app(backend, routes_dir, title="Navegaci√≥n", subtitle="Husky A200 ‚Ä
             return ok(backend.mode_status())
         b = body()
         if b.get("action") == "stop":
-            return command("mode", backend.mode_stop, "Parar robot.launch")
+            return command("mode", backend.mode_stop, "Parar todo")
         return command("mode", backend.mode_start, "Arrancar mode:=%s" % b.get("mode"), b.get("mode"))
 
     @app.route("/api/routes", methods=["GET", "POST"])

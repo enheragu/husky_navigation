@@ -69,7 +69,7 @@ class BlackBox(object):
         self.inc_max = float(gp("~incidents_max_gb", 30.0)) * 1e9
         self.light_max = float(gp("~light_max_gb", 15.0)) * 1e9
         self.min_free = float(gp("~min_free_gb", 15.0))
-        self.gui_log = gp("~gui_api_log", "/media/administrator/data/nav_gui_logs/nav_gui_api.jsonl")
+        self.gui_log = gp("~gui_api_log", "/home/administrator/nav_ws/logs/nav_gui_api.jsonl")
         tp = dict(C.TRIGGER_DEFAULTS)
         tp.update(gp("~triggers", {}) or {})
         self.trig = C.Triggers(tp)

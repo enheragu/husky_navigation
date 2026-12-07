@@ -119,7 +119,7 @@ most of these ([deployment.md](deployment.md)).
 
 | argument | default | |
 |---|---|---|
-| `map_root`, `map_version` | `/media/administrator/data/maps/umh`, `LATEST` | the map version of the route manager |
+| `map_root`, `map_version` | `/home/administrator/maps/umh`, `LATEST` | the map version of the route manager |
 | `cmd_vel_out` | `/cmd_vel` | the gate's output when armed (twist_mux "external", priority 1; proposal `/nav/cmd_vel`) |
 | `armed`, `cmd_vel_dryrun` | `true`, `/nav/cmd_vel_dryrun` | `armed:=false`: the gate publishes to the dry-run topic, which nothing listens to (robot.launch: `false`) |
 | `allow_arm`, `no_deadman` | `false`, `false` | arming at run time (`/nav/cmd_gate/set_armed`); run-time arming without a dead-man |
