@@ -393,9 +393,9 @@ its two sides. A door narrower than the robot + 0.2 m (0.87 m; `~robot_width_m` 
 popup and the list («Puerta de 0.72 m: más estrecha que el robot (0.67 m) + 0.2 m. ¿Has marcado bien los lados? …»).
 
 **On the map**: small SVG icons per kind (automatic door = sliding panels, manual door = hinged leaf, entrance = arrow
-into a doorway, lab = house, point = pin, obstacle = red), name on hover. The lab and entrances are
-always shown, obstacles from zoom 17, doors, narrow zones, generic points and OSM entrances from zoom 18; below zoom 19
-points closer than 30 px are grouped in a dashed numbered box (tap: zoom in). Popup buttons: «Ir aquí», «Editar»,
+into a doorway, lab = house, point = pin, obstacle = red), name on hover. Marked points are shown at
+every zoom; below zoom 19 those closer than 30 px are grouped in a dashed numbered box (tap: zoom in to its points). The
+lab is never grouped. OSM entrances are shown from zoom 18. Popup buttons: «Ir aquí», «Editar»,
 «Borrar» (in «Operación» «Borrar» only for obstacles); the list in the folded section offers «Ir», «Editar» and «🗑»
 in both views.
 

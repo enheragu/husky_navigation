@@ -32,7 +32,7 @@ window.NAV_ES = {
         view_switch: 'Operación: lo justo para llevar y ver el robot. Avanzado: además capas de análisis, modos de robot.launch, detalles, depuración y gestión de rutas y puntos (para desarrollo).',
         lay_base: 'Fondo del mapa: uno solo. Mapa del robot (lo que ha mapeado), foto aérea (PNOA, IGN), OSM o ninguno.',
         lay_paths: 'Caminos del robot: por dónde ha pasado (verde) y los deducidos del mapa (ámbar). Quitarlos solo limpia el mapa: las rutas siguen yendo por ellos.',
-        lay_points: 'Puntos marcados (laboratorio, entradas, puertas, obstáculos…): se ven a partir de un zoom razonable.',
+        lay_points: 'Puntos marcados (laboratorio, entradas, puertas, obstáculos…). De lejos, los que están juntos se agrupan en un número: tócalo para acercarte.',
         lay_adv: 'Capas de análisis (solo en Avanzado).',
         live_strip: 'La ruta en marcha mientras preparas otra cosa: su estado y «Pausa» siempre a mano.',
         stale: 'No llegan datos del robot desde hace N segundos (WiFi o la GUI del robot): lo que ves en gris puede no ser lo actual. El STOP de la página puede no llegar: para el robot con el mando (soltar L2) o la seta.',

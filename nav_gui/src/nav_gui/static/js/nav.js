@@ -259,8 +259,9 @@
         var k = p.kind === 'puerta' ? (p.door === 'manual' ? 'manual' : 'auto') : p.kind;
         return '<svg viewBox="0 0 24 24" aria-hidden="true">' + (SVG[k] || SVG.punto) + '</svg>';
     }
-    // the group (layer filter in «Capas» → Avanzado) a marked point belongs to, and the zoom it shows from
-    var POI_GROUPS = [['lab', 0], ['entrada', 0], ['puerta', 18], ['obstaculo', 17], ['estrecho', 18], ['punto', 18], ['osm', 18]];
+    // the group (layer filter in «Capas» → Avanzado) a marked point belongs to, and the zoom it shows from: what people
+    // marked never disappears when zooming out (it is grouped, renderMarks); only the OSM entrances do
+    var POI_GROUPS = [['lab', 0], ['entrada', 0], ['puerta', 0], ['obstaculo', 0], ['estrecho', 0], ['punto', 0], ['osm', 18]];
     function poiGroup(p) {
         if (p.kind === 'home') return 'lab';
         return ['entrada', 'puerta', 'obstaculo', 'estrecho'].indexOf(p.kind) >= 0 ? p.kind : 'punto';
@@ -684,8 +685,8 @@
                   (p.warn ? ' warn' : '') + (p.placed && p.placed !== 'same' ? ' reproj' : '');
         return L.divIcon({ className: cls, iconSize: [26, 26], iconAnchor: [13, 13], html: kindSvg(p) });
     }
-    // Marked points by kind: each kind is an overlay (layer control); doors / generic points / OSM entrances only from
-    // z18; points closer than 30 px on screen are grouped in a numbered bubble (tap: zoom in there)
+    // Marked points by kind: each kind is an overlay (layer control); points closer than 30 px on screen are grouped in a
+    // numbered bubble (tap: zoom in there), except the lab, always on its own; OSM entrances only from z18
     function renderMarks() {
         if (!L_.poiG || !map) return;
         var z = map.getZoom(), items = [];
@@ -699,8 +700,9 @@
         var groups = [];
         items.forEach(function (it) {
             it.px = map.latLngToLayerPoint(it.ll);
-            var hit = z < 19 ? groups.filter(function (g) { return g.px.distanceTo(it.px) < 30; })[0] : null;
-            if (hit) hit.items.push(it); else groups.push({ px: it.px, items: [it] });
+            var alone = z >= 19 || it.g === 'lab';
+            var hit = alone ? null : groups.filter(function (g) { return !g.alone && g.px.distanceTo(it.px) < 30; })[0];
+            if (hit) hit.items.push(it); else groups.push({ px: it.px, items: [it], alone: alone });
         });
         groups.forEach(function (g) {
             if (g.items.length > 1) {
@@ -710,7 +712,7 @@
                 var names = g.items.map(function (it) { return it.p ? it.p.name : (it.f.properties.name || 'Entrada (OSM)'); });
                 L.marker(c, { pane: 'marks', icon: L.divIcon({ className: 'poi-cluster', iconSize: [28, 28], iconAnchor: [14, 14], html: String(g.items.length) }) })
                     .bindTooltip(names.slice(0, 6).join(' · ') + (names.length > 6 ? ' …' : ''), { direction: 'top', offset: [0, -12] })
-                    .on('click', function () { map.setView(c, Math.min(z + 2, 21)); })
+                    .on('click', function () { fitView(L.latLngBounds(g.items.map(function (it) { return it.ll; })), 20); })
                     .addTo(L_.poiG[g.items[0].g]);
                 return;
             }
@@ -729,7 +731,7 @@
             if (p.kind === 'estrecho') L.circle(it.ll, { pane: 'marks', radius: p.radius_m || 5, color: '#d29922', weight: 2, dashArray: '6 5', fillOpacity: 0.06, interactive: false }).addTo(L_.poiG[it.g]);
             if (p.kind === 'puerta' && p.ends) L.polyline(p.ends, { pane: 'marks', color: p.warn ? '#f0883e' : '#39c5cf', weight: 5, opacity: 0.9, dashArray: p.glass ? '6 4' : null, interactive: false }).addTo(L_.poiG.puerta);
             if (p.kind === 'obstaculo') L.circle(it.ll, { pane: 'marks', radius: 1.5, color: '#f85149', weight: 2, dashArray: '3 4', fillOpacity: 0.12, interactive: false }).addTo(L_.poiG.obstaculo);
-            L.marker(it.ll, { pane: 'marks', icon: poiIcon(p) }).bindTooltip(p.name, { direction: 'top', offset: [0, -12] })
+            L.marker(it.ll, { pane: 'marks', icon: poiIcon(p), zIndexOffset: it.g === 'lab' ? 1000 : 0 }).bindTooltip(p.name, { direction: 'top', offset: [0, -12] })
                 .bindPopup(function () { return poiPopup(p); }).addTo(L_.poiG[it.g]);
         });
     }

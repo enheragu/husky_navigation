@@ -10,7 +10,7 @@ Versioning note: semantic versioning. Minor releases mark visible feature jumps;
 - Feature: the map's absolute position comes from the building outlines of the aerial LiDAR (about 1 m); the orthophoto alone was not enough on this campus.
 - Feature: new fixed objects, such as a fence, enter the map with the second day that sees them; before, one older run that had seen the gap was enough to erase them.
 - Feature: replay on the PC that loses no LiDAR scans however busy the machine is, and a check that rejects an odometry with gaps or jumps before it goes into a map.
-- Feature: the GUI can hide the robot's paths and draws the detour in progress. «Volver al lab» always goes to the lab; the handover point kind is removed.
+- Feature: the GUI can hide the robot's paths and draws the detour in progress. Marked points stay visible when zooming out, grouped in a number when they are close together. «Volver al lab» always goes to the lab; the handover point kind is removed.
 - Bugfix: paths of the graph go around bins and trees instead of over them, optional check against false steps on ramps and uneven ground.
 - Bugfix: out-and-back routes no longer skip the far waypoint, a route ends only when the robot is really at the goal, detours are checked again while driving, the robot waits at every pass through a door, fewer false blockages next to mapped obstacles.
 - Bugfix: GUI line between map tiles at half zooms, negative speed when reversing, nav_gui listed twice in the CPU table, FAST-LIO shown at 0 Hz in the simulation.

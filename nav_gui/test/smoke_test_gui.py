@@ -727,9 +727,24 @@ class Demo(unittest.TestCase):
             shot(c, "v3_door_glass_narrow")
             c.evaluate("NAV.map.setView([%f, %f], 17); 0" % tuple(MID))
             c.sleep(1.5)
-            self.assertEqual(c.evaluate("document.querySelectorAll('.poi-icon.kind-puerta').length"), 0)   # z < 18
-            self.assertGreaterEqual(c.evaluate("document.querySelectorAll('.poi-icon.kind-home, .poi-cluster')"
-                                               ".length"), 1)                       # the lab: always
+            self.assertEqual(c.evaluate("document.querySelectorAll('.poi-icon.kind-puerta').length"), 1)   # zoomed out too
+            # a second door 5 m away: one group when zoomed out, two doors from z19, and the group again on the way out
+            near = api(b, "/api/pois", {"name": "Puerta contigua", "kind": "puerta", "lat": MID[0] + 0.000045,
+                                        "lon": MID[1], "width_m": 1.5})
+            marks = ("[document.querySelectorAll('.poi-icon.kind-puerta').length, "
+                     "document.querySelectorAll('.poi-cluster').length, document.querySelectorAll('.poi-icon.kind-home').length]")
+            c.evaluate("NAV.map.setView([%f, %f], 18.5); 0" % tuple(MID))
+            c.sleep(1.5)
+            self.assertEqual(c.evaluate(marks)[:2], [0, 1])
+            for z, want in ((19.5, [2, 0]), (17.5, [0, 1]), (16, [0, 1]), (14.5, [0, 1])):
+                c.evaluate("NAV.map.setZoom(%s); 0" % z)
+                c.sleep(1.2)
+                self.assertEqual(c.evaluate(marks)[:2], want, z)
+            self.assertEqual(c.evaluate(marks)[2], 1)                                              # the lab: on its own
+            c.evaluate("document.querySelector('.poi-cluster').click(); 0")                        # tap: to its points
+            c.sleep(1.5)
+            self.assertEqual(c.evaluate(marks)[:2], [2, 0])
+            api(b, "/api/pois/" + near["poi"]["id"], method="DELETE")
             c.evaluate("NAV.editPoi(%s); 0" % json.dumps(door["poi"]["id"]))
             c.sleep(1.0)
             self.assertFalse(c.evaluate("document.getElementById('poi-warn').hidden"))
