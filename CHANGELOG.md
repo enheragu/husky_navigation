@@ -9,13 +9,22 @@ Versioning note: semantic versioning. Minor releases mark visible feature jumps;
 
 - Feature: the map's absolute position comes from the building outlines of the aerial LiDAR (about 1 m); the orthophoto alone was not enough on this campus.
 - Feature: new fixed objects, such as a fence, enter the map with the second day that sees them; before, one older run that had seen the gap was enough to erase them.
+- Feature: map products are built by default with the options of the current map (close-range surface and step checks, covered areas, objects on driven paths as semi-static, conflicts report); `--products-config` is no longer needed for that.
+- Feature: the black box also records the controller's local trajectory (TEB), at 2 Hz.
 - Feature: replay on the PC that loses no LiDAR scans however busy the machine is, and a check that rejects an odometry with gaps or jumps before it goes into a map.
 - Feature: the GUI can hide the robot's paths and draws the detour in progress. Marked points stay visible when zooming out, grouped in a number when they are close together. «Volver al lab» always goes to the lab; the handover point kind is removed.
 - Feature: the SLAM and the autonomy run as services of the robot, started from the web manager or from the GUI; the autonomy can be stopped and started without losing the localization (new mode `autonomy` of `robot.launch`).
 - Breaking: on the robot the code is a git clone in `~/eeha/husky_navigation`, built in `~/nav_ws`, and the maps are in `~/maps/umh`; the data disk only holds what is recorded, and everything works without it. `wheel_odom_fix` goes in the robot's base workspace, started by husky_manager; `robot.launch` no longer starts it.
 - Bugfix: the black box's continuous recording could not start on the robot.
 - Bugfix: paths of the graph go around bins and trees instead of over them, optional check against false steps on ramps and uneven ground.
+- Bugfix: the driven path network no longer breaks where the robot crossed a wide area away from the graph's centerline, so routes over driven paths reach every driven area, plazas included.
+- Bugfix: flat paving beside the paths no longer shows false slopes or rough ground where the map has few ground points (a route across campus could stop halfway on them); the ground seen at close range corrects them.
 - Bugfix: out-and-back routes no longer skip the far waypoint, a route ends only when the robot is really at the goal, detours are checked again while driving, the robot waits at every pass through a door, fewer false blockages next to mapped obstacles.
+- Bugfix: the session recorder on the robot keeps every keyframe when FAST-LIO runs late; before, it lost most of them (68 of 179, gaps of 11 m). Lost scans are counted in its status.
+- Bugfix: map sessions made from SLAM bags take the FAST-LIO poses at their own time; before, a 35 ms shift blurred the map by about 3.5 cm at 1 m/s and up to 1 degree in turns.
+- Bugfix: routes avoid passages narrower than about 0.9 m, also those the robot has driven, unless there is no reasonable way round.
+- Bugfix: routes keep 0.6-0.7 m from bins, trees and other fixed objects where there is room; before, they could pass at 0.45 m.
+- Bugfix: resuming after a pause or a detour no longer skips the next waypoint of an out-and-back route or of a sharp turn (over 100°), and a detour that runs back along the route no longer makes the robot drive the same loop again.
 - Bugfix: GUI line between map tiles at half zooms, negative speed when reversing, nav_gui listed twice in the CPU table, FAST-LIO shown at 0 Hz in the simulation.
 
 ## [0.1.0](https://github.com/enheragu/husky_navigation/tree/v0.1.0) - 2026-12-04
