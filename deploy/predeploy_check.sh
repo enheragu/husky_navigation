@@ -168,9 +168,12 @@ loc = d.get("localization_status_frac") or {}
 ev = d.get("route_manager_events") or {}
 wb = d.get("would_block") or {}
 plans = d.get("plans") or {}
+follow = (d.get("commands") or {}).get("following_frac") or 0.0
 checks = [
     ("localization OK >= 50 % of the time", (loc.get("OK") or 0.0) >= 0.5, loc),
-    ("route manager planned and drove (events)", sum(ev.values()) > 0, ev),
+    # a clean run (following the route, never blocked) has no events: FOLLOWING counts as driving
+    ("route manager followed the route >= 50 % of the time or reported why not (events)",
+     follow >= 0.5 or sum(ev.values()) > 0, dict(ev, following_frac=follow)),
     ("route plans requested and planned", (plans.get("ok") or 0) >= 1, {k: plans.get(k) for k in ("n", "ok", "failures")}),
     ("would-block (core) <= 10 % of the moving updates", wb.get("moving", 0) > 0 and wb.get("block_core", 0) <= 0.10 * wb["moving"],
      {k: wb.get(k) for k in ("moving", "block_core")}),
