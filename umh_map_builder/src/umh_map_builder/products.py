@@ -50,7 +50,7 @@ PRODUCT_DEFAULTS = {
     "semistatic_margin_m": 0.0,    # free evidence = session footprints (shrunk by this) where the robot body was
     "cover": {},            # overrides of covered.COVER_DEFAULTS (enable: true -> cover layer, edge classes, zones)
     "zones": {},            # overrides of covered.ZONE_DEFAULTS (fine-map zones, written with the cover layer)
-    "conflicts": {"enable": False, "halfwidth_m": 0.335},   # report driven edges with lethal cells in their swept path
+    "conflicts": {"enable": True, "halfwidth_m": 0.335},   # report driven edges with lethal cells in their swept path
 }
 SURFACE_LAYERS = {   # elevation layers of versions whose sessions carry the close-range surface stream
     "n_close": ("uint16", "obs", "close-range (2.5-6 m) observations of the cell (scans)"),

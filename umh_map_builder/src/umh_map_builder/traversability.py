@@ -21,13 +21,20 @@ TRAV_DEFAULTS = {
     # where it covers the cell and most of its 5x5 window and has none there, the local slope removed: the 0.2 m voxels
     # layer the ground by +-5-8 cm, and a ramp near slope_max_deg rises > step2_max_m across the window's diagonal
     # (false steps on and beside driven paths). It never adds one: people are not removed from it.
-    "step_close_enable": False,
+    "step_close_enable": True,
     "step_close_min_obs": 3,
     "step_close_min_cover": 0.75,   # fraction of the 5x5 window with close-range ground
     "step_close_slope_window": 9,   # cells: local slope = median height difference between neighbours in this window
     "step_close_flat_m": 0.05,      # no step: both step tests on the close-range ground stay within these limits
     "step_close2_flat_m": 0.075,
-    "obstacle_min_m": 0.15,       # in-cell points this high above the ground (in the body band) are an obstacle
+    # the same close-range ground lowers the slope and roughness of a cell (never raises them) where it covers the cell
+    # and step_close_min_cover of the plane-fit window: the plane fitted to it replaces the voxel one when flatter. A
+    # voxel ground missing its well-observed level leaves a sparse ghost layer ~0.1 m low (distant ground, small
+    # attitude errors), and that patchwork reads as slope / roughness beside driven paths. Where the cell also has
+    # surface_close_min_obs observations, the surface layer uses the lowered roughness too (the close-range rule's
+    # texture test still catches vegetation there).
+    "slope_close_enable": True,
+    "obstacle_min_m": 0.15,      # in-cell points this high above the ground (in the body band) are an obstacle
     "obstacle_min_weight": 2.0,   # ... with at least this weighted point count (map voxels: raw points)
     "obstacle_single_min_m": 0.25,  # a single input point (voxel) in the body band counts only from this height
     "slope_window": 5,            # plane fit window (cells), ~1 m at 0.2 m
@@ -59,7 +66,7 @@ TRAV_DEFAULTS = {
     # growth); <= refl_paved and smooth -> paved-eligible (growth without the voxel-mean contrast test); in between
     # (soil / bright paving) -> only the local rule (contrast of refl_close to the carried paved reference) connects
     # it. Cells without close data keep the voxel-mean rule.
-    "surface_close_enable": False,
+    "surface_close_enable": True,
     "surface_close_min_obs": 8,
     "surface_close_tex_m": 0.003,
     "surface_close_refl_veg": 10.5,
@@ -75,7 +82,7 @@ TRAV_DEFAULTS = {
                                     # 2 = everywhere (before 2026-12-03). Without a cover layer it applies everywhere.
     # cells a session drove over (robot body there = free space at that time): lethal for obstacle points only ->
     # semi-static (costly, the live layer decides). Needs classify(free_evidence=...)
-    "driven_semistatic": False,
+    "driven_semistatic": True,
     "driven_semistatic_steps": False,   # ... also cells lethal only for steps (the wheels crossed them: thresholds,
                                         # map ground-layer artefacts on driven paths)
     "cost_semistatic": 50.0,
@@ -228,6 +235,28 @@ def close_flat(elev, p, cells):
     return out
 
 
+def close_plane(elev, p, slope, rough):
+    """Slope and roughness lowered by the close-range ground (slope_close_enable): where a cell has
+    >= step_close_min_obs close-range observations with a height, and so has >= step_close_min_cover of its plane-fit
+    window, the plane fitted to z_close (same window and minimum cells as the voxel fit) replaces the voxel one's slope
+    / roughness when smaller. Never raises them, nor gives a value where the voxel fit has none.
+    Returns (slope, rough, rough for the surface layer: lowered only on cells with >= surface_close_min_obs)."""
+    if not p.get("slope_close_enable") or "z_close" not in elev:
+        return slope, rough, rough
+    w = int(p["slope_window"])
+    ok = np.isfinite(elev["z_close"]) & (elev["n_close"] >= p["step_close_min_obs"])
+    cover = ndimage.uniform_filter(ok.astype(np.float32), w, mode="constant") >= p["step_close_min_cover"] - 1e-3
+    sc, rc, _ = plane_fit(elev["z_close"], ok, p["res_m"], w, int(p["min_fit_cells"]))
+    use = ok & cover
+    with np.errstate(invalid="ignore"):
+        ls = use & np.isfinite(slope) & (sc < slope)
+        lr = use & np.isfinite(rough) & (rc < rough)
+    slope = np.where(ls, sc, slope)
+    rough2 = np.where(lr, rc, rough)
+    rough_s = np.where(lr & (elev["n_close"] >= p["surface_close_min_obs"]), rc, rough)
+    return slope, rough2, rough_s
+
+
 def _nanmedian0(a):
     """Median along axis 0 ignoring NaN (NaN where a column has no value; np.nanmedian without its warning)."""
     a = np.sort(a, axis=0)                     # NaN last
@@ -374,6 +403,7 @@ def classify(elev, res, params=None, driven=None, free_evidence=None, cover=None
     kg = known_ground(elev, p) & np.isfinite(G)
     obs_g = (elev["ground_src"] == GROUND_OBSERVED) & np.isfinite(G)
     slope, rough, _ = plane_fit(G, obs_g, res, int(p["slope_window"]), int(p["min_fit_cells"]))
+    slope, rough, rough_surf = close_plane(elev, p, slope, rough)
     s1, s2, drop = step_layers(G, kg, int(p["step_min_neighbours"]), int(p["step2_min_neighbours"]))
     reasons = np.zeros(G.shape, np.uint16)
     oh = elev["obstacle_h"]
@@ -397,7 +427,7 @@ def classify(elev, res, params=None, driven=None, free_evidence=None, cover=None
         reasons[(rough > p["rough_soft_m"]) & (rough <= p["rough_max_m"])] |= R_SOFT_ROUGH
     geo_lethal = (reasons & (R_OBSTACLE | R_STEP | R_SLOPE | R_ROUGH)) > 0
     seeds = None if driven is None else (np.asarray(driven) > 0)
-    surf, contrast, decided = surface_layer(elev, rough, geo_lethal, seeds, p, cover)
+    surf, contrast, decided = surface_layer(elev, rough_surf, geo_lethal, seeds, p, cover)
     reasons[decided] |= R_SURF_CLOSE
     with np.errstate(invalid="ignore"):
         if p["nonpaved_lethal"]:

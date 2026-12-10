@@ -174,8 +174,8 @@ stay as they are.
 
 - **Reference data**: `<map_root>/cache/reference/` (`anchoring.reference_dir`), `reference.yaml` (format
   `umh_reference/1`): building footprints of the PNOA-LiDAR 3rd coverage (flight 2023-08, 0.5 m grid, from the LAZ
-  tiles with `tools/aerial_buildings.py`), PNOA-MA orthophoto tiles (flight 2024-06, 0.2 m) and the ICV / PNOA-LiDAR
-  2016 ground DTM (1 m, orthometric) with the geoid undulation (EGM2008 50.61 m); all CC BY 4.0 IGN / ICV. Each one is
+  tiles with `tools/aerial_buildings.py`), the ground DTM of the same flight (1 m, orthometric) with the geoid
+  undulation (EGM2008 50.61 m), and PNOA-MA orthophoto tiles (flight 2024-06, 0.2 m); all CC BY 4.0 IGN. Each one is
   optional; without the folder the build runs without `T_etrs89_map` and without DTM priors.
 - **Horizontal**: the map's facade cells (0.4 m cells with static voxels over >= 1.5 m of height, 2.5-8 m above the
   ground, on a line with their neighbours, within 30 m of a trajectory; at least 400) scored by their distance to the
@@ -385,9 +385,10 @@ other). In a full build of the five sessions, the overlap consistency between th
   component).
 - **Absolute anchoring** depends on buildings along the route: v0005 (-1.2, -0.4) m and v0006 (-1.7, -1.0) m, -0.1 deg
   are accepted (peak 1.34 / 1.70 x the best score 2 m away, every session within 0.5 m of T). The absolute
-  accuracy is ~1 m, not the fit's: compared with each other, without our map, the 2023 flight lies 0.75-1 m west of the
-  2016 one (buildings and terrain) and ~1 m west and 0.5 m south of the orthophoto (ground brightness, the same in six
-  blocks). A session with verified RTK would settle it. Roof overhangs and buildings newer than the flight are not
+  accuracy is ~1 m, not the fit's: compared with each other, without our map, the 2023 flight lies ~1 m west and 0.5 m
+  south of the orthophoto (ground brightness, the same in six blocks), and `dz` is good to ~0.2 m. Against the flight,
+  the map's height varies smoothly by ~0.5 m across the campus (lowest in the south-east). A session with verified RTK
+  would settle the horizontal offset. Roof overhangs and buildings newer than the flight are not
   modelled; a map without facades falls back to the orthophoto, which the rules
   reject on these maps.
 - **RTK weight**: the reported RTK covariance cannot be used on the 2024 runs (see the RTK floor in the pipeline);

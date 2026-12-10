@@ -3,7 +3,7 @@ WGS84) along the graph's centrelines -> a nav_msgs/Path-like polyline in the map
 pose, plus the list of graph segments used. The future ROS wrapper (nav_bringup) only converts the result.
 
 Edge cost = length x (1 + w_inferred [edge not driven yet] + w_slope * slope_p95 / 15 deg + w_narrow [p10 width <
-narrow_m] + w_tight_inferred [inferred and p10 width < min_width_m] + w_conflict * conflict_frac + w_indoor *
+narrow_m] + w_tight [p10 width < min_width_m] + w_conflict * conflict_frac + w_indoor *
 indoor_frac). Inferred edges whose minimum width is < min_width_any_m (centreline across a filled obstacle) are never
 used; driven_only=True uses driven edges only. Start / goal are snapped to the nearest edge (<= max_snap_m)."""
 import heapq
@@ -19,8 +19,8 @@ ROUTE_DEFAULTS = {
     "narrow_m": 1.5,
     "w_conflict": 3.0,
     "w_indoor": 0.0,
-    "min_width_m": 0.91,     # inferred edges narrower than this (p10) cost w_tight_inferred more
-    "w_tight_inferred": 4.0,
+    "min_width_m": 0.91,     # edges narrower than this (p10, robot width + 2 x 0.12 m) cost w_tight more: used only
+    "w_tight": 4.0,          # when there is no reasonable way round (driven ones too: a pass the robot squeezed through)
     "min_width_any_m": 0.3,  # inferred edges with a narrower minimum cross an obstacle: never used
     "driven_only": False,
     "pose_step_m": 0.25,
@@ -128,8 +128,11 @@ class RoutePlanner(object):
         w = e.get("width_p10_m")
         if w is not None and w < p["narrow_m"]:
             f += p["w_narrow"]
-        if not e.get("driven") and w is not None and w < p["min_width_m"]:
-            f += p["w_tight_inferred"]   # kept by the graph only as the link between two parts of the network
+        if w is not None and w < p["min_width_m"]:
+            # inferred: kept by the graph only as the link between two parts of the network; driven: the robot squeezed
+            # through, e.g. 0.8-1.2 m of paving between a planter and parked cars (v0006 edges 258 / 438, nightly sim
+            # 2026-12-09 seed 34206 stuck there)
+            f += p["w_tight"]
         f += p["w_conflict"] * float(e.get("conflict_frac") or 0.0)
         f += p["w_indoor"] * float(e.get("indoor_frac") or 0.0)
         return f

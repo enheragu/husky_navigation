@@ -88,7 +88,7 @@ class CloseRuleTest(unittest.TestCase):
         cls.drv = cls.driven["run"]
 
     def test_today_rule_leaks(self):
-        tr = T.classify(self.el, RES, {}, driven=self.drv)
+        tr = T.classify(self.el, RES, {"surface_close_enable": False}, driven=self.drv)
         self.assertEqual(int(at(self.grid, tr["surface"], 5.1, 16.1)), T.SURF_PAVED)    # lawn grown as paved
 
     def test_close_rule(self):
@@ -213,7 +213,7 @@ class CloseStepTest(unittest.TestCase):
         return (T.classify(self.el, RES, dict(surface_enable=False, **kw))["reasons"] & T.R_STEP) > 0
 
     def test_false_layer_removed_curb_kept(self):
-        off, on = self.steps(), self.steps(step_close_enable=True)
+        off, on = self.steps(step_close_enable=False), self.steps(step_close_enable=True)
         for x in (7.9, 8.1, 9.9, 10.1):
             self.assertTrue(at(self.grid, off, x, 10.0))
             self.assertFalse(at(self.grid, on, x, 10.0))
@@ -231,7 +231,7 @@ class CloseStepTest(unittest.TestCase):
             rng = np.random.default_rng(3)
             self.el["ground_z"] = (z + rng.normal(0, 0.02, X.shape)).astype(np.float32)       # layered voxels
             self.el["z_close"] = (z + rng.normal(0, 0.005, X.shape)).astype(np.float32)
-            off, on = self.steps(), self.steps(step_close_enable=True)
+            off, on = self.steps(step_close_enable=False), self.steps(step_close_enable=True)
             inner = (X > 3) & (X < 27) & (Y > 3) & (Y < 17)
             self.assertTrue(off[inner].any())
             self.assertFalse((on & inner & (np.abs(X - 15) > 0.6)).any())
@@ -243,7 +243,7 @@ class CloseStepTest(unittest.TestCase):
         """Somebody's legs in the close-range ground (0.12 m, x 14..15) are not a step."""
         X, _ = self.grid.centers()
         self.el["z_close"][(X >= 14) & (X < 15)] += 0.12
-        off, on = self.steps(), self.steps(step_close_enable=True)
+        off, on = self.steps(step_close_enable=False), self.steps(step_close_enable=True)
         self.assertFalse((on & ~off).any())
 
     def test_voxels_decide_without_close_ground(self):
@@ -254,6 +254,72 @@ class CloseStepTest(unittest.TestCase):
             self.assertFalse(at(self.grid, on, 9.9, 10.0))
             self.assertTrue(at(self.grid, on, 9.9, 15.0))
             self.el[layer] = keep
+
+
+class CloseSlopeTest(unittest.TestCase):
+    """lawn_scene whose voxel ground misses its level in a strip of paving beside the path (x 16..22, y 6.4..6.8: a
+    ghost layer 0.2 m low, as the v0007 voxels at (177, 101)), with a flat close-range ground."""
+
+    def setUp(self):
+        pts, poses = lawn_scene()
+        self.grid, self.el, driven = elevation(pts, poses)
+        self.drv = driven["run"]
+        self.el.update(close_layers(self.grid))
+        self.X, self.Y = self.grid.centers()
+        self.ghost = (self.X >= 16) & (self.X < 22) & (self.Y >= 5.6) & (self.Y < 7.6)
+        strip = (self.X >= 16) & (self.X < 22) & (self.Y >= 6.4) & (self.Y < 6.8)
+        self.el["ground_z"] = np.where(strip, -0.2, 0.0).astype(np.float32)
+        rng = np.random.default_rng(4)
+        self.el["z_close"] = rng.normal(0, 0.008, self.X.shape).astype(np.float32)
+
+    def run_(self, on):
+        return T.classify(self.el, RES, {"slope_close_enable": on}, driven=self.drv)
+
+    def test_ghost_layer_cleared(self):
+        off, on = self.run_(False), self.run_(True)
+        for b in (T.R_SLOPE, T.R_ROUGH, T.R_NONPAVED):
+            self.assertTrue(((off["reasons"] & b) > 0)[self.ghost].any())
+        self.assertFalse((on["cls"][self.ghost] == T.LETHAL).any())
+        self.assertTrue((on["surface"][self.ghost] == T.SURF_PAVED).all())
+
+    def test_real_slope_kept(self):
+        """A 20 deg ramp in both grounds stays lethal for its slope."""
+        ramp = (self.X >= 16) & (self.X < 24) & (self.Y >= 2) & (self.Y < 7)
+        z = np.where(ramp, np.tan(np.radians(20.0)) * (self.X - 16), 0.0)
+        z = np.where(self.X >= 24, np.tan(np.radians(20.0)) * 8, z) * (self.Y < 7)
+        self.el["ground_z"] = z.astype(np.float32)
+        self.el["z_close"] = (z + np.random.default_rng(5).normal(0, 0.005, z.shape)).astype(np.float32)
+        off, on = self.run_(False), self.run_(True)
+        inner = ramp & (self.X > 16.6) & (self.X < 23.4) & (self.Y > 2.6) & (self.Y < 6.0)
+        self.assertTrue(((off["reasons"] & T.R_SLOPE) > 0)[inner].all())
+        self.assertTrue(((on["reasons"] & T.R_SLOPE) > 0)[inner].all())
+
+    def test_never_raises(self):
+        """Somebody's legs in the close-range ground (0.3 m, x 5..6) over a flat voxel ground add nothing."""
+        self.el["ground_z"] = np.zeros(self.X.shape, np.float32)
+        self.el["z_close"][(self.X >= 5) & (self.X < 6)] += 0.3
+        off, on = self.run_(False), self.run_(True)
+        geo = T.R_SLOPE | T.R_ROUGH | T.R_SOFT_SLOPE | T.R_SOFT_ROUGH
+        self.assertFalse(((on["reasons"] & geo) & ~(off["reasons"] & geo)).any())
+        both = np.isfinite(off["slope_deg"]) & np.isfinite(on["slope_deg"])
+        self.assertTrue((on["slope_deg"][both] <= off["slope_deg"][both]).all())
+        self.assertTrue((np.isfinite(on["slope_deg"]) <= np.isfinite(off["slope_deg"])).all())
+
+    def test_voxels_decide_without_close_ground(self):
+        for layer, v in (("n_close", 1.0), ("z_close", np.nan)):
+            keep = self.el[layer].copy()
+            self.el[layer][self.Y < 9] = v
+            off, on = self.run_(False), self.run_(True)
+            np.testing.assert_array_equal(on["reasons"][self.ghost], off["reasons"][self.ghost])
+            self.el[layer] = keep
+
+    def test_lawn_stays_unpaved(self):
+        """A ghost strip on the lawn (refl_close 13): the lowered roughness does not pave it."""
+        lawn = (self.X >= 4) & (self.X < 10) & (self.Y >= 14.4) & (self.Y < 14.8)
+        self.el["ground_z"] = np.where(lawn, -0.2, 0.0).astype(np.float32)
+        on = self.run_(True)
+        cells = (self.X >= 4) & (self.X < 10) & (self.Y >= 13.6) & (self.Y < 15.6)
+        self.assertFalse((on["surface"][cells] == T.SURF_PAVED).any())
 
 
 class IndoorCloseRuleTest(unittest.TestCase):
@@ -338,8 +404,8 @@ class SemiStaticTest(unittest.TestCase):
         free = np.zeros(grid.shape, bool)
         for P in poses.values():
             free |= T.sweep_footprint(P[:, :3], grid, 0.99, 0.67)
-        base = T.classify(el, RES, {}, driven=drv, free_evidence=free)
-        self.assertEqual(int(at(grid, base["cls"], 10.0, 2.0)), T.LETHAL)     # default: unchanged
+        base = T.classify(el, RES, {"driven_semistatic": False}, driven=drv, free_evidence=free)
+        self.assertEqual(int(at(grid, base["cls"], 10.0, 2.0)), T.LETHAL)     # off: unchanged
         tr = T.classify(el, RES, {"driven_semistatic": True}, driven=drv, free_evidence=free)
         c, r = int(at(grid, tr["cls"], 10.0, 2.0)), int(at(grid, tr["reasons"], 10.0, 2.0))
         self.assertEqual(c, T.COSTLY)

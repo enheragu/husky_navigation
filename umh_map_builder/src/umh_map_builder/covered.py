@@ -19,7 +19,7 @@ from scipy import ndimage
 from .traversability import plane_fit
 
 COVER_DEFAULTS = {
-    "enable": False,
+    "enable": True,
     "max_h_m": 4.5,          # overhang above the ground lower than this (UMH arcades / corridors: 2.3-3.5 m)
     "max_extent_m": 0.6,     # top_h - overhang_h: structure above the roof underside (crowns: metres)
     "max_rms_m": 0.10,       # 1 m plane fit of the overhang surface

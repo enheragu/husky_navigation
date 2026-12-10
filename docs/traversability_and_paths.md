@@ -141,7 +141,7 @@ next to it stays free.
 Drops (downward jumps) are steps in this static map (both directions are driven); `drop_m` keeps the downward
 jump for an online negative-obstacle test.
 
-**False steps** (`step_close_enable`, default false). Two things read as steps on and beside driven paths: the 0.2 m
+**False steps** (`step_close_enable`, default true). Two things read as steps on and beside driven paths: the 0.2 m
 voxels layer the ground by +-5-8 cm, and a ramp near 15 deg rises more than 0.12 m across the window's diagonal. The
 sessions' surface stream also carries the ground height seen at 2.5-6 m (`z_close`: within +-3 cm of the robot's own
 ground plane on the driven cells). Where it covers a cell (>= 3 observations) and at least 75 % of its 5x5 window, and
@@ -149,6 +149,14 @@ both step tests on it, with the local slope removed, stay within 0.05 m and 0.07
 slope is the median height difference between neighboring cells over 1.8 m: every cell of a ramp has it, while a curb is
 one row of differences and does not move the median. The stream never adds a step: people are removed from the voxels
 but not from it. Cells without it keep the voxel test.
+
+**False slopes** (`slope_close_enable`, default true). Where the voxel map lacks the well-observed level of the
+ground, the trace takes the sparse ghost voxels 0.1-0.2 m below it (distant ground seen with small attitude errors),
+and that patchwork reads as slope and roughness on flat paving beside the paths. The close-range ground lowers both:
+where it covers the cell (>= 3 observations) and at least 75 % of the 5x5 window, the plane fitted to `z_close` over
+the same window replaces the voxel plane's slope or roughness when it is smaller. It never raises them, nor gives a
+value where the voxel fit has none. On cells with >= 8 observations the surface layer uses the lowered roughness too;
+there the close-range rule's texture and reflectivity tests still catch grass and soil.
 
 ### Surface (`traversability.surface_layer`)
 
@@ -161,7 +169,7 @@ carried from the driven cells (material edges stop it; the reference is not upda
 the driven cells. *Unpaved* = rough (> 0.04 m) or cluttered (> 40 %) ground; *uncertain* = the rest. Unpaved is lethal
 (`nonpaved_lethal`); uncertain costs +30 (or lethal with `uncertain_surface_lethal: true`).
 
-**Close-range rule** (`surface_close_enable`, default false). Sessions recorded with the surface stream carry per
+**Close-range rule** (`surface_close_enable`, default true). Sessions recorded with the surface stream carry per
 0.2 m ground cell the median range-normalized Ouster reflectivity and ring texture seen at 2.5-6 m
 (`map_session_logger.surface`); the builder refits the range curve g(r) per session on its driven cells
 (`surface_map.py`) and writes `<version>/surface/`; the products rasterize them (`refl_close`, `tex_close`,
@@ -181,7 +189,7 @@ against 2.4 % outdoors, lawns included. The products compute the cover layer per
 to the whole-map layer on v0002 / v0005); 2 restores the unpaved tests everywhere, and without a cover layer
 (`classify(cover=None)`, the live window) they apply everywhere.
 
-### Covered / indoor layer (`covered.py`, `cover.enable`, default false)
+### Covered / indoor layer (`covered.py`, `cover.enable`, default true)
 
 Per cell a roof / ceiling is an overhang lower than 4.5 m that is thin (top_h - overhang_h <= 0.6 m: tree crowns are
 meters thick), flat (1 m plane-fit RMS of the overhang surface <= 0.10 m) and continuous (>= 50 % of the 2.2 m
@@ -197,13 +205,14 @@ the version). The builder can also down-weight GNSS fixes under roofs (`graph.gn
 (range image: flat overhead surface in the informative azimuth sectors; conservative: half of the covered keyframes
 reach 0.5).
 
-### Driven cells as free-space evidence (`driven_semistatic`, default false)
+### Driven cells as free-space evidence (`driven_semistatic`, default true)
 
 A cell that some session's footprint covered had the robot body in it: if it is lethal only for obstacle points
 (another session's object: a parked bike, a sign), it becomes **semi-static** (costly +50, reason 4096, not lethal;
 the live layer decides). `driven_semistatic_steps` extends it to cells lethal only for steps (the wheels crossed
-them: door thresholds, ground-layer artifacts on driven paths). `conflicts.enable` writes `driven_conflicts.json` /
-`.png`: every driven edge whose swept path (centerline +- 0.335 m) holds lethal cells, with reasons and positions.
+them: door thresholds, ground-layer artifacts on driven paths). `conflicts.enable` (default true) writes
+`driven_conflicts.json` / `.png`: every driven edge whose swept path (centerline +- 0.335 m) holds lethal cells,
+with reasons and positions.
 
 ### Path graph (`pathgraph.build_graph`)
 
@@ -223,7 +232,11 @@ them: door thresholds, ground-layer artifacts on driven paths). `conflicts.enabl
    driven edge dropped;
 4. a session *drove* a centerline cell if its trajectory passes within max(1.2 m, local half width); edges are split
    at the transitions between driven and not-driven runs (>= 3 m), so a half-driven corridor becomes a driven edge
-   (trusted backbone) plus an inferred extension;
+   (trusted backbone) plus an inferred extension. In a wide area the centerline can run meters from the track, so a
+   short link between two driven edges can stay under 60 % although the robot drove across it: a chain of not-driven
+   edges of <= 20 m and p10 width >= 0.91 m between two driven edges is driven if a stretch of one session's track
+   passes from one to the other within 6 m of the chain, with only walkable cells on the straight line to it (the same
+   open area), and comes within 6 m of every chain cell (`bridge_max_m`, `bridge_offset_m`);
 5. **detours around what the filled holes hide** (`detour_enable`): filling keeps a bin or a tree from splitting a
    centerline but leaves it on top of the object. The stretches where the robot does not fit (0.385 m to non-walkable
    cells and to the lethal cells of filled holes; driven tracks always fit) are replaced by the cheapest way around:
@@ -414,8 +427,8 @@ Python 3.8 and 3.12.
 | `umh_map_builder/config/products.yaml` | parameters (defaults, documented) |
 | `umh_map_builder/tools/eval_products.py` | DEV: validation ([Validation](#validation-2026-11-30-day--night-runs-maps-v0001--day-v0002--day--night)) |
 | `umh_map_builder/tools/osm_overpass.py` | one Overpass query for the map's bounding box (ways + `entrance` nodes), cached JSON (web products' OSM layer, sanity overlays) |
-| `umh_map_builder/test/test_products.py`, `test/terrain_scenes.py` | 14 unit tests on synthetic scenes (curb, ramps 8 / 20 deg, wall + door lintel, tree with canopy, bench, grass, T-junction, mirror floor, centerline around a bin, exports) |
-| `umh_map_builder/test/test_surface_cover.py` | 17 tests: close-range rule (lawn / bed / bright paving, the base rule's leak, absolute-only), indoor corridor with a textured floor strip (interior: base rule there, paved-like close evidence kept; `surface_close_unpaved_max_cover: 2` / no cover / cubierto keep the unpaved tests; driven cells never surface-lethal), rasterization, semi-static on a two-session scene + driven conflicts, covered corridor compared with canopy, zones / cover GeoJSON |
+| `umh_map_builder/test/test_products.py`, `test/terrain_scenes.py` | 16 unit tests on synthetic scenes (curb, ramps 8 / 20 deg, wall + door lintel, tree with canopy, bench, grass, T-junction, mirror floor, centerline around a bin, links the track crossed off the centerline (short ones and across a plaza), exports) |
+| `umh_map_builder/test/test_surface_cover.py` | 22 tests: close-range rule (lawn / bed / bright paving, the base rule's leak, absolute-only), false slopes on a ghost voxel layer (cleared; a real ramp kept, never raised, lawn not paved), indoor corridor with a textured floor strip (interior: base rule there, paved-like close evidence kept; `surface_close_unpaved_max_cover: 2` / no cover / cubierto keep the unpaved tests; driven cells never surface-lethal), rasterization, semi-static on a two-session scene + driven conflicts, covered corridor compared with canopy, zones / cover GeoJSON |
 
 ## Open issues
 

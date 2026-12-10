@@ -13,7 +13,8 @@ Method (ROS-free, works on any grid):
    narrower than min_width_m dropped, components without a driven edge dropped;
 4. centrelines led around the lethal cells inside filled holes (a bin, a tree pit), on the driven side if there is one;
 5. attributes per edge from the layers under its cells; a session drove an edge if its trajectory passes within
-   max(cover_min_m, half-width) of >= driven_fraction of the edge's cells."""
+   max(cover_min_m, half-width) of >= driven_fraction of the edge's cells, or if the edge is part of a short link
+   between driven edges that the trajectory crossed off its centreline (bridge_crossed)."""
 import json
 import math
 
@@ -21,6 +22,7 @@ import numpy as np
 from scipy import ndimage
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import dijkstra
+from scipy.spatial import cKDTree
 
 from . import traversability as T
 
@@ -41,6 +43,10 @@ GRAPH_DEFAULTS = {
     "min_width_m": 0.91,          # robot width + 2 x 0.12 m
     "cover_min_m": 1.2,
     "driven_fraction": 0.6,
+    "bridge_max_m": 20.0,         # not-driven links up to this long between driven edges are driven if a session's
+    "bridge_offset_m": 6.0,       # track crossed from one to the other within this of the link (same open area); the
+                                  # medial axis of a 10 m wide plaza runs a 12-15 m link through its middle, 2-4 m off
+                                  # the track along its side (v0007 at (175, 103))
     "split_min_m": 3.0,           # partly driven edges are split at coverage transitions (runs >= this)
     "indoor_overhang_m": 4.5,     # an overhang lower than this above the ground: roof / arcade (not canopy-high)
     "force_track": "all",         # driven centre lines forced into the c-space: "all" (every driven cell) or
@@ -453,6 +459,8 @@ def build_graph(grid, L, driven_masks, session_poses, params=None, log=print):
         n, left = detour_objects(g, W, D, L["cls"], driven_any, track, p, res)
         log("  path graph: %d edges led around lethal cells in filled holes, %d without room somewhere" % (n, left))
         attrs_all(g, grid, L, D, dist_s, driven_any, p)
+    n = bridge_crossed(g, grid, W, D, session_poses, p)
+    log("  path graph: %d edges of short links the robot drove across off their centreline marked driven" % n)
     # keep the components that contain a driven edge
     comp = g.components()
     good = {comp[e["u"]] for e in g.edges.values() if e["driven"]}
@@ -636,6 +644,88 @@ def split_by_coverage(g, D, dist_s, p, res):
             prev = v
         changed = True
     return changed
+
+
+def bridge_crossed(g, grid, W, D, session_poses, p):
+    """In a wide area the centreline of the free space can run metres from the robot's track, so a short link between
+    two driven edges stays below driven_fraction although the robot drove across it, and cuts the driven network. A
+    chain of not-driven edges at least min_width_m wide (p10; through nodes without a driven edge) of at most
+    bridge_max_m between two nodes with a driven edge becomes driven if a stretch of one session's track (consecutive
+    poses) stays within bridge_offset_m of the chain with only walkable cells on the straight line to it (the same open
+    area), passes within the driven radius max(cover_min_m, half width) of a driven edge at each end, and comes within
+    bridge_offset_m of every chain cell. Returns the number of edges marked."""
+    res, cap = grid.res, float(p["bridge_offset_m"])
+
+    def xy(pix):
+        return np.c_[grid.x0 + (pix[:, 1] + 0.5) * res, grid.y0 + (pix[:, 0] + 0.5) * res]
+    at = {}                                           # node -> its driven edges
+    for e in g.edges.values():
+        if e["driven"]:
+            for n in (e["u"], e["v"]):
+                at.setdefault(n, []).append(e)
+    adj, length = {}, {}
+    for k, e in g.edges.items():
+        if not e["driven"] and e["u"] != e["v"] and e["width_p10_m"] >= p["min_width_m"]:
+            adj.setdefault(e["u"], []).append(k)
+            adj.setdefault(e["v"], []).append(k)
+            length[k] = _path_len(e["pix"], res)
+    chains = {}
+    for a in at:
+        stack = [(a, [], 0.0, {a})]
+        while stack:
+            n, path, s, seen = stack.pop()
+            for k in adj.get(n, []):
+                e = g.edges[k]
+                m = e["v"] if e["u"] == n else e["u"]
+                if m in seen or s + length[k] > p["bridge_max_m"]:
+                    continue
+                if m in at:
+                    chains.setdefault(frozenset(path + [k]), (a, path + [k], m))
+                else:
+                    stack.append((m, path + [k], s + length[k], seen | {m}))
+    ends = {}
+
+    def touches(R, n):          # does the stretch R pass within the driven radius of a driven edge at node n?
+        if n not in ends:
+            q = np.concatenate([e["pix"] for e in at[n]])
+            ends[n] = (cKDTree(xy(q)), np.maximum(p["cover_min_m"], D[q[:, 0], q[:, 1]]))
+        tree, rad = ends[n]
+        d, i = tree.query(R)
+        return bool(np.any(d <= rad[i]))
+
+    t = np.linspace(0.0, 1.0, 2 * int(math.ceil(cap / res)) + 1)
+    marked = set()
+    for a, path, b in chains.values():
+        C = xy(np.concatenate([g.edges[k]["pix"] for k in path]))
+        tc = cKDTree(C)
+        lo, hi = C.min(0) - cap, C.max(0) + cap
+        who = set()
+        for nm, P in session_poses.items():
+            sel = np.flatnonzero(np.all((P[:, :2] >= lo) & (P[:, :2] <= hi), axis=1))
+            if len(sel) == 0:
+                continue
+            Q = P[sel, :2]
+            d, i = tc.query(Q)
+            ok = d <= cap
+            S = (Q[ok, None, :] + (C[i[ok]] - Q[ok])[:, None, :] * t[None, :, None]).reshape(-1, 2)
+            ci, cj, inside = grid.index(S)
+            vis = np.zeros(len(S), bool)
+            vis[inside] = W[cj[inside], ci[inside]]
+            ok[ok] = vis.reshape(-1, len(t)).all(1)
+            idx = np.flatnonzero(ok)
+            cut = np.flatnonzero((np.diff(sel[idx]) != 1) | (np.hypot(*np.diff(Q[idx], axis=0).T) > 1.0)) + 1
+            for r in np.split(idx, cut) if len(idx) else []:
+                R = Q[r]
+                if touches(R, a) and touches(R, b) and cKDTree(R).query(C)[0].max() <= cap:
+                    who.add(nm)
+                    break
+        if who:
+            for k in path:
+                e = g.edges[k]
+                e["driven"] = True
+                e["sessions"] = sorted(set(e["sessions"]) | who)
+                marked.add(k)
+    return len(marked)
 
 
 def attrs_all(g, grid, L, D, dist_s, driven_any, p):

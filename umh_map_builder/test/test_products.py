@@ -261,7 +261,75 @@ class GeometryTest(unittest.TestCase):
         g, L, poses, drv, obj = self.bin_scene(0.8, lambda x: 0.0 if x < 13.0 else np.nan)
         G = PG.build_graph(g, L, drv, poses, {"force_track": "narrow", "min_width_m": 0.0}, log=log.append)
         self.assertLess(to_bin(G, obj)[:, 0].min(), 0.2)
-        self.assertIn("1 without room", log[-1])
+        self.assertTrue(any("1 without room" in m for m in log))
+
+    def test_link_crossed_off_centreline_is_driven(self):
+        """Driven edges a and b joined by a 6 m link L with a bench 0.6 m beside it (driven radius 1.2 m) that the track
+        passes 3 m off: L is driven; with a wall between the track and L, if L is narrower than min_width_m, or for
+        the link M between a and another driven edge c that no track runs along, not."""
+        res = 0.2
+        g = E.GridSpec(0.0, 0.0, res, 200, 100)
+        y, x = (np.mgrid[0:100, 0:200] + 0.5) * res
+
+        def line(x0, y0, x1, y1):
+            n = int(round(max(abs(x1 - x0), abs(y1 - y0)) / res))
+            return np.round(np.c_[np.linspace(y0, y1, n + 1), np.linspace(x0, x1, n + 1)] / res - 0.5).astype(int)
+
+        def run(wall, width=1.0):
+            W = (x > 0.4) & (x < 39.6) & (y > 0.4) & (y < 19.6)
+            W &= ~((x > 15) & (x < 19) & (y > 10.6) & (y < 11.4))          # bench beside L
+            W &= ~((x < 13) & (y > 13.4) & (y < 13.8))                     # wall between a and c
+            if wall:
+                W &= ~((x > 13) & (x < 21) & (y > 8.4) & (y < 8.8))
+            nodes = [line(*q, *q)[:1] for q in ((2, 10), (14, 10), (20, 10), (38, 10), (14, 17), (38, 17))]
+            G = PG.Graph(nodes, [(0, 1, line(2, 10, 14, 10)), (1, 2, line(14, 10, 20, 10)),
+                                 (2, 3, line(20, 10, 38, 10)), (1, 4, line(14, 10, 14, 17)),
+                                 (4, 5, line(14, 17, 38, 17))])
+            for k, drv in enumerate([["s1"], [], ["s1"], [], ["s2"]]):
+                G.edges[k].update(driven=bool(drv), sessions=drv, width_p10_m=1.0 if k != 1 else width)
+            px = np.arange(1.0, 39.0, 0.1)
+            off = 3.0 * np.clip(np.minimum(px - 12.0, 22.0 - px) / 2.0, 0.0, 1.0)
+            poses = {"s1": np.c_[px, 10.0 - off, np.zeros_like(px)],
+                     "s2": np.c_[px[px >= 14.0], np.full((px >= 14.0).sum(), 17.0), np.zeros((px >= 14.0).sum())]}
+            D = ndimage.distance_transform_edt(W) * res
+            n = PG.bridge_crossed(G, g, W, D, poses, PG.merged({}))
+            return G, n
+
+        G, n = run(wall=False)
+        self.assertTrue(G.edges[1]["driven"])
+        self.assertEqual(G.edges[1]["sessions"], ["s1"])
+        self.assertFalse(G.edges[3]["driven"])
+        self.assertEqual(n, 1)
+        G, n = run(wall=True)
+        self.assertFalse(G.edges[1]["driven"])
+        self.assertEqual(n, 0)
+        G, n = run(wall=False, width=0.5)
+        self.assertFalse(G.edges[1]["driven"])
+
+    def test_plaza_link_crossed_is_driven(self):
+        """A 10 m wide plaza: driven edges at both ends joined through its middle by a link L of 15 m that the track,
+        along the plaza's side, passes 3 m off; L is driven (bridge_max_m 20 m), a 25 m one is not."""
+        res = 0.2
+        g = E.GridSpec(0.0, 0.0, res, 400, 60)
+        y, x = (np.mgrid[0:60, 0:400] + 0.5) * res
+        W = (x > 0.4) & (x < 79.6) & (y > 0.4) & (y < 11.6)
+        D = ndimage.distance_transform_edt(W) * res
+
+        def line(x0, y0, x1, y1):
+            n = int(round(max(abs(x1 - x0), abs(y1 - y0)) / res))
+            return np.round(np.c_[np.linspace(y0, y1, n + 1), np.linspace(x0, x1, n + 1)] / res - 0.5).astype(int)
+
+        for length, driven in ((15.0, True), (25.0, False)):
+            xa, xb = 10.0, 10.0 + length
+            nodes = [line(*q, *q)[:1] for q in ((2, 6), (xa, 6), (xb, 6), (78, 6))]
+            G = PG.Graph(nodes, [(0, 1, line(2, 6, xa, 6)), (1, 2, line(xa, 6, xb, 6)), (2, 3, line(xb, 6, 78, 6))])
+            for k, drv in enumerate([["s1"], [], ["s1"]]):
+                G.edges[k].update(driven=bool(drv), sessions=drv, width_p10_m=10.0)
+            px = np.arange(1.0, 79.0, 0.1)
+            off = 3.0 * np.clip(np.minimum(px - (xa - 2.0), (xb + 2.0) - px) / 2.0, 0.0, 1.0)
+            poses = {"s1": np.c_[px, 6.0 - off, np.zeros_like(px)]}
+            PG.bridge_crossed(G, g, W, D, poses, PG.merged({}))
+            self.assertEqual(G.edges[1]["driven"], driven, length)
 
     def test_thin_and_graph(self):
         m = np.zeros((60, 80), bool)
