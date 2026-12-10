@@ -25,7 +25,7 @@ from std_msgs.msg import String
 from map_session_logger import __version__
 from map_session_logger.geometry import (Trajectory, deskew_points, inv, is_odometry_restart, pose_matrix, quat_to_rot,
                                          transform)
-from map_session_logger.keyframes import GnssFix, TimeBuffer
+from map_session_logger.keyframes import GnssFix, ScanQueue, TimeBuffer
 from map_session_logger.offline import organised_cloud
 from map_session_logger.surface import deskew_columns
 from map_session_logger.pointcloud2 import cloud_to_arrays, max_point_time, timed_points, xyz_of
@@ -85,7 +85,8 @@ class LoggerNode(object):
         self.last_odom_T = None            # raw /Odometry pose: a FAST-LIO restart starts a new session
         self.lock = threading.Lock()
         self.odom = TimeBuffer(10.0)       # stamp -> T_odom_scan
-        self.pending_cloud = None
+        self.scans = ScanQueue()           # up to 2 s of clouds waiting for their odometry
+        self.wake = threading.Event()
         self.R_scan_imu = None
         self.imu_frame_param = gp("~imu_frame_rotation", None)
         self.last_stamp = None
@@ -93,7 +94,7 @@ class LoggerNode(object):
         topic = {"fastlio_body": gp("~cloud_body_topic", "/cloud_registered_body"),
                  "fastlio_world": gp("~cloud_world_topic", "/cloud_registered"),
                  "ouster_raw": gp("~points_topic", "/ouster/points")}[self.source]
-        rospy.Subscriber(topic, PointCloud2, self.on_cloud, queue_size=3, buff_size=1 << 25)
+        rospy.Subscriber(topic, PointCloud2, self.on_cloud, queue_size=10, buff_size=1 << 26)
         rospy.Subscriber(meta["sensor"]["gnss_topic"], NavSatFix, self.on_gnss, queue_size=20)
         rospy.Subscriber(meta["sensor"]["imu_topic"], Imu, self.on_imu, queue_size=400)
         rospy.Subscriber(gp("~wheel_topic", "/odometry/wheel_fixed"), Odometry, self.on_wheel, queue_size=50)
@@ -101,6 +102,9 @@ class LoggerNode(object):
         self.pub_status = rospy.Publisher("~status", String, queue_size=2)
         self.closed = []                    # sessions closed by this run (FAST-LIO restarts)
         rospy.Timer(rospy.Duration(1.0), self.on_timer)
+        self.worker = threading.Thread(target=self.work)
+        self.worker.daemon = True
+        self.worker.start()
         rospy.on_shutdown(self.close)
         rospy.loginfo("map_session_logger %s: scan_source=%s cloud=%s out_root=%s", __version__, self.source, topic, self.out_root)
 
@@ -176,59 +180,67 @@ class LoggerNode(object):
             self.odom.add(t, T)
             self.rec.add_odom(t, T)
             self.last_stamp = t
-            pend = self.pending_cloud
-        if pend is not None:
-            self.pending_cloud = None
-            self.on_cloud(pend, retry=True)
+        self.wake.set()
 
-    def on_cloud(self, msg, retry=False):
+    def on_cloud(self, msg):
         if self.disabled:
             return
-        t_msg = stamp_of(msg)
-        if self.source == "ouster_raw":
-            return self._on_raw(msg, retry)
-        t = t_msg + self.time_offset
+        raw = self.source == "ouster_raw"
+        if raw and "t" not in [f.name for f in msg.fields]:
+            return
+        # the pose a scan needs: at its last column (raw), or the odometry of the same stamp
+        t = stamp_of(msg) + (max_point_time(msg) if raw else self.time_offset)
+        with self.lock:
+            if self.last_stamp is not None:      # nothing to wait for before the first odometry
+                self.scans.add(t, msg)
+        self.wake.set()
+
+    def work(self):
+        """Worker thread: the scans whose odometry has arrived, in order (the callbacks only store)."""
+        while not rospy.is_shutdown():
+            self.wake.wait(0.5)
+            self.wake.clear()
+            while True:
+                with self.lock:
+                    hit, rec = self.scans.take(self.last_stamp), self.rec
+                if hit is None:
+                    break
+                try:
+                    (self._on_raw if self.source == "ouster_raw" else self._on_deskewed)(hit[0], hit[1], rec)
+                except Exception as e:           # one bad scan must not end the recording
+                    rospy.logerr_throttle(10.0, "map_session_logger: scan at %.2f skipped: %r" % (hit[0], e))
+
+    def _on_deskewed(self, t, msg, rec):
         with self.lock:
             hit = self.odom.nearest(t, 0.002)
-        if hit is None:
-            if not retry and (self.last_stamp is None or self.last_stamp < t):
-                self.pending_cloud = msg       # the matching odometry has not arrived yet
-            return
-        T = hit[1]
-        with self.lock:
-            reason = self.rec.wants_keyframe(t, T)
+            reason = rec.wants_keyframe(t, hit[1]) if hit is not None else None
         if reason is None or not self._disk_ok():
             return
+        T = hit[1]
         arr = cloud_to_arrays(msg, list(self.fields.values()))
         xyz = xyz_of(arr)
         if self.source == "fastlio_world":
             xyz = transform(inv(T), xyz)
         attrs = {k: arr[f].astype(np.float32) for k, f in self.fields.items() if f in arr}
         with self.lock:
-            self.rec.add_scan(t, T, xyz, attrs, reason)
+            if rec is self.rec and not self.disabled:      # not closed meanwhile (FAST-LIO restart, shutdown)
+                rec.add_scan(t, T, xyz, attrs, reason)
 
-    def _on_raw(self, msg, retry):
-        if "t" not in [f.name for f in msg.fields]:
-            return
-        xyz, t_rel, arr = timed_points(msg, list(self.fields.values()))
-        if len(xyz) == 0:
-            return
-        tp = stamp_of(msg) + t_rel
-        t_end = stamp_of(msg) + max_point_time(msg)   # last column, with or without returns
+    def _on_raw(self, t_end, msg, rec):
         with self.lock:
             st, Ts = list(self.odom.t), list(self.odom.v)
-        if len(st) < 2 or st[-1] < t_end:
-            if not retry and len(st) >= 1:
-                self.pending_cloud = msg
+        if len(st) < 2:
             return
         traj = Trajectory(np.array(st), np.array(Ts))
         T_ref, ok = traj.interpolate(t_end)
         if not ok[0]:
             return
         with self.lock:
-            reason = self.rec.wants_keyframe(t_end, T_ref[0])
-            surf = self.rec.wants_surface(t_end, T_ref[0], is_keyframe=reason is not None)
-        if surf and self._disk_ok():
+            reason = rec.wants_keyframe(t_end, T_ref[0])
+            surf = rec.wants_surface(t_end, T_ref[0], is_keyframe=reason is not None)
+        if not (surf or reason) or not self._disk_ok():
+            return
+        if surf:
             # close-range surface stream: organised ground rows of the cloud, deskewed like the keyframes
             g = organised_cloud(msg, stamp_of(msg))
             if g is not None:
@@ -237,15 +249,20 @@ class LoggerNode(object):
                 X, okg = deskew_columns(np.where(v[..., None], g["xyz"], 0.0), t_col, traj, t_end)
                 if okg:
                     with self.lock:
-                        self.rec.add_surface_scan(t_end, T_ref[0], X, g["rng"], g["refl"], v)
-        if reason is None or not self._disk_ok():
+                        if rec is self.rec and not self.disabled:
+                            rec.add_surface_scan(t_end, T_ref[0], X, g["rng"], g["refl"], v)
+        if reason is None:
             return
-        xyz, ok = deskew_points(xyz, tp, traj, t_end)
+        xyz, t_rel, arr = timed_points(msg, list(self.fields.values()))
+        if len(xyz) == 0:
+            return
+        xyz, ok = deskew_points(xyz, stamp_of(msg) + t_rel, traj, t_end)
         if not ok:
             return
         attrs = {k: arr[f].astype(np.float32) for k, f in self.fields.items() if f in arr}
         with self.lock:
-            self.rec.add_scan(t_end, T_ref[0], xyz, attrs, reason)
+            if rec is self.rec and not self.disabled:
+                rec.add_scan(t_end, T_ref[0], xyz, attrs, reason)
 
     def on_gnss(self, msg):
         fix = GnssFix(stamp_of(msg), rospy.get_time(), int(msg.status.status), int(msg.status.service), float(msg.latitude),
@@ -299,7 +316,7 @@ class LoggerNode(object):
             self.rec = SessionRecorder(self.out_root, self.rec.meta, self.rec_cfg, log=rospy.loginfo,
                                        zone_test=self.zone_test)
             self.odom = TimeBuffer(10.0)
-            self.pending_cloud = None
+            self.scans.q.clear()
             self.last_stamp = None
         rospy.logwarn("map_session_logger: FAST-LIO restarted at %.1f: session %s closed, a new one starts", t, path)
 
@@ -310,14 +327,17 @@ class LoggerNode(object):
             if self.rec.writer is not None:
                 self.rec.writer.maybe_sync()
             st = self.rec.status()
+            st.update(scans_waiting=len(self.scans), scans_lost=self.scans.lost)
         st.update(recording=not self.disabled and self.last_stamp is not None, disabled=self.disabled,
                   out_root=self.out_root, closed=self.closed[-5:], closed_count=len(self.closed),
                   run_path_m=round(st["path_m"] + sum(c["path_m"] for c in self.closed), 1))
         self.pub_status.publish(String(data=json.dumps(st)))
 
     def close(self):
+        self.worker.join(5.0)                    # the scans already covered by the odometry
         with self.lock:
             p = self.rec.close()
+            self.disabled = True
         if p:
             rospy.loginfo("map_session_logger: session closed: %s", p)
 

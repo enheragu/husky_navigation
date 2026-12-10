@@ -9,7 +9,7 @@ import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 from map_session_logger import geometry as g  # noqa: E402
-from map_session_logger.keyframes import (KeyframeSelector, NoveltyFilter, RangeImage, TimeBuffer,  # noqa: E402
+from map_session_logger.keyframes import (KeyframeSelector, NoveltyFilter, RangeImage, ScanQueue, TimeBuffer,  # noqa: E402
                                           mean_accel, reduce_scan)
 
 
@@ -167,6 +167,23 @@ class KeyframeTest(unittest.TestCase):
             a.add(i * 0.1, np.array([0.0, 0.0, 9.8 + i * 0.01]))
         m = mean_accel(a, 0.9, 1.0)
         self.assertAlmostEqual(float(m[2]), 9.8 + 0.045, places=9)
+
+    def test_scan_queue_late_odometry(self):
+        """Every scan gets its odometry, in order, however many scans later it arrives; only a longer wait loses any."""
+        for late, lost in ((0, 0), (1, 0), (7, 0), (30, 10)):
+            q, got = ScanQueue(max_scans=20), []
+            self.assertIsNone(q.take(None))
+            for k in range(60):
+                q.add(0.1 * k, k)
+                while k >= late:                                # the odometry of scan k - late arrives now
+                    hit = q.take(0.1 * (k - late))
+                    if hit is None:
+                        break
+                    got.append(hit[1])
+            self.assertEqual(got, sorted(got))
+            if late < 20:
+                self.assertEqual(got, list(range(60 - late)))
+            self.assertEqual(q.lost > 0, lost > 0)
 
     def test_reduce_scan(self):
         xyz = np.array([[0.5, 0, 0], [5.0, 0, 0], [5.01, 0.01, 0], [100.0, 0, 0]])

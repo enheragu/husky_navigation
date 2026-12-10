@@ -10,7 +10,7 @@ Trajectories: `tum` = KISS-ICP TUM file of os_sensor (offset `auto` = +(w-1)/w/f
 KISS poses are end-of-scan poses stamped with the first column time; kiss_icp_pipeline on a PointCloud2 bag stamps
 them with the record time = the scan end with `--cloud-time-base bag`: offset 0); `odom_bag` = nav_msgs/Odometry
 (/Odometry, FAST-LIO body = os_imu), converted to os_sensor with the metadata's imu_to_sensor_transform (default
-offset -0.035 s, measured against KISS on 2026-11-30).
+offset 0: the pose refers to its own stamp, measured against the Ouster gyro on 2026-12-07).
 LiDAR input: /ouster/lidar_packets (+ ouster_metadata.json) if recorded, else the PointCloud2 /ouster/points (per-point
 `t`; --cloud-time-base). Other messages: IMU (gravity; /ouster/imu, else /imu/data), /gnss/fix (covariance kept),
 wheel odometry (if present). Extrinsics: robot_description.urdf of the bag folder (or --urdf) + overrides.
@@ -29,7 +29,7 @@ import yaml  # noqa: E402
 from map_session_logger.offline import (TrajectorySource, generate_sessions, imu_to_sensor_from_metadata,  # noqa: E402
                                         kiss_time_offset)
 
-FASTLIO_DEFAULT_OFFSET = -0.035
+FASTLIO_DEFAULT_OFFSET = 0.0
 
 
 def parse_traj(spec, meta_text):

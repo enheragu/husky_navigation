@@ -39,10 +39,10 @@ recorder:
   fsync_interval_s: 2.0
   chunk_max_mb: 32
   surface:                       # close-range surface stream (surface.bin): needs scan_source ouster_raw
-    enable: false
+    enable: true
     every_n_scans: 3             # every 3rd cloud while moving (decodes the ground rows only)
   fine:                          # fine voxels of close points in fine-map zones (keyframe arrays fine_xyz)
-    enable: false
+    enable: true
     voxel_m: 0.1
     max_range_m: 12.0
 fine_zones_file: ""              # <map_root>/<version>/products/zones.yaml (map frame, needs TF map -> os_sensor)

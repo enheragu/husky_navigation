@@ -68,8 +68,8 @@ destination or a route on a web map, and the robot plans along known paths and a
   `/imu/data` (UM7, 20 Hz, orientation_in_robot_frame), `/joint_states`, `/husky_velocity_controller/odom`,
   `/gnss/fix`, `/gnss/nmea_sentence`, `/odometry/{dead_reckoning,combined,gps_aided}`.
 - FAST-LIO extrinsics (os_sensor in os_imu, from the Ouster metadata): R = I, T = [-0.006253, 0.011775, -0.007645] m.
-  FAST-LIO `/Odometry` is the os_imu (body) pose, with a measured time offset of -0.035 s: treat trajectory time
-  offsets as a per-source parameter. FAST-LIO is the only odometry; the kiss-icp library is used only for its ICP
+  FAST-LIO `/Odometry` is the os_imu (body) pose at its own stamp (offset 0, measured); trajectory time offsets
+  stay a per-source parameter (KISS-ICP poses need one). FAST-LIO is the only odometry; the kiss-icp library is used only for its ICP
   registration (relocalization, map builder).
 - GNSS antenna lever arm from os_sensor, in base_link axes (URDF): (+0.519, 0, -0.329) m; apply it when comparing with
   or fusing GNSS. NavSatFix covariance 13-676 m² (σ ≈ 5 m, no RTK); no fix during the first 5-6 min of a cold start.

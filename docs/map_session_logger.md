@@ -200,10 +200,12 @@ On the robot it runs inside `robot.launch` in every mode (`logger`, `sessions_ro
   and deskewed for the surface stream (~7-10 ms per processed cloud on a desktop CPU: ~0.03 cores).
   `recorder.fine.enable` + `~fine_zones_file` (the map version's `products/zones.yaml`): fine voxels in the zones,
   tested with TF `map -> os_sensor` (lidar_localization must be running; without TF only the ceiling detector
-  applies). Both off by default.
-- The pose check runs before a cloud is decoded, so non-keyframe clouds cost nothing. GNSS / IMU / wheel / odometry
-  callbacks only append to buffers. A 1 Hz timer settles pending keyframes and fsyncs. Recording stops (error log)
-  when the disk has less than `~min_free_gb` (2 GB) free.
+  applies). Both on by default, like the sessions of the current map.
+- The callbacks only append to buffers. A cloud waits for the odometry that covers it (up to 20 clouds, 2 s: FAST-LIO
+  answers late on a busy CPU) and a worker thread takes them in order; `scans_lost` in `~status` counts the clouds
+  whose odometry came later than that. The pose check runs before a cloud is decoded, so clouds that are neither a
+  keyframe nor used for the surface stream cost almost nothing. A 1 Hz timer settles pending keyframes and fsyncs.
+  Recording stops (error log) when the disk has less than `~min_free_gb` (2 GB) free.
 - Extrinsics come from tf (`base_link -> scan frame`, `base_link -> gps_link`, waited for 5 s at start) with the URDF
   values as fallback parameters (`~T_base_scan`, `~gnss_antenna_in_base`). The Ouster metadata hash comes from the
   latched `/ouster/metadata` topic.
@@ -215,7 +217,7 @@ SIGINT, 15 keyframes in 15 s at 1 m/s). Not yet run on the robot, so its CPU the
 
 ```bash
 python map_session_logger/scripts/session_from_bag.py <bag dir|bag file|bag zip> --out-root <sessions_root> \
-    --traj kiss=tum:<kiss_poses_tum.txt>:auto  [--traj fastlio=odom_bag:<fastlio_odom.bag>:-0.035] \
+    --traj kiss=tum:<kiss_poses_tum.txt>:auto  [--traj fastlio=odom_bag:<fastlio_odom.bag>] \
     [--start S] [--duration S] [--config <logger.yaml>] [--name <session> ...]
 ```
 Python 3.8+, no ROS. `--traj name=kind:path[:offset_s|auto[:max_stamp]]` (kind `tum` or `odom_bag`); one sequential
@@ -261,8 +263,8 @@ covariance.
   stamp + (w - 1) / w / 10 Hz = **+0.0999 s** (`:auto`). Check on the walk-test bag: consecutive keyframes overlay with
   a median nearest-neighbor distance of 0.079 m with +0.0999 s, against 0.107 m (0 s) and 0.111 m (+0.2 s).
 - FAST-LIO `/Odometry` is the pose of `body` = os_imu; the generator converts it to os_sensor with the metadata's
-  `imu_to_sensor_transform` (T_imu_sensor translation (-0.006253, 0.011775, -0.007645) m) and uses a -0.035 s offset
-  (measured against KISS-ICP on the 2026-11-30 runs, ±0.03 s).
+  `imu_to_sensor_transform` (T_imu_sensor translation (-0.006253, 0.011775, -0.007645) m) with no time offset: the pose
+  refers to its own stamp (FAST-LIO's rotation against the Ouster gyro: 0.000-0.001 s on three runs).
 
 ## Sessions from the multispectral captures (`session_from_mult.py`)
 

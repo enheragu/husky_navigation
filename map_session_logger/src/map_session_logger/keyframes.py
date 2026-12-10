@@ -198,6 +198,30 @@ class NoveltyFilter(object):
         return mask
 
 
+class ScanQueue(object):
+    """Scans waiting for the odometry that covers them: FAST-LIO answers a scan late, by several scans on a busy CPU.
+    add() them in time order; take() returns the oldest one the odometry has reached. Beyond max_scans the oldest is
+    dropped and counted in `lost`."""
+
+    def __init__(self, max_scans=20):
+        self.max_scans = int(max_scans)
+        self.q = collections.deque()
+        self.lost = 0
+
+    def __len__(self):
+        return len(self.q)
+
+    def add(self, t_end, scan):
+        self.q.append((float(t_end), scan))
+        if len(self.q) > self.max_scans:
+            self.q.popleft()
+            self.lost += 1
+
+    def take(self, t_odom):
+        """(t_end, scan), or None while the odometry (its last stamp, None before the first) has not reached any."""
+        return self.q.popleft() if self.q and t_odom is not None and self.q[0][0] <= t_odom else None
+
+
 class TimeBuffer(object):
     """Bounded time-sorted buffer of (stamp, value) with nearest / window queries."""
 
