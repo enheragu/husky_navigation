@@ -85,6 +85,7 @@ MISSION_DEFAULTS = {
                                       # 1 m short of the goal, then a 1091 m re-route offered)
     "blocked_wait_s": 10.0,
     "detour_retry_s": 2.0,
+    "detour_rejoin_reach_m": 1.0,     # the robot this close to the detour's rejoin point: the progress jumps there
     "max_reroutes": 3,
     "reroute_max_factor": 3.0,        # a re-route longer than max(this x the remaining length, the remaining +
     "reroute_max_extra_m": 150.0,     # this) waits BLOCKED (no_alternative "long_reroute") for the operator to accept
@@ -439,8 +440,11 @@ class Mission(object):
         """Continue from the nearest route point ahead of the progress; off the route, plan a connector on the graph
         to it and splice it in. Returns False (and pauses) when there is no way back to the route."""
         r, xy = self.route, np.asarray(pose[:2], float)
-        k0 = r.index_at(max(self.tracker.s - self.p["rejoin_back_m"], 0.0))
-        d = np.hypot(r.x[k0:] - xy[0], r.y[k0:] - xy[1])
+        # only inside the current leg: the way back past a fold can lie closer than the way out (fuzz v3 seed 3410441:
+        # 0.75 m from the way out, 0 m from the way back after a detour; the waypoint was skipped)
+        k0 = r.index_at(max(self.tracker.s - self.p["rejoin_back_m"], self.tracker.leg_start))
+        k1 = r.index_at(self.tracker.leg_end) + 1
+        d = np.hypot(r.x[k0:k1] - xy[0], r.y[k0:k1] - xy[1])
         # stretches about as close (the way out to a waypoint and the way back): the first one
         near = np.flatnonzero(d <= d.min() + self.rp["track_tie_m"])
         near = near[:int(np.argmax(np.r_[np.diff(near) > 1, True])) + 1]
@@ -490,6 +494,14 @@ class Mission(object):
         loc_go = st in ("OK", "DEGRADED") and pose_ok
         if pose_ok:
             s, xt = self.tracker.update(pose[:2])
+            if self.state == DETOUR and self.s_rejoin is not None and s < self.s_rejoin - 0.5:
+                # at the detour's rejoin point: the progress jumps there. A detour over an earlier stretch of the same
+                # leg pulls the windowed projection back along it, out of reach of the rejoin point (fuzz v3 seed
+                # 3410135: back from 12.9 to 5.6 m, the route resent from there, the loop driven again)
+                k = self.route.index_at(self.s_rejoin)
+                if math.hypot(pose[0] - self.route.x[k], pose[1] - self.route.y[k]) <= p["detour_rejoin_reach_m"]:
+                    self.tracker.seek(self.s_rejoin)
+                    s, xt = self.tracker.s, float(math.hypot(pose[0] - self.route.x[k], pose[1] - self.route.y[k]))
             if self.last_xy is not None:
                 self.travelled += math.hypot(pose[0] - self.last_xy[0], pose[1] - self.last_xy[1])
             self.last_xy = (pose[0], pose[1])

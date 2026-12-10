@@ -194,11 +194,12 @@ class CSpace(object):
 
 
 # ------------------------------------------------------------------------------------------------ elastic band
-def _band(P, floor_pt, floor_seg, movable, cs, p, iters, P0, tree, fracs, nar=None):
+def _band(P, floor_pt, floor_seg, movable, cs, p, iters, P0, tree, fracs, nar=None, keep=None):
     """Elastic band iterations (odd / even points alternately, so that each moved point's neighbours are fixed while
     it moves). floor_pt (N,): clearance kept by each point; floor_seg (N - 1,): by the segment k -> k + 1; P0 (N, 2):
     the graph route's points of the same indices (band check: the point's own original first, the whole graph route
-    through `tree` only when that is not enough)."""
+    through `tree` only when that is not enough). keep (N,): per point, the distance to a static obstacle it does not
+    give up (default lethal_keep_m)."""
     P = np.array(P, float)
     n = len(P)
     idx_all = np.flatnonzero(movable)
@@ -229,7 +230,11 @@ def _band(P, floor_pt, floor_seg, movable, cs, p, iters, P0, tree, fracs, nar=No
                 # gradient flips sign and would make the band jitter across a narrow passage)
                 ss = cs.push(np.r_[cur + gh * nrm, cur - gh * nrm], np.r_[ni, ni])
                 gn = (ss[:m] - ss[m:]) / (2.0 * gh)
-                push = wc * np.maximum(pref - d, 0.0) * np.minimum(np.maximum(gn, -1.0), 1.0)
+                # the deficit counts the static obstacles too: bins and trees filled inside the walkable floor do not
+                # lower d, and only lethal_keep_m kept the path off them (v0006, 55 routes: 337 m closer than 0.60 m to
+                # one with room beside, before 2026-12-09)
+                dp = np.minimum(d, cs._bilinear(cs.Dl, cur))
+                push = wc * np.maximum(pref - dp, 0.0) * np.minimum(np.maximum(gn, -1.0), 1.0)
                 step = step + push[:, None] * nrm
             else:
                 d = None
@@ -249,7 +254,7 @@ def _band(P, floor_pt, floor_seg, movable, cs, p, iters, P0, tree, fracs, nar=No
                 # cell, predeploy sim seed 106, TEB "trajectory is not feasible"; not between points already closer,
                 # in a cluttered passage that froze the band off the centre: more lethal cells under the footprint)
                 dlv = cs._bilinear(cs.Dl, np.r_[np.concatenate(Q), cur]).reshape(4 + 2 * nf, m)
-                ok &= (dlv[0] >= lk) | (dlv[0] >= dlv[-1] - 1e-3)
+                ok &= (dlv[0] >= (lk if keep is None else keep[idx])) | (dlv[0] >= dlv[-1] - 1e-3)
                 if nf:
                     ok &= np.all(dlv[3:3 + nf] >= lk - 1e-3, axis=0) | (np.minimum(dlv[0], dlv[1]) < lk)
                     ok &= np.all(dlv[3 + nf:-1] >= lk - 1e-3, axis=0) | (np.minimum(dlv[0], dlv[2]) < lk)
@@ -287,8 +292,14 @@ def door_passes(P, door, p):
     P = np.asarray(P, float)[:, :2]
     v = P - [door["x"], door["y"]]
     d = np.hypot(v[:, 0], v[:, 1])
+    fold = np.zeros(len(P), bool)
     if door.get("heading_deg") is None:
         u, touch = d, np.inf                                  # no doorway line: away from the door's centre and back
+        # ... or a fold of the path past the door's nearest point (out-and-back turning just behind the door: the
+        # path rises only ~0.25 m from the door before it turns back, too little to tell by the distance alone)
+        from nav_bringup import route_core as RC
+        sP = np.r_[0.0, np.cumsum(np.hypot(*np.diff(P, axis=0).T))]
+        fold[RC.fold_tips(P, sP, RC.merged({}))] = True
     else:
         h = math.radians(float(door["heading_deg"]))
         u, touch = np.abs(-math.sin(h) * v[:, 0] + math.cos(h) * v[:, 1]), 0.2
@@ -296,7 +307,8 @@ def door_passes(P, door, p):
     for a, b in _runs(d <= p["door_route_max_m"] + 0.5):
         w = u[a:b]
         before, after = np.minimum.accumulate(w), np.minimum.accumulate(w[::-1])[::-1]
-        turn = (w - np.maximum(before, after) >= 0.25) & (np.maximum(before, after) <= touch)
+        rise = w - np.maximum(before, after)
+        turn = ((rise >= 0.25) | (fold[a:b] & (rise >= 0.05))) & (np.maximum(before, after) <= touch)
         cuts = [0] + [int(a + i + np.argmax(w[i:j])) for i, j in _runs(turn)] + [len(P) - 1]
         for lo, hi in zip(cuts[:-1], cuts[1:]):
             i0, i1 = max(lo, a), min(hi + 1, b)
@@ -476,7 +488,10 @@ def shape_polyline(P0, cs, params=None, fixed=None, doors=(), nar=None):
     seg_f = np.minimum(floor[:-1], floor[1:])
     P = _band(P, floor, seg_f, ~fx, cs, p, p["fine_iters"], P0, tree, (0.5,), nar)
     if p["relax_iters"] > 0:
-        P = _band(P, floor, seg_f, ~fx, cs, dict(p, w_clear=0.0), p["relax_iters"], P0, tree, (0.5,), nar)
+        # contraction only: it keeps the margin to static obstacles the push won (up to clear_min_m), else it pulls
+        # the bends back to lethal_keep_m
+        keep = np.clip(cs._bilinear(cs.Dl, P), lk, p["clear_min_m"]) if lk > 0 else None
+        P = _band(P, floor, seg_f, ~fx, cs, dict(p, w_clear=0.0), p["relax_iters"], P0, tree, (0.5,), nar, keep)
     win = int(round(p["floor_window_m"] / step))
     lim = _running_min(np.minimum(floor, D0), win) - 0.03
     # static obstacles: lethal_keep_m, or what the (escaped) graph route had within +-floor_window_m if less. The band

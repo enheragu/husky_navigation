@@ -3,6 +3,7 @@
   python -m unittest discover -s nav_bringup/test
 """
 import json
+import math
 import os
 import sys
 import unittest
@@ -137,6 +138,22 @@ class TestRouteCore(unittest.TestCase):
         self.assertAlmostEqual(s, 27.8, delta=0.4)
         tr.seek(5.0)
         self.assertEqual((tr.leg, tr.s), (0, 5.0))
+
+    def test_fold_at_waypoint(self):
+        """A hook at a waypoint (a turn by 110 deg, short of fold_angle_deg) is a fold only there: driven to its tip, so
+        a detour past it cannot cut the waypoint (fuzz v3 seed 107: 119 deg at a re-route's junction, cut by a 1.2 m
+        detour). A 90 deg corner at a waypoint is not one."""
+        p = RC.merged({})
+        for turn, folds in ((110.0, [10.0]), (90.0, [])):
+            h = math.radians(turn)
+            s = np.arange(0.0, 10.01, 0.25)
+            x = np.r_[s, 10.0 + s[1:] * math.cos(h)]
+            y = np.r_[np.zeros(len(s)), s[1:] * math.sin(h)]
+            n = len(x)
+            a = RC.Route(x, y, np.zeros(n), np.zeros(n), np.full(n, 2.0), [], anchors=[len(s) - 1])
+            self.assertEqual([round(f, 1) for f in a.folds(p)], folds, turn)
+            free = RC.Route(x, y, np.zeros(n), np.zeros(n), np.full(n, 2.0), [])     # not at a waypoint: no fold
+            self.assertEqual(free.folds(p), [], turn)
 
     def test_static_cell_is_no_intrusion(self):
         """An isolated obstacle cell of the static map between two side rays is not an unexpected obstacle in a narrow

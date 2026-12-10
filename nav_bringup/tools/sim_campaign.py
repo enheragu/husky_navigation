@@ -25,8 +25,10 @@ nothing about the code. Each run measures the controller's late cycles (move_bas
 the simulator's own late physics steps, the /clock gaps and the stack's own missed-rate warnings in nav.log
 (move_base_flex "Calculation needs too much time", costmap "Map update loop missed its desired rate"); beyond
 STARVED_* the run is INCONC (its findings are listed, the run counts neither as a pass nor as a failure).
-A run BLOCKED without alternative for 120 s (blocked_giveup_s) with no person / barrier left or to come is a static
-block (a map place): it is stopped there as a budget timeout (WARN).
+The operator clears the way: standing people and barriers within 12 m of a robot BLOCKED without alternative for 60 s
+(operator_clear_s; 0: never) leave, so the rest of the route is tested too. Long re-routes (1-2 km on the campus) are
+not accepted here; mission_fuzz.py covers that. BLOCKED without alternative for 120 s (blocked_giveup_s) with none of
+them near is a static block: the run stops there as a budget timeout (WARN) and the finding names the map place.
 Failed runs keep their folder: scenario.json (+ seed), sim_summary.json, sim.bag (route manager status / events, gate
 state, every cmd_vel stage, truth, joystick, localization status, exe_path results), nav.log, ros_log/ (rosout);
 passing runs keep only scenario.json + sim_summary.json + result.json.
@@ -379,12 +381,20 @@ def sim_node():
             else:
                 self.blocked_since = None
 
-        def dynamic_over(self, t):
-            """True when no person / barrier of the scenario is present or still to come (absolute sim time t)."""
+        def near_dynamic(self, t, reach=12.0):
+            """The scenario's standing people and barriers present within reach (the live layer's half window) of the
+            robot at the absolute sim time t; walking people leave by themselves."""
+            out = []
             for q in self.sc.get("people", []) + self.sc.get("walls", []):
-                if "t1" not in q or q["t1"] > t:
-                    return False
-            return True
+                P = q["path"] if "path" in q else [q["p0"], q["p1"]]
+                if not q.get("t0", 0.0) <= t < q.get("t1", 1e12) or ("path" in q and len(P) > 1):
+                    continue
+                a, d = np.array(P[0], float), np.array(P[-1], float) - np.array(P[0], float)
+                c = np.array([self.x, self.y]) - a
+                u = min(max(float(c.dot(d)) / max(float(d.dot(d)), 1e-9), 0.0), 1.0)
+                if math.hypot(*(c - u * d)) <= reach:
+                    out.append(q)
+            return out
 
         def on_gate(self, m):
             d = json.loads(m.data)
@@ -465,13 +475,23 @@ def sim_node():
                     except rospy.ServiceException as ex:
                         self.events.append((self.now(), "sim: %s failed: %s" % (what, ex)))
                     self.events.append((self.now(), "sim: %s %s" % (what, val)))
-                giveup = float(self.sc.get("blocked_giveup_s", 120.0))
-                static_block = (self.blocked_since is not None and self.now() - self.blocked_since > giveup
-                                and not todo and self.dynamic_over(self.now()))
+                giveup, clear = float(self.sc.get("blocked_giveup_s", 120.0)), float(self.sc.get("operator_clear_s", 60.0))
+                since, now = self.blocked_since, self.now()
+                waited = now - since if since is not None else 0.0
+                near = self.near_dynamic(now) if waited > min(giveup, clear) else []
+                if near and 0 < clear < waited:
+                    for q in near:
+                        q["t1"] = now
+                    self.blocked_since = now                  # a static block only if it stays blocked without them
+                    budget += waited
+                    self.events.append((now, "sim: the operator clears the way (%d people / barriers)" % len(near)))
+                    near = []
+                    waited = 0.0
+                static_block = waited > giveup and not todo and not near
                 if r > budget or static_block:
                     timeout = True
                     self.events.append((self.now(), "sim: time budget exceeded, canceling" if not static_block else
-                                        "sim: BLOCKED without alternative for %.0f s with no person / barrier left: "
+                                        "sim: BLOCKED without alternative for %.0f s with no person / barrier near: "
                                         "a static block, giving up (counts as the budget timeout)" % giveup))
                     cl.cancel_goal()
                     cl.wait_for_result(rospy.Duration(5.0))
@@ -482,6 +502,7 @@ def sim_node():
                            "outcome": int(res.outcome) if res else -1, "message": res.message if res else "",
                            "distance_travelled_m": res.distance_travelled_m if res else None,
                            "duration_s": res.duration_s if res else None, "timeout": timeout,
+                           "static_block": [round(self.x, 1), round(self.y, 1)] if timeout and static_block else None,
                            "wall_s": round(time.time() - t_wall0, 1), "rate": rate}
             rospy.sleep(1.0)                                  # last status messages
             self.write()
@@ -637,7 +658,10 @@ def check(sc, d):
     if res.get("timeout"):
         why = "%s%s" % (last[1] if last else "?", " (no alternative: %s)" % last[5] if last and last[5] else "")
         lvl = "WARN" if last and last[1] == "BLOCKED" and last[5] else "FAIL"
-        F.append((lvl, "timeout", "not finished within the budget %.0f s; last state %s" % (sc["budget_s"], why)))
+        at = res.get("static_block")
+        F.append((lvl, "timeout", "%s; last state %s" % (
+            "static block at (%.1f, %.1f): no person or barrier near" % tuple(at) if at else
+            "not finished within the budget %.0f s" % sc["budget_s"], why)))
     if oc in ("FAILED", "REFUSED") and not code:
         F.append(("FAIL", "no_reason", "%s without a code: %s" % (oc, res.get("message"))))
     if oc == "FAILED" and not sc.get("permanent_obstacle_s") and not res.get("timeout"):

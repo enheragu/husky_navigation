@@ -44,6 +44,8 @@ ROUTE_MGR_DEFAULTS = {
                                     # path): the one nearest the progress wins, forward preferred
     "fold_angle_deg": 120.0,        # fold: the route turns back on itself by more than this (direction over +-
     "fold_window_m": 1.0,           #   fold_window_m), e.g. out to a waypoint and back; it is driven leg by leg
+    "fold_anchor_angle_deg": 100.0, # ... at a waypoint (route anchor), a turn by more than this is a fold too: a hook at
+                                    # a waypoint is driven to its tip, never cut by a detour (fuzz v3 seed 107: 119 deg)
     "fold_reach_m": 0.5,            # ... the next leg starts with the robot within this of the fold
     "static_cell_tol_m": 0.1,       # narrow passages: a live cell within this of an obstacle cell of the static map is
                                     # that obstacle (an isolated cell is missed by the side extents' rays)
@@ -54,6 +56,33 @@ def merged(params):
     p = dict(ROUTE_MGR_DEFAULTS)
     p.update(params or {})
     return p
+
+
+def fold_tips(P, s, p, anchors=()):
+    """Indices of the folds of the polyline P (N, 2) with arc lengths s (N,): poses where it turns back on itself
+    (fold_angle_deg over +-fold_window_m), one per fold, at its tip (both neighbours at +-fold_window_m farthest).
+    anchors: pose indices of the waypoints, folds already from a turn by more than fold_anchor_angle_deg."""
+    w, n = p["fold_window_m"], len(s)
+    if n < 3:
+        return []
+    P, s = np.asarray(P, float)[:, :2], np.asarray(s, float)
+    k = np.arange(n)
+    a = P - P[np.minimum(np.searchsorted(s, s - w), k)]
+    b = P[np.maximum(np.searchsorted(s, s + w, side="right") - 1, k)] - P
+    la, lb = np.hypot(a[:, 0], a[:, 1]), np.hypot(b[:, 0], b[:, 1])
+    cos = np.sum(a * b, 1) / np.maximum(la * lb, 1e-9)
+    hit = cos < math.cos(math.radians(p["fold_angle_deg"]))
+    ia = np.asarray([j for j in anchors if 0 <= j < n], int)
+    hit[ia] |= cos[ia] < math.cos(math.radians(p["fold_anchor_angle_deg"]))
+    hit &= (np.minimum(la, lb) > 0.1) & (s >= w / 2) & (s <= s[-1] - w / 2)
+    out, idx = [], np.flatnonzero(hit)
+    if len(idx) == 0:
+        return out
+    for run in np.split(idx, np.flatnonzero(np.diff(s[idx]) > w / 2) + 1):
+        j = int(run[np.argmax(np.minimum(la, lb)[run])])
+        if not out or s[j] - s[out[-1]] > w / 2:
+            out.append(j)
+    return out
 
 
 def arclen(x, y):
@@ -200,27 +229,9 @@ class Route(object):
                 "corridor_width_m": self.width[k:], "segments": segs}
 
     def folds(self, p):
-        """Arc lengths of the folds (poses where the path turns back on itself: fold_angle_deg, fold_window_m)."""
-        w, n = p["fold_window_m"], len(self.s)
-        if n < 3:
-            return []
-        P = np.c_[self.x, self.y]
-        k = np.arange(n)
-        a = P - P[np.minimum(np.searchsorted(self.s, self.s - w), k)]
-        b = P[np.maximum(np.searchsorted(self.s, self.s + w, side="right") - 1, k)] - P
-        la, lb = np.hypot(a[:, 0], a[:, 1]), np.hypot(b[:, 0], b[:, 1])
-        cos = np.sum(a * b, 1) / np.maximum(la * lb, 1e-9)
-        hit = (cos < math.cos(math.radians(p["fold_angle_deg"]))) & (np.minimum(la, lb) > 0.1)
-        hit &= (self.s >= w / 2) & (self.s <= self.length - w / 2)
-        out, idx = [], np.flatnonzero(hit)
-        if len(idx) == 0:
-            return out
-        for run in np.split(idx, np.flatnonzero(np.diff(self.s[idx]) > w / 2) + 1):
-            # the tip: both neighbours at +-w farthest from it
-            s = float(self.s[run[np.argmax(np.minimum(la, lb)[run])]])
-            if not out or s - out[-1] > w / 2:
-                out.append(s)
-        return out
+        """Arc lengths of the folds (poses where the path turns back on itself: fold_angle_deg, fold_window_m; at a
+        waypoint, fold_anchor_angle_deg)."""
+        return [float(self.s[j]) for j in fold_tips(np.c_[self.x, self.y], self.s, p, self.anchors)]
 
     def index_at(self, s):
         return int(np.clip(np.searchsorted(self.s, s), 0, len(self.s) - 1))

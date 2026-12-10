@@ -161,6 +161,27 @@
    "status": "regression",
    "found": "2026-12-07",
    "note": "the controller took the way back before the waypoint and drove 21 m off the progress, 50 s without progress (fixed 2026-12-07: leg by leg)"
+  },
+  {
+   "seed": 3410135,
+   "fuzz_version": 3,
+   "status": "regression",
+   "found": "2026-12-08",
+   "note": "nightly 2026-12-08: a detour driven back over an earlier stretch of the same leg to its rejoin point (the fold) pulled the progress back from 12.9 to 5.6 m; at the end of the detour the route was resent from there and the loop driven again, then 'no progress' (stuck). Fixed 2026-12-09: the progress jumps to the rejoin point when the robot is within detour_rejoin_reach_m of it (fails with the fix reverted: stuck at 138 s)"
+  },
+  {
+   "seed": 3410441,
+   "fuzz_version": 3,
+   "status": "regression",
+   "found": "2026-12-08",
+   "note": "nightly 2026-12-08: a resume after a detour rejoined the way back (0 m) instead of the way out (0.75 m) and skipped the waypoint. Fixed 2026-12-09: _rejoin searches only the current leg (fails with the fix reverted: waypoint at 77 s)"
+  },
+  {
+   "seed": 107,
+   "fuzz_version": 3,
+   "status": "regression",
+   "found": "2026-12-10",
+   "note": "predeploy 2026-12-10 (v0007): after a re-route the route went back 3.75 m to the junction node and turned by 119 deg (just short of fold_angle_deg), passing 1 m from the robot; a 1.2 m detour around a blockage past the junction rejoined at 9.0 m and skipped it. Fixed 2026-12-10: at a waypoint (route anchor) a turn by more than fold_anchor_angle_deg (100 deg) is a fold (route_core.fold_tips)"
   }
  ],
  "known_issues": [

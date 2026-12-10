@@ -148,7 +148,9 @@ move by a few meters between versions):
   farther than 20 m on average excluded);
 - an edge sequence of the current version: followed as is.
 
-Inferred (not-yet-driven) edges are refused unless `allow_inferred` (routing `driven_only`).
+Inferred (not-yet-driven) edges are refused unless `allow_inferred` (routing `driven_only`). Edges narrower than 0.91 m
+(p10 width, robot + 2 x 0.12 m; driven ones too) cost about 5.5 times their length (routing `min_width_m`, `w_tight`): a
+route takes such a squeeze only when there is no reasonable way round.
 
 **Shaping** (`path_shape.py`, route_manager.yaml `shape:`). The graph's edges are the skeleton of the walkable c-space
 with the driven tracks forced in, so a graph route zig-zags at junctions (the medial axis around tree pits on a plaza,
@@ -160,7 +162,8 @@ paved`; read once at start-up with the static obstacle mask, 2-5 s):
   at least min(`clear_min_m` 0.7 m, the graph route's own clearance within 1 m) from non-walkable ground (in a narrow
   passage at least the free-space centerline's clearance minus 6 cm, so the path is centered there instead of on the
   old track), never moves closer than `lethal_keep_m` (0.45 m) to a static obstacle unless it already was, and stays
-  within `band_m` (3 m) of the graph route. Moves are at most 5 cm per step and every segment is checked, so the band
+  within `band_m` (3 m) of the graph route. The last pass, contraction only, keeps the distance to static obstacles
+  that the push won, up to `clear_min_m`: where there is room, the path passes bins and trees at 0.6-0.7 m. Moves are at most 5 cm per step and every segment is checked, so the band
   cannot jump an obstacle (the topology, that is the graph's edge sequence, is kept). Start, waypoints, goal and points
   off the walkable ground (approach segments) stay put;
 - **escape**: where the graph route itself passes closer than `lethal_keep_m` to a static obstacle (a skeleton edge
@@ -250,9 +253,9 @@ DOOR_WAIT, DOOR_CROSSING, ALIGNING, and the terminal SUCCEEDED, FAILED, CANCELED
 | joystick in use (`/joy_teleop/cmd_vel` within 0.5 s: L1 + stick) | stop and PAUSE (`paused_by: joystick`; the joystick wins in twist_mux anyway); resumes on `~resume` (GUI «Reanudar») or a **fresh dead-man press after the takeover ended** (the gate's press counter grew since the pause: keeping L2 held while releasing L1 does not restart the robot) |
 | the gate's autonomy STOP latched (`/nav/cmd_gate/stop_latched`) | PAUSE (`paused_by: stop`, also over a takeover pause); only the STOP's release resumes it; `~resume` and new goals are refused while latched |
 | the gate holds the output (dead-man released, `/e_stop`, live layer stale: `cmd_gate.HOLD_REASONS`, from `~state`) | HELD: the controller is stopped, no stall / oscillation failure / re-route however long; continues as soon as the hold ends (FOLLOWING at once if the route had started) |
-| any resume after a pause / takeover | continue from the nearest route point AHEAD of the progress (at most `rejoin_back_m` 1 m behind it), never back to where the robot stopped; robot > `rejoin_max_offset_m` (2 m) off the route: a connector on the graph to that point is spliced in (none: stays PAUSED, `paused_by: offroute`); also when the resume first waits in HELD |
-| live obstacle inside the footprint swept along the next 6 m of the route (narrow passages: those protruding into the static free space within the footprint + 8 cm too; cells inside the robot's current footprint are ignored: it stands there) | detour: A* on the live grid inside the corridor (obstacles inflated 0.45 m, soft cost up to ~1 m from them, unknown cells +1 / m; in a narrow passage only inside it, above), from the robot to the first free route pose 2 m past the blockage, spliced into the path (<= 20 m longer). The detour must clear the whole blocked stretch: a blockage within the look-ahead after its rejoin point is planned past too (`detour_chain_max` 4), else no detour; without a detour, stop and wait. While it is driven, the detour itself is checked against the live layer and planned again when an obstacle appears on it (at most every `detour_retry_s`, 2 s) |
-| the route turns back on itself by more than 120° (`fold_angle_deg`), for example out to a waypoint and back along the same path | driven leg by leg: the controller gets the path up to the fold, and the progress, the blockage check and the detours stay inside the current leg, so the waypoint is not skipped. The next leg starts with the robot within 0.5 m (`fold_reach_m`) of the fold, or stuck / blocked within `goal_stuck_tol_m` (1.5 m) of it |
+| any resume after a pause / takeover | continue from the nearest route point AHEAD of the progress (at most `rejoin_back_m` 1 m behind it) on the current leg (never past the next waypoint), never back to where the robot stopped; robot > `rejoin_max_offset_m` (2 m) off the route: a connector on the graph to that point is spliced in (none: stays PAUSED, `paused_by: offroute`); also when the resume first waits in HELD |
+| live obstacle inside the footprint swept along the next 6 m of the route (narrow passages: those protruding into the static free space within the footprint + 8 cm too; cells inside the robot's current footprint are ignored: it stands there) | detour: A* on the live grid inside the corridor (obstacles inflated 0.45 m, soft cost up to ~1 m from them, unknown cells +1 / m; in a narrow passage only inside it, above), from the robot to the first free route pose 2 m past the blockage, spliced into the path (<= 20 m longer). The detour must clear the whole blocked stretch: a blockage within the look-ahead after its rejoin point is planned past too (`detour_chain_max` 4), else no detour; without a detour, stop and wait. While it is driven, the detour itself is checked against the live layer and planned again when an obstacle appears on it (at most every `detour_retry_s`, 2 s). Within `detour_rejoin_reach_m` (1 m) of the rejoin point the progress continues from there, even when the detour ran back over an earlier stretch of the route |
+| the route turns back on itself by more than 120° (`fold_angle_deg`), for example out to a waypoint and back along the same path; at a waypoint, by more than 100° (`fold_anchor_angle_deg`) | driven leg by leg: the controller gets the path up to the fold, and the progress, the blockage check and the detours stay inside the current leg, so the waypoint is not skipped. The next leg starts with the robot within 0.5 m (`fold_reach_m`) of the fold, or stuck / blocked within `goal_stuck_tol_m` (1.5 m) of it |
 | still blocked after 10 s (`blocked_wait_s`) | re-route: back along the blocked edge to the node behind the robot, then the graph without that edge (max 3 re-routes). A blockage on a segment without an edge (the approach from an off-graph robot, a connector) excludes the nearest edge; blocked again on an edge already excluded = boxed in: no alternative (never the same re-route twice). A blockage found again within `block_reentry_s` (20 s) with less than `block_reentry_m` (3 m) of progress is the same blockage: its 10 s keep counting, so a detour around a first blockage that runs into a second, undetourable one cannot restart the wait; once the wait is over the re-route goes before another detour try. `~status` `reroute_in_s` counts down |
 | no re-route left | `blocked_no_alternative`: `fail` (code default: FAILED) or `wait` (route_manager.yaml: stays BLOCKED with `no_alternative` for the operator: joystick past it then a fresh L2 press, another route, or cancel; continues by itself if it clears). Code `dest_blocked` when the excluded edge was the only way to a waypoint (the destination): `route blocked at edge 86, the only way to waypoint 1 (without it the nearest path is 88 m from it)` |
 | blocked with less than `reroute_min_remaining_m` (5 m) of the route left | no re-route (a detour of hundreds of meters for the last meters makes no sense): `no_alternative` / code `near_goal` (`route blocked 3 m before the goal: no re-route for the last metres`), handled as above (wait or fail) |
@@ -771,18 +774,19 @@ checked against the stretch they rejoin into) seeds 5 and 172 must be flagged. W
 core, 10 of 400 seeds of generator 2 fail.
 
 **2. Simulation campaign** (`tools/sim_campaign.py`; nightly `tools/sim_nightly.sh`). The real stack in `nav_sim` on
-simulated time (`/clock` at `--rate` x wall time; the simulator subclasses `nav_sim.Sim`), one random scenario per
-seed over the whole map: start on a driven edge, 1-3 waypoints (driven or, with allow_inferred, inferred), 30 % with a
-final heading, 40-260 m; people standing / beside / crossing / oncoming and barriers timed to meet the robot;
-dead-man releases, takeovers (then a fresh L2 press or «Reanudar»), STOP windows, LOST / DEGRADED. A start on a piece
-of the driven graph from which no request can be planned takes another start. Checks per run: outcome with reason,
-time budget, stuck (> 45 s still while driving), oscillation (state cycling, pivoting back and forth), collisions with
-the simulator's truth (static map obstacles; people contact while moving = WARN), gate output on `/cmd_vel` while it
-must be zero, speed caps. A run BLOCKED without alternative for 120 s with no person or barrier left or to come is a
-static block (a map place) and stops as a budget timeout (WARN). A failing run keeps scenario + seed, `sim.bag`, the
-node logs, rosout and, with `--blackbox`, the black box's incidents; `sim_campaign.py one <scenario.json> <out>`
-reproduces it. Report `summary.md` / `summary.json`; exit code 0 clean, 1 failing runs, 75 only INCONC runs, 2 master
-busy.
+simulated time (`/clock` at `--rate` x wall time; the simulator subclasses `nav_sim.Sim`), one random scenario per seed
+over the whole map: start on a driven edge, 1-3 waypoints (driven or, with allow_inferred, inferred), 30 % with a final
+heading, 40-260 m; people standing / beside / crossing / oncoming and barriers timed to meet the robot; dead-man
+releases, takeovers (then a fresh L2 press or «Reanudar»), STOP windows, LOST / DEGRADED. A start on a piece of the
+driven graph from which no request can be planned takes another start. Checks per run: outcome with reason, time budget,
+stuck (> 45 s still while driving), oscillation (state cycling, pivoting back and forth), collisions with the
+simulator's truth (static map obstacles; people contact while moving = WARN), gate output on `/cmd_vel` while it must be
+zero, speed caps. The simulated operator clears the way: standing people and barriers near a robot BLOCKED without
+alternative for 60 s leave, so the rest of the route is tested too. 120 s BLOCKED with none of them near is a static
+block: the run stops as a budget timeout (WARN) and the finding names the map place. A failing run keeps scenario +
+seed, `sim.bag`, the node logs, rosout and, with `--blackbox`, the black box's incidents; `sim_campaign.py one
+<scenario.json> <out>` reproduces it. Report `summary.md` / `summary.json`; exit code 0 clean, 1 failing runs, 75 only
+INCONC runs, 2 master busy.
 ```bash
 python nav_bringup/tools/sim_campaign.py campaign <out> --n 30 --seed0 100 --port 11501 --blackbox  # LATEST map, 0.5x
 python nav_bringup/tools/sim_campaign.py one <out>/c00105/scenario.json <repro dir> --rate 0.5

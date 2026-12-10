@@ -19,6 +19,7 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import sim_scan  # noqa: E402,F401  (sys.path for the repo's packages)
 
 from nav_bringup import mission as M  # noqa: E402
 from nav_bringup import path_shape as PS  # noqa: E402
