@@ -14,7 +14,8 @@
     summary.md/.json  triggers, mission / gate / localization state, last commands at each cmd_vel stage, mission
                       state transitions and events (core.build_summary)
 - throttled copies for the continuous light bag (launch/blackbox.launch, rosbag record --split): ~grid_topic ->
-  /blackbox/live_grid at grid_hz, ~costmap_topic -> /blackbox/local_costmap at costmap_hz;
+  /blackbox/live_grid at grid_hz, ~costmap_topic -> /blackbox/local_costmap at costmap_hz, ~local_plan_topics (TEB's
+  local trajectory) -> /blackbox/local_plan at local_plan_hz;
 - disk: <root>/incidents capped at incidents_max_gb, <root>/light at light_max_gb (oldest first); no heavy dump below
   min_free_gb free or beyond triggers/max_per_hour;
 - ~status (std_msgs/String JSON, 0.2 Hz): rings, incidents, disk; ~incident (String JSON) when one is written.
@@ -88,21 +89,28 @@ class BlackBox(object):
         self.last_incident = None
         self.write_s = None
         # throttled copies for the continuous light bag (decoded only there)
-        from nav_msgs.msg import OccupancyGrid
+        from nav_msgs.msg import OccupancyGrid, Path
         self.throttle = {}
-        for src, dst, hz in ((gp("~grid_topic", "/nav/live_traversability/grid"), "/blackbox/live_grid",
-                              gp("~grid_hz", 1.0)),
-                             (gp("~costmap_topic", "/move_base_flex/local_costmap/costmap"), "/blackbox/local_costmap",
-                              gp("~costmap_hz", 0.5))):
+        relays = [(gp("~grid_topic", "/nav/live_traversability/grid"), "/blackbox/live_grid", gp("~grid_hz", 1.0),
+                   OccupancyGrid),
+                  (gp("~costmap_topic", "/move_base_flex/local_costmap/costmap"), "/blackbox/local_costmap",
+                   gp("~costmap_hz", 0.5), OccupancyGrid)]
+        # the controller's local trajectory (TEB, one topic per move_base_flex controller; one runs at a time)
+        relays += [(t, "/blackbox/local_plan", gp("~local_plan_hz", 2.0), Path) for t in _split(gp(
+            "~local_plan_topics", "/move_base_flex/TebLocalPlannerROS/local_plan /move_base_flex/TebNarrow/local_plan "
+                                  "/move_base_flex/TebAlign/local_plan"))]
+        pubs = {}
+        for src, dst, hz, cls in relays:
             if src and float(hz) > 0:
-                self.throttle[src] = [rospy.Publisher(dst, OccupancyGrid, queue_size=1), 1.0 / float(hz), -1e18,
-                                      OccupancyGrid]
+                if dst not in pubs:
+                    pubs[dst] = rospy.Publisher(dst, cls, queue_size=1)
+                self.throttle[src] = [pubs[dst], 1.0 / float(hz), -1e18, cls]
         self.pub_status = rospy.Publisher("~status", String, queue_size=1, latch=True)
         self.pub_incident = rospy.Publisher("~incident", String, queue_size=5)
         topics = set(self.heavy_topics) | set(self.light_topics) | set(self.throttle) | {
             "/nav/route_manager/status", "/nav/cmd_gate/stop_latched", "/localization/status", "/localization/events",
             "/joy_teleop/joy", "/rosout_agg"}
-        topics -= {"/blackbox/live_grid", "/blackbox/local_costmap"} - set(self.light_topics)
+        topics -= {"/blackbox/live_grid", "/blackbox/local_costmap", "/blackbox/local_plan"} - set(self.light_topics)
         for tp_ in sorted(topics):
             rospy.Subscriber(tp_, rospy.AnyMsg, self.on_msg, callback_args=tp_, queue_size=2000 if tp_ in
                              self.heavy_topics else 200, buff_size=2 ** 24)

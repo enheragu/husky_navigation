@@ -18,7 +18,7 @@
        /odometry/wheel_fixed /husky_velocity_controller/odom /joint_states /imu/data /tf /tf_static
        /status /diagnostics_agg /gnss/fix /ouster/ptp_guard/status
        /nav/live_traversability/stats /move_base_flex/exe_path/goal /move_base_flex/exe_path/result
-       /blackbox/live_grid /blackbox/local_costmap /rosout_agg"/>
+       /blackbox/live_grid /blackbox/local_costmap /blackbox/local_plan /rosout_agg"/>
   <arg name="incident_button" default="-1" doc="/joy_teleop/joy button held 1 s = incident (-1: off)"/>
 
   <node pkg="nav_blackbox" type="blackbox_node" name="blackbox" output="screen" respawn="true">

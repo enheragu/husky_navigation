@@ -27,7 +27,8 @@ evidence); `/localization/{status,pose,events}`; FAST-LIO `/Odometry`; wheel odo
 `/husky_velocity_controller/odom`, `/joint_states`, `/imu/data`; `/tf`, `/tf_static`; the Husky's `/status`
 (battery, e-stop), `/diagnostics_agg`, `/gnss/fix`, `/ouster/ptp_guard/status`; `/nav/live_traversability/stats`;
 `/move_base_flex/exe_path/{goal,result}`; `/blackbox/live_grid` (the live traversability grid at `grid_hz` 1 Hz,
-republished by the node) and `/blackbox/local_costmap` (`costmap_hz` 0.5 Hz); `/rosout_agg`.
+republished by the node), `/blackbox/local_costmap` (`costmap_hz` 0.5 Hz) and `/blackbox/local_plan` (TEB's local
+trajectory of the running controller, `local_plan_hz` 2 Hz); `/rosout_agg`.
 
 **Why an own RAM ring, not rosbag_snapshot.** `ros-noetic-rosbag-snapshot` (C++) would buffer the packets with less
 CPU, but it adds an apt package on the robot and its trigger writes synchronously from the node that buffers; the
