@@ -38,6 +38,7 @@ from nav_gui import basemap
 from nav_gui.apilog import ApiLog, summarize_body, summarize_response
 from nav_gui.control import ControlLease
 from nav_gui.goals import Destinations, eta_s, planner_failure
+from nav_gui.listen import listen_host
 from nav_gui.model import clean
 from nav_gui.pois import PoiStore
 from nav_gui.refroutes import RefRoutes
@@ -849,5 +850,7 @@ def create_app(backend, routes_dir, title="Navegaci√≥n", subtitle="Husky A200 ‚Ä
 
 
 def serve(app, sio, em, host="::", port=5053):
+    """The web server (blocks). "::" = dual stack, or IPv4 only on a host without IPv6 (listen.listen_host)."""
+    host = listen_host(host)
     sio.start_background_task(em.run)
     sio.run(app, host=host, port=port, debug=False, use_reloader=False, allow_unsafe_werkzeug=True)

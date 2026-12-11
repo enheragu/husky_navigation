@@ -577,8 +577,9 @@ start the SLAM and the autonomy). By hand, start it in a `tmux` or `screen` (it 
 robot.launch it starts is in its own session and survives a GUI restart.
 
 **Network access.** The GUI listens dual-stack, so besides the WiFi or LAN IP it is reachable over the Husarnet VPN by
-host name (IPv6 only, names in `/etc/hosts`). No authentication (same as the cameras GUI): only expose it on private
-networks.
+host name (IPv6 only, names in `/etc/hosts`). On a host without IPv6 (the Husky boots with `ipv6.disable=1`) it
+listens on IPv4 only (`0.0.0.0`) and logs a warning. No authentication (same as the cameras GUI): only expose it on
+private networks.
 
 **PC, closed-loop simulation with the real stack** (RoboStack env + the catkin workspace; private master, not 11311):
 

@@ -1,11 +1,12 @@
 """Pure-Python parts of the navigation GUI (no ROS, no Flask): the "why" explanation, the action card and payloads
 (model.py), destinations snapped to the path graph (goals.py), marked points with the map (pois.py), the API debug
 log (apilog.py), the local occupancy image (livemap.py), saved routes (routes_store.py), robot.launch control
-(modes.py), CPU helpers (health.py). stdlib unittest; Python 3.8 and 3.12; numpy + Pillow (+ nav_bringup /
-umh_map_builder sources).
+(modes.py), CPU helpers (health.py), the web server's address (listen.py). stdlib unittest; Python 3.8 and 3.12;
+numpy + Pillow (+ nav_bringup / umh_map_builder sources).
 
   python -m unittest discover -s nav_gui/test -p 'test_*.py'
 """
+import errno
 import io
 import json
 import math
@@ -17,6 +18,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -33,6 +35,7 @@ from nav_gui.apilog import ApiLog, summarize_body, summarize_response  # noqa: E
 from nav_gui.goals import Destinations, planner_failure  # noqa: E402
 from nav_gui.model import NavModel, Trail, card, clean, door_width_line, explain, gap_text  # noqa: E402
 from nav_gui import husky as HK  # noqa: E402
+from nav_gui import listen  # noqa: E402
 from nav_gui.control import ControlLease  # noqa: E402
 from nav_gui.pois import PoiStore, door_warning  # noqa: E402
 from nav_gui.refroutes import RefRoutes, normalize  # noqa: E402
@@ -871,6 +874,36 @@ class TestHealth(unittest.TestCase):
         time.sleep(0.02)
         self.assertEqual(list(s.sample(time.monotonic())["nodes"]), ["/nav_gui"])
         self.assertIn("/", [d["path"] for d in H.disks({"sistema": "/", "nada": "/no/such/path"}).values()])
+
+
+class TestListenHost(unittest.TestCase):
+    """"::" (dual stack) falls back to 0.0.0.0 on a host without IPv6 (the Husky boots with ipv6.disable=1)."""
+
+    def run_with(self, host, ipv6):
+        real, logged = listen.socket.socket, []
+
+        def fake(family=listen.socket.AF_INET, *a, **k):
+            if family == listen.socket.AF_INET6 and not ipv6:
+                raise OSError(errno.EAFNOSUPPORT, "Address family not supported by protocol")
+            return real(listen.socket.AF_INET, *a, **k)   # never touches the test host's IPv6
+
+        with mock.patch.object(listen.socket, "socket", side_effect=fake) as sock:
+            out = listen.listen_host(host, log=logged.append)
+        return out, logged, sock.call_count
+
+    def test_no_ipv6_falls_back_to_ipv4(self):
+        out, logged, _ = self.run_with("::", ipv6=False)
+        self.assertEqual(out, "0.0.0.0")
+        self.assertEqual(len(logged), 1)
+        self.assertIn("WARNING", logged[0])
+        self.assertIn("0.0.0.0", logged[0])
+
+    def test_dual_stack_kept_with_ipv6(self):
+        self.assertEqual(self.run_with("::", ipv6=True)[:2], ("::", []))
+
+    def test_other_hosts_untouched(self):
+        for h in ("0.0.0.0", "127.0.0.1", "::1"):
+            self.assertEqual(self.run_with(h, ipv6=False), (h, [], 0))
 
 
 if __name__ == "__main__":

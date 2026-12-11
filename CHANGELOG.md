@@ -26,6 +26,7 @@ Versioning note: semantic versioning. Minor releases mark visible feature jumps;
 - Bugfix: routes keep 0.6-0.7 m from bins, trees and other fixed objects where there is room; before, they could pass at 0.45 m.
 - Bugfix: resuming after a pause or a detour no longer skips the next waypoint of an out-and-back route or of a sharp turn (over 100°), and a detour that runs back along the route no longer makes the robot drive the same loop again.
 - Bugfix: GUI line between map tiles at half zooms, negative speed when reversing, nav_gui listed twice in the CPU table, FAST-LIO shown at 0 Hz in the simulation.
+- Bugfix: the GUI did not start on the robot, which has IPv6 turned off; it now listens on IPv4 only there, with a warning. If its web server fails, the node exits and is restarted instead of running without it.
 
 ## [0.1.0](https://github.com/enheragu/husky_navigation/tree/v0.1.0) - 2026-12-04
 

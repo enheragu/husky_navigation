@@ -72,9 +72,21 @@ def main():
     rospy.loginfo("nav_gui: http://%s:%d (map %s, routes %s, API log %s, mode control %s)", host, port,
                   be.map_version, gp("~routes_dir", a.routes), app.extensions["nav_gui_api_log"].path,
                   be.modes.backend)
-    threading.Thread(target=serve, args=(app, sio, em, host, port), daemon=True).start()
+    failed = []
+
+    def serve_or_exit():       # a dead server thread must end the node, so roslaunch respawns it (nav_gui.launch)
+        try:
+            serve(app, sio, em, host, port)
+        except (Exception, SystemExit) as e:   # werkzeug exits (SystemExit) when the port is taken
+            rospy.logfatal("nav_gui: web server on %s port %d failed: %r", host, port, e)
+            failed.append(e)
+            rospy.signal_shutdown("web server failed")
+
+    threading.Thread(target=serve_or_exit, daemon=True).start()
     rospy.spin()
     em.running = False
+    if failed:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
