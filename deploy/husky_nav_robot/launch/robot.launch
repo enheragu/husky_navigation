@@ -4,7 +4,7 @@
        ekf_se_map / navsat_transform). It starts none of their nodes: no Ouster driver, no wheel odometry, no EKF, no
        twist_mux. Run by the services of test_utils, started from the web manager or the navigation GUI:
          slam.service      mode:=localize
-         autonomy.service  mode:=autonomy allow_arm:=true
+         autonomy.service  mode:=autonomy allow_arm:=true armed_topic:=/nav/cmd_vel
        or by hand in a terminal (docs/robot_runbook.md; deploy/check_robot.sh first), never both at once.
 
        mode:=record    FAST-LIO (/Odometry, respawn) + map_session_logger (one session per run in sessions_root): on
@@ -18,7 +18,8 @@
        mode:=nav       localize + autonomy in one launch.
                        autonomy / nav: DRY RUN unless armed:=true: the gate publishes /nav/cmd_vel_dryrun, which nothing listens to
                        (shadow:=true: also ignore the joystick, to compare with the operator's driving).
-                       armed:=true publishes to armed_topic (/cmd_vel = twist_mux "external", priority 1, today) and
+                       armed:=true publishes to armed_topic (/cmd_vel = twist_mux "external", priority 1, or
+                       /nav/cmd_vel = the autonomy's own input, priority 5, as autonomy.service runs it) and
                        needs an autonomy dead-man: deadman_axis:=2 (default: the DS4's L2 trigger held, ds4drv layout
                        measured in the 2026-11-30 bags, docs/nav_gui.md; the whole safety control on the left hand:
                        L2 held = autonomy, L1 + left stick = takeover) or deadman_button:=N, or no_deadman:=true.
@@ -47,7 +48,8 @@
   <arg name="near_slow_m" default="3.0"/>
   <arg name="armed" default="false"/>
   <arg name="armed_topic" default="/cmd_vel"
-       doc="twist_mux input when armed: /cmd_vel today; /nav/cmd_vel once the twist_mux proposal is applied"/>
+       doc="twist_mux input when armed: /cmd_vel ('external', priority 1) or /nav/cmd_vel (the autonomy's own input,
+            priority 5, from husky_manager's control extras; autonomy.service passes it)"/>
   <arg name="deadman_button" default="-1" doc="/joy_teleop/joy button index that must be held for autonomy"/>
   <arg name="deadman_axis" default="2"
        doc="/joy_teleop/joy axis that must be held for autonomy: 2 = DS4 L2 trigger (+1 released, -1 pressed); -1: none"/>

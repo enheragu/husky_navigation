@@ -288,8 +288,18 @@ if "/twist_mux" in nodes:
     try:
         topics = rospy.get_param("/twist_mux/topics")
         desc = ", ".join("%s:%s/%s" % (d.get("name"), d.get("topic"), d.get("priority")) for d in topics)
-        has_nav = any(d.get("topic", "").strip("/") == "nav/cmd_vel" for d in topics)
-        out("info", "twist_mux inputs %s; armed_topic for robot.launch: %s" % (desc, "/nav/cmd_vel" if has_nav else "/cmd_vel"))
+        nav_in = [d for d in topics if d.get("topic", "").strip("/") == "nav/cmd_vel"]
+        if not nav_in:
+            out("WARN", "twist_mux inputs %s: no nav/cmd_vel, the autonomy unit's input (husky_base started without "
+                "husky_manager's config/husky_control_extras.yaml?); by hand, robot.launch armed_topic:=/cmd_vel" % desc)
+        else:
+            p_nav = nav_in[0].get("priority", 0)
+            low = [d.get("name") for d in topics if d.get("name") in ("joy", "kb", "interactive_marker")
+                   and d.get("priority", 0) <= p_nav]
+            if low:
+                out("FAIL", "twist_mux inputs %s: %s not above the autonomy's nav/cmd_vel" % (desc, ", ".join(low)))
+            else:
+                out("OK", "twist_mux inputs %s: the autonomy's nav/cmd_vel below every human input" % desc)
     except Exception:
         out("info", "twist_mux running (inputs not readable)")
 else:

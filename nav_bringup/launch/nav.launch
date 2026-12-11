@@ -9,7 +9,9 @@
        rule, checked by the gate). -->
   <arg name="map_root" default="/home/administrator/maps/umh"/>
   <arg name="map_version" default="LATEST"/>
-  <arg name="cmd_vel_out" default="/cmd_vel" doc="twist_mux input of the robot ('external', priority 1); proposal: /nav/cmd_vel"/>
+  <arg name="cmd_vel_out" default="/cmd_vel"
+       doc="twist_mux input of the robot: /cmd_vel ('external', priority 1) or /nav/cmd_vel (the autonomy's own input,
+            priority 5)"/>
   <arg name="armed" default="false" doc="false: publish to cmd_vel_dryrun (nothing listens) until armed"/>
   <arg name="cmd_vel_dryrun" default="/nav/cmd_vel_dryrun"/>
   <arg name="allow_arm" default="false" doc="arming / disarming at run time (/nav/cmd_gate/set_armed)"/>

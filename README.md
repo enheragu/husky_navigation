@@ -61,7 +61,7 @@ flowchart TB
     MBF ==> GATE
     GUI -->|"STOP · arm"| GATE
     JOY -->|"L2 held"| GATE
-    GATE ==>|"/cmd_vel, armed"| MUX
+    GATE ==>|"/nav/cmd_vel, armed"| MUX
     JOY ==>|"teleop has priority"| MUX
     LL ~~~ GUI
     MBF ~~~ JOY
@@ -184,7 +184,7 @@ of them run from `deploy/predeploy_check.sh` (about 85 min, `--quick` about 20-2
 | [lidar_localization.md](docs/lidar_localization.md) · [wheel_odom_fix.md](docs/wheel_odom_fix.md) | Localization and odometry |
 | [map_session_logger.md](docs/map_session_logger.md) · [umh_map_builder.md](docs/umh_map_builder.md) · [traversability_and_paths.md](docs/traversability_and_paths.md) | Sessions, map versions, map products and the path graph |
 | [nav_bringup.md](docs/nav_bringup.md) · [nav_gui.md](docs/nav_gui.md) · [nav_blackbox.md](docs/nav_blackbox.md) | Navigation stack, GUI, black box |
-| [husky_manager_integration.md](docs/husky_manager_integration.md) | How the stack fits in the robot's services (odometry, SLAM, autonomy, GUI) and what is still to change on the robot (recorder, twist_mux input, joystick) |
+| [husky_manager_integration.md](docs/husky_manager_integration.md) | How the stack fits in the robot's services (odometry, SLAM, autonomy, GUI), the SLAM recorder, the autonomy's twist_mux input and what is still to change on the robot (joystick) |
 | [husky_nav_replay.md](docs/husky_nav_replay.md) | Offline replay of recorded Ouster packets |
 
 Changes between versions: [CHANGELOG.md](CHANGELOG.md).

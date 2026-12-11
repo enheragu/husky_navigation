@@ -33,7 +33,9 @@ destination or a route on a web map, and the robot plans along known paths and a
    and zeroed) sits between move_base_flex and twist_mux. Near unexplained obstacles (live obstacles more than 0.5 m
    from static-map structure, for example people) within 3 m of the footprint the speed is capped at 0.3 m/s (the
    route manager computes it, the gate applies it). Velocity path: dry run by default to `/nav/cmd_vel_dryrun`; armed
-   (a dead-man is required) to `/cmd_vel`, or to `/nav/cmd_vel` once twist_mux has that input ([husky_manager_integration.md](husky_manager_integration.md)). The gate also
+   (a dead-man is required) to `/nav/cmd_vel`, the autonomy's own twist_mux input, in the autonomy unit, and to
+   `/cmd_vel` in a robot.launch by hand unless `armed_topic:=/nav/cmd_vel`
+   ([husky_manager_integration.md](husky_manager_integration.md)). The gate also
    holds the STOP latch (GUI or optional joystick button; released only explicitly: «Reanudar» in the GUI, its
    service or the optional resume button) and the run-time arming. Dead-man = L2 held with fresh `/joy` messages (a
    controller silent for more than 0.5 s counts as released); L2 released = route HELD, it continues on the next
@@ -92,9 +94,9 @@ destination or a route on a web map, and the robot plans along known paths and a
 - Wheel speed scale 0.944 (`wheel_odom_fix` `speed_scale`: the wheels over-read ~6 %, measured against the LiDAR
   odometry on straight segments).
 - Autonomy velocity path: move_base_flex publishes on `/cmd_vel` by default (= twist_mux `external`, priority 1): it
-  is remapped (`/nav/cmd_vel_raw`) so that only `nav_bringup`'s velocity gate reaches twist_mux (currently through
-  `/cmd_vel`; proposal: a dedicated `nav/cmd_vel` input at priority 5). The robot's twist_mux: joystick 10 (enable
-  button 4, turbo 5), keyboard 9, interactive marker 8, `cmd_vel` 1, `e_stop` lock 255. Never run husky_manager's old
+  is remapped (`/nav/cmd_vel_raw`) so that only `nav_bringup`'s velocity gate reaches twist_mux (through its own input
+  `nav/cmd_vel` in the autonomy unit). The robot's twist_mux: joystick 10 (enable button 4, turbo 5), keyboard 9,
+  interactive marker 8, `nav/cmd_vel` 5 (husky_manager), `cmd_vel` 1, `e_stop` lock 255. Never run husky_manager's old
   `nav.launch` together with nav_bringup (its move_base also publishes `/cmd_vel`). The gate rejects a configured
   `max_speed` of 0.79 m/s or more.
 - For navigation, `lidar_localization` `~transform_tolerance` >= 0.3 s (with 0.1 s, the node default, TEB fails on a

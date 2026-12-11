@@ -118,11 +118,7 @@ info: `rosconsole set /husky_node ros.husky_base info`. Bag + CSV + overflow_*.t
 
 ```bash
 $D/check_robot.sh --mode record
-# SLAM recorder (if it already has the topics of husky_manager_integration.md, «Recorder»):
-/media/administrator/data/rosbags/record_slam_bag.sh start
-# if it does NOT have them, also a small bag with ours:
-rosbag record -O /media/administrator/data/rosbags/nav_$(date +%F_%H%M).bag /odometry/wheel_fixed /odometry/dead_reckoning \
-  /Odometry /localization/status /localization/pose /localization/events /rosout_agg
+$D/record_slam_bag.sh start          # SLAM bag, with our topics (husky_manager_integration.md, «Recorder»)
 roslaunch husky_nav_robot robot.launch mode:=record
 python3 $NAV/wheel_odom_fix/tools/encoder_check.py --window 30    # optional, live
 ```
@@ -135,7 +131,7 @@ and a new session that grows by ~1 keyframe per meter:
 Route: ~15 min, at least 10 min at >= 0.85 m/s (turbo) to trigger the fault; part of it along the already mapped route
 (day / night of 2026-11-30: exit hall -> outer loop), so that the session closes loops with the map, and some new
 stretch (map growth). At the end: Ctrl-C in robot.launch (the session is closed: `closed: true` in `$S/session.yaml`),
-stop the recorder (`record_slam_bag.sh stop`) and
+stop the recorder (`$D/record_slam_bag.sh stop`) and
 `python3 $NAV/map_session_logger/scripts/session_tool.py info $S`.
 
 Abort the test (not the robot): `/Odometry` < 9 Hz sustained, CPU idle < 25 %, the logger without keyframes while the
@@ -182,8 +178,9 @@ Back at the lab: copy the sessions and the bags to the PC ([After each outing](#
 ## Outing 2: first autonomous routes
 
 Follows the test plan of [nav_bringup.md](nav_bringup.md#first-robot-test-plan). Requirements: outing 1 without open
-problems, navigation packages installed, `check_robot.sh --mode nav` without FAIL, ideally with the twist_mux
-input of husky_manager_integration.md (then `armed_topic:=/nav/cmd_vel` in everything below; without it, `/cmd_vel`).
+problems, navigation packages installed, `check_robot.sh --mode nav` without FAIL and without the twist_mux warning
+(the autonomy's input `nav/cmd_vel` of husky_manager_integration.md: the autonomy unit drives through it, and by hand
+`armed_topic:=/nav/cmd_vel` does the same).
 Routes on the wide path of the 2026-11-30 outings (scenario S1; 140 m on v0005, edges 106-38-104-103-179-35-101-32-33-152,
 corridor at least 4.2 m wide): start 38.276495, -0.689117; end 38.276308, -0.690523; a 41 m stretch from the square to
 38.276506, -0.689494 (map x, y in v0005: (93, -27.2), (-30, -48), (60, -26)). Use the lat/lon: they work in any map
@@ -217,7 +214,7 @@ be OK with the robot still in the map). For each case, measure the time until th
 | walk away with the controller until the Bluetooth link is lost, with L2 pressed | they stop within ~0.5 s of losing the link; **measure how long it takes** (if ds4drv / BlueZ take more than 1 s to declare the controller lost, see husky_manager_integration.md item 7 before going on) |
 | L1 + stick with L2 pressed; release L1 keeping L2 | the route is PAUSED and does NOT restart; release and press L2 again -> it continues |
 | STOP in the GUI with L2 pressed | they stop at once, the button reads «STOP ACTIVO» and the card «STOP activado»; L2 does not release it; the controller (L1 + stick) still commands; «Reanudar» -> it continues |
-| disarm in the GUI | they stop; `/cmd_vel` no longer receives the autonomy |
+| disarm in the GUI | they stop; `/nav/cmd_vel` no longer receives the autonomy |
 
 Abort if the wheels turn without L2 pressed, if any case takes more than 1 s to stop or if the controller does not take
 over.
@@ -232,9 +229,8 @@ route of the square stretch; the operator drives along the route with the contro
 ground or the tree crowns.
 
 **Step 2 (controller chain, robot on the ground, still)**:
-`roslaunch husky_nav_robot robot.launch mode:=nav armed:=true max_speed:=0.2` (dead-man L2; add
-`armed_topic:=/nav/cmd_vel` if twist_mux has that input), or from the GUI:
-«Navegar» and then «Armar». Without a route: `/cmd_vel` (or `/nav/cmd_vel`) silent. A 5 m route from the GUI: the robot
+`roslaunch husky_nav_robot robot.launch mode:=nav armed:=true max_speed:=0.2 armed_topic:=/nav/cmd_vel` (dead-man L2),
+or from the GUI: «Navegar» and then «Armar». Without a route: `/nav/cmd_vel` silent. A 5 m route from the GUI: the robot
 does NOT move until L2 is pressed; on release it stops in < 0.1 s and continues on the next press; L1 with the stick
 centered -> twist_mux picks the joystick, the robot stops, the mission goes to PAUSED; releasing L1 with L2 pressed does
 NOT start it; release and press L2 again -> it continues from where it is (it does not go back). Repeat the GUI STOP

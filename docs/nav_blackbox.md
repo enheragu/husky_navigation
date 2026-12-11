@@ -16,7 +16,7 @@ on the robot.
 | incident folder | on a trigger, after `post_s` 15 s: `heavy.bag` [T-80 s, T+15 s] (`heavy_pre_s`) + `ouster_metadata.json`, `light.bag` [T-180 s, T+15 s] (`light_pre_s`) + the last message of each latched topic (route GeoJSON, `/tf_static`, STOP latch, corridor), `rosout.txt`, `gui_api.jsonl` (the GUI's API log lines of the window), `summary.md` / `summary.json` | `<root>/incidents/<date>_<time>_<kind>/`, capped at `incidents_max_gb` 30 GB (oldest folder first) | heavy.bag 1.15 GB (lz4) for 95 s; writing ~15 s at ~1 core, the folder complete ~30 s after the trigger |
 
 `<root>` = `/media/administrator/data/blackbox` (robot.launch `blackbox_root`). For comparison the SLAM recorder
-(`record_slam_bag.sh`) writes 968 MB/min (58 GB/h, 99 % Ouster packets).
+(`deploy/record_slam_bag.sh`) writes 968 MB/min (58 GB/h, 99 % Ouster packets).
 
 **Light topics** (`launch/blackbox.launch`, rates from the 2026-11-30 bags and the shadow runs): route manager
 `status` / `events` / `route_geojson` / `corridor` / `follow_route/{goal,result,cancel}`; gate `state` /

@@ -7,7 +7,7 @@ husky_navigation adds three of them and one package to the localization:
 |---|---|---|
 | `localization` (husky_manager) | `wheel_odom_fix` of this repository + the EKFs and navsat: `/odometry/wheel_fixed`, `/odometry/dead_reckoning`, `/odometry/combined`, TF `odom -> base_link` | yes |
 | `slam` | `robot.launch mode:=localize`: FAST-LIO, localization in the map, map session, black box | on demand |
-| `autonomy` | `robot.launch mode:=autonomy allow_arm:=true`: nav_bringup, always disarmed at the start | never |
+| `autonomy` | `robot.launch mode:=autonomy allow_arm:=true armed_topic:=/nav/cmd_vel`: nav_bringup, always disarmed at the start | never |
 | `nav_gui` | the navigation GUI (port 5053), `mode_control:=systemd` | yes |
 
 - **Three layers.** The odometry is always on: the captures store it and the SLAM needs its TF. The autonomy starts the
@@ -21,51 +21,36 @@ husky_navigation adds three of them and one package to the localization:
 - **Safe shutdown** (test_utils `husky_safe_shutdown.sh`): the autonomy first, then the captures and the SLAM, which
   closes its map session and the black box.
 
-Still to do, all of it on files that live only on the robot:
+The SLAM recorder and the autonomy's input in twist_mux, which once lived only on the robot, are now in repositories
+(the two sections below). Still to do, on a file that lives only on the robot:
 
 | change | where | needed for |
 |---|---|---|
-| [extra topics in the recorder](#recorder-mediaadministratordatarosbagsrecord_slam_bagsh) | `rosbags/record_slam_bag.sh` | outings recorded with the SLAM bag |
-| [input of its own in twist_mux](#twist_mux-a-dedicated-autonomy-input-robots-husky_control-config) | husky_control's twist_mux config | armed runs (until then `/cmd_vel`, priority 1) |
 | [joystick autorepeat and Bluetooth loss](#joystick-autorepeat-and-bluetooth-loss-robots-husky_control-teleop--ds4drv) | husky_control teleop / ds4drv config | armed runs, if the runbook's out-of-range test is slow |
 
-## Recorder (`/media/administrator/data/rosbags/record_slam_bag.sh`)
+## Recorder (`deploy/record_slam_bag.sh`)
 
-The script lives only on the robot (not in a repo), so this is the list to append to its `rosbag record` topics. Its
-current list (record.log of the 2026-11-30 and 2026-12-04 bags): /cmd_vel /diagnostics_agg /event /gnss/*
-/husky_velocity_controller/* /imu/* /joint_states /joy_teleop/* /navsat/gps_filtered /odometry/* /ouster/imu
-/ouster/*_packets /ouster/ptp_guard/status /status /tf /tf_redundant /tf_static /time_reference. The additions are
-small (< 0.1 MB/s together); topics nobody publishes are simply absent from the bag.
-
+The SLAM bag of an outing: the raw data of the robot (Ouster packets, IMUs, wheels, GNSS, TF) and the topics of this
+stack, one folder per recording in `/media/administrator/data/rosbags/slam_<date>_<time>`. It is a development tool,
+run by hand on the robot, with no button in the web manager:
 ```bash
-# husky_navigation (docs/husky_manager_integration.md): outing 1 = the first two lines, outing 2 = all
-NAV_TOPICS="/odometry/wheel_fixed /Odometry \
-  /localization/status /localization/pose /localization/odometry /localization/events /initialpose /diagnostics \
-  /nav/route_manager/status /nav/route_manager/events /nav/route_manager/route_geojson /nav/route_manager/active \
-  /nav/route_manager/speed_limit /nav/cmd_gate/state /nav/cmd_gate/stop_latched /nav/cmd_vel_raw /nav/cmd_vel_dryrun \
-  /nav/cmd_vel /e_stop /map_session_logger/status \
-  /nav/live_traversability/grid /nav/live_traversability/stats /move_base_flex/local_costmap/costmap \
-  /move_base_flex/exe_path/goal /move_base_flex/exe_path/result /move_base_flex/exe_path/status \
-  /move_base_flex/TebLocalPlannerROS/local_plan /rosout_agg"
-rosbag record ... <existing topics> $NAV_TOPICS
+~/eeha/husky_navigation/deploy/record_slam_bag.sh start | stop | status
 ```
-`/Odometry` (FAST-LIO, 10 Hz) makes the bag self-contained for the odometry comparisons without re-running FAST-LIO;
-the map sessions are written by map_session_logger, not by the bag. Not recorded on purpose: `/cloud_registered*`
-and `/nav/live_traversability/obstacles|clearing` (recomputable from the packets), `/umh_map/global_costmap` (the
-whole map, 4.5 MB per message; it is the version's `products/costmap`).
+The topics are listed only in the script (`TOPICS`, and `NAV_TOPICS` for this stack), together with what is left out
+on purpose. `/Odometry` (FAST-LIO, 10 Hz) makes the bag self-contained for the odometry comparisons without
+re-running FAST-LIO; the map sessions are written by map_session_logger, not by the bag. The script replaces the copy
+that lived only on the data disk (`/media/administrator/data/rosbags/record_slam_bag.sh`), which had no topics of this
+stack.
 
-## twist_mux: a dedicated autonomy input (robot's husky_control config)
+## twist_mux: the autonomy's own input
 
-The robot's twist_mux (husky_base.service -> husky_control) has joy 10, kb 9, interactive_marker 8, `cmd_vel` 1 and the
-`e_stop` lock. Proposed (`nav_bringup/config/twist_mux_proposed.yaml`): add
-```yaml
-  - {name: nav, topic: nav/cmd_vel, timeout: 0.5, priority: 5}   # husky_navigation cmd_gate (robot.launch armed_topic:=/nav/cmd_vel)
-```
-to the `topics` list of the twist_mux yaml that husky_base loads (find it with `rosparam get /twist_mux/topics` and
-`roscd husky_control/config`; it is the Clearpath package's file, so keep a note of the change or load an override yaml
-in husky_manager before twist_mux starts). Then add `armed_topic:=/nav/cmd_vel` to `autonomy.service`: no other
-`/cmd_vel` publisher can be mistaken for the navigation, and every human input still wins. Until then the gate uses `/cmd_vel` (priority 1, below every human input), which works unchanged.
-`check_robot.sh` prints the twist_mux inputs and the `armed_topic` to use.
+The robot's twist_mux (husky_base.service -> Clearpath's husky_control) has an input of its own for the autonomy,
+`nav/cmd_vel` with priority 5, below every human input (joystick 10, keyboard 9, interactive markers 8) and above
+`cmd_vel` (1). husky_manager defines it in `config/husky_control_extras.yaml`, which Clearpath's `control.launch` loads
+last through `HUSKY_CONFIG_EXTRAS` (exported by test_utils' `husky_setup.sh`), so the apt files in `/opt` stay
+untouched. `autonomy.service` passes `armed_topic:=/nav/cmd_vel`: no other `/cmd_vel` publisher can be mistaken for the
+navigation, and every human input still wins. robot.launch run by hand keeps `armed_topic` `/cmd_vel` unless it is
+given. `check_robot.sh` prints the twist_mux inputs and warns when `nav/cmd_vel` is missing.
 
 ## Joystick: autorepeat and Bluetooth loss (robot's husky_control teleop / ds4drv)
 

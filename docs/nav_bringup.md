@@ -13,7 +13,7 @@ wrappers. Status: validated offline on the 2026-11-30 bags (shadow mode) and in 
 /imu/data ──────┘          (umh_map_builder cores)  └─grid (OccupancyGrid, odom)──┐   live + inflation; local: live +
                                                                                   │   corridor wall + inflation)
 GUI / CLI ──FollowRoute action──> route_manager ──exe_path──> move_base_flex (TEB) ──/nav/cmd_vel_raw──> cmd_gate
-          <─status / GeoJSON──   (umh_map_builder.routing)        ^ corridor (OccupancyGrid)            │ /cmd_vel
+          <─status / GeoJSON──   (umh_map_builder.routing)        ^ corridor (OccupancyGrid)            │ /nav/cmd_vel
 /localization/status ──────────────> route_manager, cmd_gate                                           v
 /joy_teleop/cmd_vel ───────────────> route_manager (pause), cmd_gate (zero)               robot twist_mux (joy wins)
 ```
@@ -610,25 +610,26 @@ multispectral capture and the driver running).
 
 ## Safety chain and the robot's twist_mux
 
-Read from the 2026-11-30 bags (`/diagnostics_agg`, twist_mux status; `/husky_velocity_controller/cmd_vel` is published
-by `/twist_mux`, nobody publishes `/cmd_vel`):
+Clearpath's inputs, read from the 2026-11-30 bags (`/diagnostics_agg`, twist_mux status;
+`/husky_velocity_controller/cmd_vel` is published by `/twist_mux`, nobody publishes `/cmd_vel`), and the autonomy's
+own input, which husky_manager adds (`config/husky_control_extras.yaml`,
+[husky_manager_integration.md](husky_manager_integration.md#twist_mux-the-autonomys-own-input)):
 
 | twist_mux input | topic | timeout | priority |
 |---|---|---|---|
 | joy | `joy_teleop/cmd_vel` (teleop_twist_joy, only while its enable button is held) | 0.5 s | 10 |
 | kb | `kb_teleop/cmd_vel` | 0.5 s | 9 |
 | interactive_marker | `twist_marker_server/cmd_vel` | 0.5 s | 8 |
+| nav | `nav/cmd_vel` (cmd_gate in the autonomy unit, `armed_topic:=/nav/cmd_vel`) | 0.5 s | 5 |
 | external | `cmd_vel` | 0.5 s | 1 |
 | lock e_stop | `e_stop` (Bool) | none | 255 (blocks every input, the joystick too) |
 
 So the joystick always overrides autonomy while its enable button is held (holding it with the stick centered = stop),
 and so do the keyboard and the interactive markers. Never publish `/e_stop` for an autonomy stop: it locks the joystick
-out as well (the gate's STOP latch is the autonomy stop). nav_bringup works with this configuration unchanged:
-`cmd_gate` publishes to `/cmd_vel` ("external", priority 1). Recommended (husky_manager, not applied): a dedicated
-input `nav: nav/cmd_vel, timeout 0.5, priority 5` (`config/twist_mux_proposed.yaml`, launch with
-`cmd_vel_out:=/nav/cmd_vel`), so that no other `/cmd_vel` publisher (for example husky_manager's old move_base
-`nav.launch`) can be mistaken for the navigation. Never run husky_manager's `nav.launch` (move_base publishing
-`/cmd_vel`) at the same time as this stack.
+out as well (the gate's STOP latch is the autonomy stop). `cmd_gate` publishes to `cmd_vel_out`: `/nav/cmd_vel` in
+the autonomy unit, so that no other `/cmd_vel` publisher (for example husky_manager's old move_base `nav.launch`) can
+be mistaken for the navigation; the launch default is `/cmd_vel` ("external", priority 1). Never run husky_manager's
+`nav.launch` (move_base publishing `/cmd_vel`) at the same time as this stack.
 
 Layers of protection, from the operator down:
 1. joystick enable button = immediate override in twist_mux;
@@ -703,11 +704,10 @@ everything at any moment.
 4. **Behaviors (0.3 m/s)**: a person steps onto the path 6-8 m ahead and stays (detour inside the corridor or stop);
    a person crosses (stop / slow, resume); `rosservice call /localization/relocalize` (LOST -> stop, resumes 3 s after
    OK); joystick takeover mid-route (PAUSED, then `~resume`).
-5. **Record**: the SLAM bag (`record_slam_bag.sh`) plus `/nav/*` (route manager status / events / route GeoJSON,
-   cmd_gate state, live grid + stats, `/nav/cmd_vel_raw`), `/move_base_flex/local_costmap/costmap` (2 Hz),
-   `/move_base_flex/exe_path/*`, `/localization/*`, `/cmd_vel`, `/husky_velocity_controller/cmd_vel(_out)`,
-   `/joy_teleop/*`, `/status`, `/tf`; `top -b -d 5` to a file (CPU per process). The black box
-   ([nav_blackbox.md](nav_blackbox.md)) records most of these continuously.
+5. **Record**: the SLAM bag (`deploy/record_slam_bag.sh`; with the raw data it records the route manager, the gate,
+   the live grid, the local costmap, `/move_base_flex/exe_path/*`, `/localization/*`, every velocity command and the
+   joystick) and `top -b -d 5` to a file (CPU per process). The black box ([nav_blackbox.md](nav_blackbox.md)) records
+   most of these continuously.
 6. **Abort (release the dead-man / take the joystick, then stop the test) if**: the robot moves with the dead-man
    released or ignores the joystick; any speed > 0.55 m/s (`/odometry/wheel_fixed`); it heads off the paved path or
    > 1 m from the route on a wide path; it does not stop for a person in front (> 1 m before contact); localization
@@ -850,7 +850,6 @@ A shadow replay needs the CPU: if FAST-LIO falls behind, the localization guard 
 | `nodes/live_traversability_node`, `route_manager_node`, `cmd_gate_node` | rospy wrappers |
 | `action/FollowRoute.action`, `srv/PlanRoute.srv`, `srv/GetPathGraph.srv` | route manager API |
 | `config/live_layer.yaml`, `costmap_common.yaml`, `costmap_global.yaml`, `costmap_local.yaml`, `mbf.yaml`, `teb.yaml`, `route_manager.yaml`, `cmd_gate.yaml` | parameters |
-| `config/twist_mux_proposed.yaml` | PROPOSAL for the robot's twist_mux (not applied) |
 | `launch/nav.launch` | live layer + route manager + gate + move_base_flex ([arguments](#launch-launchnavlaunch)) |
 | `test/test_live_layer.py`, `test/test_route_mission.py`, `test/sim_scan.py` | 51 unit tests (synthetic ray-cast scans; a synthetic path graph; gate: dead-man axis / freshness / presses, STOP latch, arming; mission: holds, STOP, takeover resume, rejoin (also through HELD), two blockages without livelock, controller failures without livelock, re-route edge choice, long re-route waits for the operator, no alternative / destination blocked, final heading turn) |
 | `test/test_path_shape.py` | 18 unit tests (synthetic c-space with a zig-zag track, a 1.1 m pinch, an island, a doorway): shaping invariants (in the c-space, clearance >= min(0.7, the graph route's), band, topology, centered in the pinch), waypoint anchors, narrow flags, corridor connectivity, perpendicular doors, plan-time warnings, a box against the wall, escape off a small obstacle but not through a doorway threshold, staggered obstacles as a narrow passage, the band kept off static obstacles; mission narrow speeds / controller, narrow blockage without detour, doors: automatic, timeout, glass automatic / manual (GUI confirm, fresh dead-man press) |

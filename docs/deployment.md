@@ -13,6 +13,7 @@ robot's layout; not yet on the robot ([Verification status](#verification-status
 | `deploy/push_to_robot.sh` | PC: rsync of what is not in git to the robot: the pinned FAST-LIO source, the Python wheels and a map version; it warns if the robot's clone is at another commit (resumable; `--map vNNNN\|LATEST\|none`, default LATEST: the version, its descriptor / place-database cache, built on the PC first if missing; the robot's `LATEST` moves only to a newer version; `--dry-run`; `--local DIR` for tests). With a map, or `--annotations` alone, it merges the map annotations (GUI marked points, `<map_root>/annotations/pois.json`) of robot and PC by id (newest edit wins, last merge on the robot, never overwrites newer robot-side points) and copies the GUI's reference routes (`<map_root>/annotations/reference_routes/*.geojson`) both ways, new or newer files only |
 | `deploy/install_robot.sh` | robot: idempotent installer of the overlay (`--dry-run`, `--tests`, `--fastlio-src DIR`); never sudo, prints the apt line |
 | `deploy/check_robot.sh` | robot: read-only pre-flight check (`--mode`, `--duration`), OK / WARN / FAIL lines, exit code = FAILs |
+| `deploy/record_slam_bag.sh` | robot, by hand: the SLAM bag of an outing (`start \| stop \| status`), raw sensor data and the topics of this stack in `/media/administrator/data/rosbags/slam_<date>_<time>` ([husky_manager_integration.md](husky_manager_integration.md#recorder-deployrecord_slam_bagsh)) |
 | `deploy/predeploy_check.sh` | PC, before every push: unit tests of the robot packages (Python 3.8 venv + RoboStack 3.12, including the mission's randomized property tests), more property-test seeds, `map_check.py` of the version to push, a short simulation campaign and a shadow replay of 150 s of the night bag; under a resource policy (nice 19, 4 CPUs, 8 GB RAM cap: `nav_bringup/tools/resguard.py`); PASS / FAIL / INCONC (starved of CPU) / ABORT (RAM cap) per step, exit code = FAIL + ABORT steps (`--quick`: tests + fuzz + map) |
 | `deploy/requirements-robot.txt` | pinned Python packages (kiss-icp 1.3.0, gtsam 4.2, scipy 1.8.1) |
 | `deploy/requirements-gui.txt` | the navigation GUI's Flask stack, the robot's cameras-GUI versions (Flask 2.2.3, Flask-SocketIO 5.4.1, python-socketio 5.18.1 ...): fallback only (`pydeps_gui`) |
@@ -44,6 +45,7 @@ shadow runs.
 /media/administrator/data/map_sessions/    one map session per run (map_session_logger)
 /media/administrator/data/blackbox/        black box: light/ (continuous light bags, <= 15 GB), incidents/ (<= 30 GB),
                                            ouster_metadata.json
+/media/administrator/data/rosbags/         SLAM bags, one slam_<date>_<time>/ per recording (deploy/record_slam_bag.sh)
 ```
 
 - **The data disk only holds what is recorded.** Without it the SLAM and the autonomy work the same; there is no map
@@ -114,8 +116,8 @@ Arguments: `map_root`, `map_version` (LATEST), `sessions_root`, `logger`, `sessi
 /ouster/points deskewed with FAST-LIO, all points with reflectivity in the os_sensor frame like the sessions of the
 current map; `fastlio_body`: FAST-LIO's own scan, every 4th point, no reflectivity, less CPU; FAST-LIO then publishes
 `/cloud_registered_body`), `transform_tolerance`,
-`max_speed` (0.2), `near_speed` (0.3) / `near_slow_m` (3.0), `armed` (false), `armed_topic` (`/cmd_vel` currently,
-`/nav/cmd_vel` after the twist_mux proposal), `deadman_axis` (**2 = the DS4's L2 trigger**, held = autonomy;
+`max_speed` (0.2), `near_speed` (0.3) / `near_slow_m` (3.0), `armed` (false), `armed_topic` (`/cmd_vel`; the autonomy
+unit: `/nav/cmd_vel`, its own twist_mux input), `deadman_axis` (**2 = the DS4's L2 trigger**, held = autonomy;
 `deadman_axis_threshold` -0.5), `deadman_button` (-1), `no_deadman`, `allow_arm` (false: arm / disarm at run time from
 the GUI), `stop_button` / `resume_button` (-1; proposal 14 = d-pad down / 13 = d-pad up held 1 s, after verifying the
 layout), `shadow` (false: the gate publishes `/nav/cmd_vel_shadow` and the joystick is ignored, to compare with the
@@ -142,8 +144,9 @@ writable, system disk, ROS logs; services roscore / husky_base / sensors / local
 10 Hz, `/ouster/imu` 100 Hz, `/imu/data` 20 Hz, `/joint_states`, `/gnss/fix` (+ fix status) and the median age of
 their header stamps against the system clock (a sensor on another time base fails), the Ouster PTP guard status, who
 publishes `odom -> base_link` and `map -> odom`, `/cmd_vel` publishers, `move_base`, a second FAST-LIO, the twist_mux
-inputs (and so the `armed_topic` to use), the joystick; date / NTP / chrony; CPU idle over 3 s (< 45 % warns, < 25 %
-fails), the 8 busiest processes, available memory. While robot.launch runs it also checks `/Odometry`,
+inputs (a warning if `nav/cmd_vel`, the autonomy unit's input, is missing; a failure if a human input does not
+outrank it), the joystick; date / NTP / chrony; CPU idle over 3 s (< 45 % warns, < 25 % fails), the 8 busiest
+processes, available memory. While robot.launch runs it also checks `/Odometry`,
 `/odometry/wheel_fixed` and `/localization/status`, and the black box (`/blackbox/status`: Ouster packets in RAM,
 metadata, incidents, the light recorder running; the black box folder writable, its size, >= 20 GB free in `localize`
 / `nav`). The time base of the whole capture system (PHC offsets, ptp4l, RTC) is test_utils' `post_boot_check.sh`.
