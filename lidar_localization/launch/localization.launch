@@ -1,6 +1,6 @@
 <launch>
-  <!-- lidar_localization: map -> odom from FAST-LIO (/Odometry, /cloud_registered) + scan-to-map registration in the
-       prior UMH map, status for the planner. Needs FAST-LIO (launch/fastlio.launch) and the robot's EKF publishing
+  <!-- lidar_localization: map -> odom from FAST-LIO (/odometry/fastlio, /fastlio/cloud_registered) + scan-to-map
+       registration in the prior UMH map, robot pose in the map (/odometry/global), status for the planner. Needs FAST-LIO (launch/fastlio.launch) and the robot's EKF publishing
        odom -> base_link (robot_localization ekf_se_odom); it must be the only map -> odom publisher. -->
   <arg name="map_root" default="/home/administrator/maps/umh"/>
   <arg name="map_version" default="LATEST"/>
@@ -21,7 +21,7 @@
     <param name="transform_tolerance" value="$(arg transform_tolerance)"/>
     <remap from="~status" to="/localization/status"/>
     <remap from="~pose" to="/localization/pose"/>
-    <remap from="~odometry" to="/localization/odometry"/>
+    <remap from="~odometry" to="/odometry/global"/>
     <remap from="~events" to="/localization/events"/>
     <remap from="~relocalize" to="/localization/relocalize"/>
     <env name="OMP_NUM_THREADS" value="1"/>

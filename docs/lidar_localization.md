@@ -32,15 +32,15 @@ estimates `T_map_ci` (camera_init in the map) and publishes **the only `map -> o
 at the EKF's latest stamp, when it is less than 0.3 s away). Like AMCL, the transform is stamped
 `t + transform_tolerance` (launch default 0.1 s; `robot.launch` uses 0.3 s, which TEB needs).
 
-**Tracking** (`localizer.py`). The deskewed FAST-LIO scans (`/cloud_registered`, 0.5 m voxels) form a rolling local
-submap: a scan every 1.5 m / 10 deg over the last 25 m of path (at most 40 scans) plus the scans of the last 1 s, each
-thinned to ≤ 2500 points. The submap (0.5 m voxels, ≤ 3000 points) is registered from the prediction against the map
-points within 60 m: every 1 s while `OK`, every 0.5 s while the lock is tentative, a registration failed or the status
-is not `OK`, and every 5 s while a confirmed lock stands still (< 0.3 m since the last registration). The registration
-is a coarse-to-fine robust point-to-point ICP (KISS-ICP core, correspondence distance 1.0 then 0.5 m) on a KISS voxel
-map of 0.3 m voxels with up to 20 points each (`track_target_voxel_m`, `track_target_max_points`), rebuilt every 15 m.
-This target is denser than KISS-ICP's usual 1 m / 8 points, which keeps about one point per 0.35-0.5 m of surface: on
-the night-in-day evaluation the median error drops from 7.0 to 2.6 cm at the same tracking CPU
+**Tracking** (`localizer.py`). The deskewed FAST-LIO scans (`/fastlio/cloud_registered`, 0.5 m voxels) form a rolling
+local submap: a scan every 1.5 m / 10 deg over the last 25 m of path (at most 40 scans) plus the scans of the last 1 s,
+each thinned to ≤ 2500 points. The submap (0.5 m voxels, ≤ 3000 points) is registered from the prediction against the
+map points within 60 m: every 1 s while `OK`, every 0.5 s while the lock is tentative, a registration failed or the
+status is not `OK`, and every 5 s while a confirmed lock stands still (< 0.3 m since the last registration). The
+registration is a coarse-to-fine robust point-to-point ICP (KISS-ICP core, correspondence distance 1.0 then 0.5 m) on a
+KISS voxel map of 0.3 m voxels with up to 20 points each (`track_target_voxel_m`, `track_target_max_points`), rebuilt
+every 15 m. This target is denser than KISS-ICP's usual 1 m / 8 points, which keeps about one point per 0.35-0.5 m of
+surface: on the night-in-day evaluation the median error drops from 7.0 to 2.6 cm at the same tracking CPU
 ([Validation](#validation-2026-11-30-outings)). A registration passes with overlap ≥ 0.3, inliers ≥ 0.5,
 RMSE ≤ 0.12 m and, on the vertical structure alone, ≥ 80 points with overlap ≥ 0.25 and inliers ≥ 0.5. While the
 covariance is wide (σxy > 0.6 m or σyaw > 3 deg, for example after a stretch outside the map), the ICP is replaced by a
@@ -118,8 +118,8 @@ reaction to each status is in [nav_bringup.md](nav_bringup.md) (route manager).
 
 | | |
 |---|---|
-| in | `/Odometry`, `/cloud_registered` (`~cloud_in_world: true`; or `~cloud_topic: /cloud_registered_body` with `~cloud_in_world: false`), `/ouster/imu`, `/odometry/wheel_fixed`, `/gnss/fix`, `/initialpose` (map frame), TF `odom -> base_link`, static `base_link -> os_imu`, `base_link -> gps_link` (URDF values as fallback parameters `~T_base_body`, `~antenna_in_base`) |
-| out | TF `map -> odom` (`~publish_tf`, default true); `/localization/pose` (`PoseWithCovarianceStamped`, base_link in map, at each FAST-LIO odometry message while locked, 10 Hz); `/localization/odometry` (the same as `nav_msgs/Odometry`); `/localization/status` (latched, on every change and at least every 0.5 s); `/diagnostics` (≤ 1 Hz); `/localization/events` (`std_msgs/String`, JSON: locks, failures, restarts) |
+| in | `/odometry/fastlio`, `/fastlio/cloud_registered` (`~cloud_in_world: true`; or `~cloud_topic: /fastlio/cloud_registered_body` with `~cloud_in_world: false`), `/ouster/imu`, `/odometry/wheel_fixed`, `/gnss/fix`, `/initialpose` (map frame), TF `odom -> base_link`, static `base_link -> os_imu`, `base_link -> gps_link` (URDF values as fallback parameters `~T_base_body`, `~antenna_in_base`) |
+| out | TF `map -> odom` (`~publish_tf`, default true); `/localization/pose` (`PoseWithCovarianceStamped`, base_link in map, at each FAST-LIO odometry message while locked, 10 Hz); `/odometry/global` (the same as `nav_msgs/Odometry`); `/localization/status` (latched, on every change and at least every 0.5 s); `/diagnostics` (≤ 1 Hz); `/localization/events` (`std_msgs/String`, JSON: locks, failures, restarts) |
 | services | `/localization/relocalize` (`std_srvs/Trigger`): drop the lock and relocalize |
 | params | `~map_root`, `~map_version` (default `LATEST`), `~place_db` (default `<map_root>/cache/lidar_localization/<version>_placedb.npz`, built on first start from the builder's descriptor cache or the sessions), frames, topics (`~odometry_topic`, `~cloud_topic`, `~imu_topic`, `~wheel_topic`, `~gnss_topic`, `~initialpose_topic`), `~fastlio_node` (`/laserMapping`), `~restart_fastlio`, `~transform_tolerance`, `~icp_threads` (2), and every key of the module defaults (`LOC_DEFAULTS`, `RELOC_DEFAULTS`, `FILTER_DEFAULTS`, `GUARD_DEFAULTS`, `BUFFER_DEFAULTS`; `config/localization.yaml` repeats the ones that matter on the Husky) |
 
@@ -135,7 +135,7 @@ reaction to each status is in [nav_bringup.md](nav_bringup.md) (route manager).
 | `src/lidar_localization/localizer.py` | the state machine (segments, lock, tracking, status, map -> odom) |
 | `src/lidar_localization/offline.py`, `evaluation.py` | offline driver with fault injection; ground truth and metrics |
 | `nodes/lidar_localization_node` | rospy wrapper |
-| `launch/fastlio.launch`, `config/fastlio_os1_128.yaml` | FAST-LIO with the robot's config (respawn; arg `body_cloud` adds `/cloud_registered_body`) |
+| `launch/fastlio.launch`, `config/fastlio_os1_128.yaml` | FAST-LIO with the robot's config (respawn; arg `body_cloud` adds `/fastlio/cloud_registered_body`) |
 | `launch/localization.launch`, `config/localization.yaml` | the node (arg `transform_tolerance`, default 0.1 s; 0.3 s for navigation) |
 | `launch/bringup.launch` | FAST-LIO + wheel_odom_fix + localization |
 | `tools/build_place_db.py` | place database of a map version ahead of time |
@@ -162,7 +162,7 @@ python lidar_localization/tools/build_place_db.py --map-root <map_root> --versio
 
 **Offline evaluation (dev only).** `tools/replay_eval.sh` replays a bag of raw Ouster packets live through
 [husky_nav_replay](husky_nav_replay.md) and FAST-LIO (private master :11441, bag clock), with a CPU monitor per node.
-Mode `record` only records FAST-LIO's `/Odometry` and deskewed scans (`record_fastlio.py`); mode `localize` adds
+Mode `record` only records FAST-LIO's `/odometry/fastlio` and deskewed scans (`record_fastlio.py`); mode `localize` adds
 wheel_odom_fix and this node (arguments after `--` go to `localization.launch`) and plays the bag's `/tf`, `/gnss/fix`,
 `/joint_states` and `/imu/data`. `IMU_FAULT="<start s> <duration s>"` drops FAST-LIO's IMU in that window. The script
 sources the development workspace (the replay package and a FAST-LIO build of its own) by fixed paths.

@@ -122,7 +122,7 @@ $D/record_slam_bag.sh start          # SLAM bag, with our topics (husky_manager_
 roslaunch husky_nav_robot robot.launch mode:=record
 python3 $NAV/wheel_odom_fix/tools/encoder_check.py --window 30    # optional, live
 ```
-Expected: in the log "map_session_logger ...: scan_source=ouster_raw", `rostopic hz /Odometry` ~10 Hz,
+Expected: in the log "map_session_logger ...: scan_source=ouster_raw", `rostopic hz /odometry/fastlio` ~10 Hz,
 `rostopic hz /odometry/wheel_fixed` = the rate of `/joint_states`, `rostopic hz /odometry/dead_reckoning` ~20 Hz,
 and a new session that grows by ~1 keyframe per meter:
 `S=$(ls -td /media/administrator/data/map_sessions/*/ | head -1); wc -l $S/keyframes.csv`.
@@ -134,8 +134,8 @@ stretch (map growth). At the end: Ctrl-C in robot.launch (the session is closed:
 stop the recorder (`$D/record_slam_bag.sh stop`) and
 `python3 $NAV/map_session_logger/scripts/session_tool.py info $S`.
 
-Abort the test (not the robot): `/Odometry` < 9 Hz sustained, CPU idle < 25 %, the logger without keyframes while the
-robot moves, disk warnings from the logger (< 2 GB free).
+Abort the test (not the robot): `/odometry/fastlio` < 9 Hz sustained, CPU idle < 25 %, the logger without keyframes
+while the robot moves, disk warnings from the logger (< 2 GB free).
 
 ### 1.3 Live localization in the map (`mode:=localize`)
 
@@ -164,8 +164,8 @@ $D/check_robot.sh --mode localize
 Optional, if the navigation packages are already installed and the robot is STILL: repeat with
 `roslaunch husky_nav_robot robot.launch mode:=nav` (dry run: `/nav/cmd_vel_dryrun`, nobody listens to it).
 Expected: FAST-LIO ~0.5-1 core, lidar_localization ~0.25-0.3, logger ~0.1-0.2, nav_bringup 0.8-1.4 (PC estimate
-x1.5-2), `/Odometry` sustained at 10 Hz, idle > 45 %. If the CPU falls short: `session_scan_source:=fastlio_body`
-(logger) and `live_process_every:=4` (live layer).
+x1.5-2), `/odometry/fastlio` sustained at 10 Hz, idle > 45 %. If the CPU falls short:
+`session_scan_source:=fastlio_body` (logger) and `live_process_every:=4` (live layer).
 
 With the GUI (optional): `roslaunch nav_gui nav_gui.launch` and open it on the phone: in `mode:=localize` it shows the
 pose, σ and the localization state on the map, the driven trail, FAST-LIO (Hz, restarts), the map session (km) and the
@@ -258,8 +258,8 @@ the outing should also grow the map; `top -b -d 5` to a file; notes of every att
 **Abort** (release the dead-man / take over with the controller, then stop the test) if: it moves with the dead-man
 released or does not obey the controller; speed > 0.55 m/s (`/odometry/wheel_fixed`); it leaves the pavement or gets
 more than 1 m off the route on a wide path; it does not stop before a person ahead (> 1 m before contact);
-localization other than OK while it keeps moving; it oscillates or pivots in place repeatedly; `/Odometry` < 9 Hz or
-CPU saturated. Outside these tests: the exit hall (narrow door with a step), night, crowds, ramps.
+localization other than OK while it keeps moving; it oscillates or pivots in place repeatedly; `/odometry/fastlio` < 9
+Hz or CPU saturated. Outside these tests: the exit hall (narrow door with a step), night, crowds, ramps.
 
 ## Black box (always with `mode:=localize` and `mode:=nav`)
 
@@ -317,4 +317,4 @@ A rejected session leaves the map as it was, with a report of the reason (few lo
 before `--force`. Short sessions, or indoor-only ones without loops with the map, cannot be placed.
 Evaluation of wheel_odom_fix / the EKF of the outing: as in [wheel_odom_fix.md](wheel_odom_fix.md) (`small.npz` extract
 of the bag -> `tools/eval_offline.py`, and `/odometry/dead_reckoning` against `/husky_velocity_controller/odom` with
-`/Odometry` as the reference).
+`/odometry/fastlio` as the reference).

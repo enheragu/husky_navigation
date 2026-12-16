@@ -130,7 +130,7 @@ class RouteManager(object):
                                                    auto_start=False)
         self.server.start()
         if gp("~publish_global_costmap", True):
-            self.pub_costmap = rospy.Publisher("/umh_map/global_costmap", OccupancyGrid, queue_size=1, latch=True)
+            self.pub_costmap = rospy.Publisher("~global_costmap", OccupancyGrid, queue_size=1, latch=True)
             self.pub_costmap.publish(self.global_costmap(os.path.join(self.map_root, self.version, "products",
                                                                       "costmap", "global_costmap.yaml")))
         # an empty corridor until the first route (the local costmap's StaticLayer waits for a first map)
@@ -208,7 +208,7 @@ class RouteManager(object):
         m.info.origin.position.x, m.info.origin.position.y = float(meta["origin"][0]), float(meta["origin"][1])
         m.info.origin.orientation.w = 1.0
         m.data = a.astype(np.int8).ravel().tolist()
-        rospy.loginfo("route_manager: global costmap %dx%d @ %.2f m on /umh_map/global_costmap", a.shape[1], a.shape[0],
+        rospy.loginfo("route_manager: global costmap %dx%d @ %.2f m on ~global_costmap", a.shape[1], a.shape[0],
                       m.info.resolution)
         return m
 

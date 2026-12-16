@@ -16,6 +16,7 @@ Versioning note: semantic versioning. Minor releases mark visible feature jumps;
 - Feature: the SLAM and the autonomy run as services of the robot, started from the web manager or from the GUI; the autonomy can be stopped and started without losing the localization (new mode `autonomy` of `robot.launch`).
 - Feature: the autonomy service drives through its own input of the robot's twist_mux (`/nav/cmd_vel`, below every human input, from husky_manager); `robot.launch` by hand keeps `/cmd_vel` unless `armed_topic:=/nav/cmd_vel`. The pre-flight check warns when that input is missing.
 - Feature: the SLAM recorder of the outings is in the repository (`deploy/record_slam_bag.sh`) and also records the topics of this stack.
+- Breaking: every odometry is in `/odometry/`: the robot's pose in the map is `/odometry/global` (was `/localization/odometry`) and FAST-LIO's odometry `/odometry/fastlio` (was `/Odometry`), with its other topics in `/fastlio/`. Earlier bags are still read. Update husky_manager together.
 - Breaking: on the robot the code is a git clone in `~/eeha/husky_navigation`, built in `~/nav_ws`, and the maps are in `~/maps/umh`; the data disk only holds what is recorded, and everything works without it. `wheel_odom_fix` goes in the robot's base workspace, started by husky_manager; `robot.launch` no longer starts it.
 - Bugfix: the black box's continuous recording could not start on the robot.
 - Bugfix: paths of the graph go around bins and trees instead of over them, optional check against false steps on ramps and uneven ground.

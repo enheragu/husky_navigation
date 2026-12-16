@@ -2,9 +2,9 @@
 """lidar_localization node (ROS1 rospy; Python 3.8 robot / 3.12 RoboStack): localization of the Husky in the prior UMH
 map. Thin wrapper around lidar_localization.localizer.Localizer (all algorithms live there, no ROS).
 
-In:  /Odometry (FAST-LIO, camera_init -> body = os_imu), /cloud_registered (FAST-LIO deskewed scan, camera_init frame;
-     or /cloud_registered_body with ~cloud_in_world false), /ouster/imu, /odometry/wheel_fixed, /gnss/fix,
-     /initialpose (operator prior, map frame), TF odom -> base_link (robot_localization ekf_se_odom) and the static
+In:  /odometry/fastlio (FAST-LIO, camera_init -> body = os_imu), /fastlio/cloud_registered (FAST-LIO deskewed scan,
+     camera_init frame; or /fastlio/cloud_registered_body with ~cloud_in_world false), /ouster/imu,
+     /odometry/wheel_fixed, /gnss/fix, /initialpose (operator prior, map frame), TF odom -> base_link (robot_localization ekf_se_odom) and the static
      base_link -> os_imu / gps_link.
 Out: TF map -> odom (the only publisher of it), computed from the map pose of base_link and the EKF's odom -> base_link
      at the same stamp; ~pose (PoseWithCovarianceStamped, base_link in map), ~odometry (nav_msgs/Odometry map ->
@@ -111,8 +111,8 @@ class LocalizationNode(object):
         self.pub_status = rospy.Publisher("~status", DiagnosticStatus, queue_size=5, latch=True)
         self.pub_diag = rospy.Publisher("/diagnostics", DiagnosticArray, queue_size=5)
         self.pub_events = rospy.Publisher("~events", String, queue_size=50)
-        rospy.Subscriber(gp("~odometry_topic", "/Odometry"), Odometry, self.on_odometry, queue_size=50)
-        rospy.Subscriber(gp("~cloud_topic", "/cloud_registered"), PointCloud2, self.on_cloud, queue_size=5,
+        rospy.Subscriber(gp("~odometry_topic", "/odometry/fastlio"), Odometry, self.on_odometry, queue_size=50)
+        rospy.Subscriber(gp("~cloud_topic", "/fastlio/cloud_registered"), PointCloud2, self.on_cloud, queue_size=5,
                          buff_size=2 ** 25)
         rospy.Subscriber(gp("~imu_topic", "/ouster/imu"), Imu, self.on_imu, queue_size=400)
         rospy.Subscriber(gp("~wheel_topic", "/odometry/wheel_fixed"), Odometry, self.on_wheel, queue_size=50)

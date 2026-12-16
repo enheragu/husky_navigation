@@ -9,7 +9,7 @@ trajectory, in the same format the robot node writes.
 Trajectories: `tum` = KISS-ICP TUM file of os_sensor (offset `auto` = +(w-1)/w/fps for husky_kiss.py on packet bags:
 KISS poses are end-of-scan poses stamped with the first column time; kiss_icp_pipeline on a PointCloud2 bag stamps
 them with the record time = the scan end with `--cloud-time-base bag`: offset 0); `odom_bag` = nav_msgs/Odometry
-(/Odometry, FAST-LIO body = os_imu), converted to os_sensor with the metadata's imu_to_sensor_transform (default
+(/odometry/fastlio, FAST-LIO body = os_imu), converted to os_sensor with the metadata's imu_to_sensor_transform (default
 offset 0: the pose refers to its own stamp, measured against the Ouster gyro on 2026-12-07).
 LiDAR input: /ouster/lidar_packets (+ ouster_metadata.json) if recorded, else the PointCloud2 /ouster/points (per-point
 `t`; --cloud-time-base). Other messages: IMU (gravity; /ouster/imu, else /imu/data), /gnss/fix (covariance kept),

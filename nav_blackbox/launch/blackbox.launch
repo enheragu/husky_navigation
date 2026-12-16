@@ -14,7 +14,7 @@
        /nav/cmd_gate/state /nav/cmd_gate/stop_latched
        /nav/cmd_vel_raw /cmd_vel /nav/cmd_vel /nav/cmd_vel_dryrun /nav/cmd_vel_shadow /husky_velocity_controller/cmd_vel
        /husky_velocity_controller/cmd_vel_out /joy_teleop/cmd_vel /e_stop /joy_teleop/joy
-       /localization/status /localization/pose /localization/events /Odometry
+       /localization/status /localization/pose /localization/events /odometry/fastlio
        /odometry/wheel_fixed /husky_velocity_controller/odom /joint_states /imu/data /tf /tf_static
        /status /diagnostics_agg /gnss/fix /ouster/ptp_guard/status
        /nav/live_traversability/stats /move_base_flex/exe_path/goal /move_base_flex/exe_path/result

@@ -115,7 +115,7 @@ is separate (`nav_gui.service`, port 5053), [nav_gui.md](nav_gui.md). Map versio
 Arguments: `map_root`, `map_version` (LATEST), `sessions_root`, `logger`, `session_scan_source` (`ouster_raw`:
 /ouster/points deskewed with FAST-LIO, all points with reflectivity in the os_sensor frame like the sessions of the
 current map; `fastlio_body`: FAST-LIO's own scan, every 4th point, no reflectivity, less CPU; FAST-LIO then publishes
-`/cloud_registered_body`), `transform_tolerance`,
+`/fastlio/cloud_registered_body`), `transform_tolerance`,
 `max_speed` (0.2), `near_speed` (0.3) / `near_slow_m` (3.0), `armed` (false), `armed_topic` (`/cmd_vel`; the autonomy
 unit: `/nav/cmd_vel`, its own twist_mux input), `deadman_axis` (**2 = the DS4's L2 trigger**, held = autonomy;
 `deadman_axis_threshold` -0.5), `deadman_button` (-1), `no_deadman`, `allow_arm` (false: arm / disarm at run time from
@@ -146,7 +146,7 @@ their header stamps against the system clock (a sensor on another time base fail
 publishes `odom -> base_link` and `map -> odom`, `/cmd_vel` publishers, `move_base`, a second FAST-LIO, the twist_mux
 inputs (a warning if `nav/cmd_vel`, the autonomy unit's input, is missing; a failure if a human input does not
 outrank it), the joystick; date / NTP / chrony; CPU idle over 3 s (< 45 % warns, < 25 % fails), the 8 busiest
-processes, available memory. While robot.launch runs it also checks `/Odometry`,
+processes, available memory. While robot.launch runs it also checks `/odometry/fastlio`,
 `/odometry/wheel_fixed` and `/localization/status`, and the black box (`/blackbox/status`: Ouster packets in RAM,
 metadata, incidents, the light recorder running; the black box folder writable, its size, >= 20 GB free in `localize`
 / `nav`). The time base of the whole capture system (PHC offsets, ptp4l, RTC) is test_utils' `post_boot_check.sh`.

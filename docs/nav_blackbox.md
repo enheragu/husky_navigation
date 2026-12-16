@@ -10,7 +10,7 @@ on the robot.
 
 | layer | what | where | cost (measured) |
 |---|---|---|---|
-| light bag, always on | the navigation topics below, `rosbag record --split --duration=300 --lz4` (`scripts/record_light.sh`) | `<root>/light/nav_<date>_<n>.bag`, capped at `light_max_gb` 15 GB (oldest file first) | ~1.5 MB/min (~90 MB/h) estimated: robot topics 0.72 MB/min (lz4, 110 s replay of the 2026-11-30 night bag) + navigation topics 0.39 MB/min (lz4, shadow run of the same night, grid at 1 Hz) + `/Odometry`, costmap, rosout; 0.02 core |
+| light bag, always on | the navigation topics below, `rosbag record --split --duration=300 --lz4` (`scripts/record_light.sh`) | `<root>/light/nav_<date>_<n>.bag`, capped at `light_max_gb` 15 GB (oldest file first) | ~1.5 MB/min (~90 MB/h) estimated: robot topics 0.72 MB/min (lz4, 110 s replay of the 2026-11-30 night bag) + navigation topics 0.39 MB/min (lz4, shadow run of the same night, grid at 1 Hz) + `/odometry/fastlio`, costmap, rosout; 0.02 core |
 | heavy ring, RAM only | `/ouster/lidar_packets` (640 Hz x 24.4 kB) + `/ouster/imu_packets`, the last `heavy_max_age_s` 100 s (at most `heavy_max_mb` 2200 MB), raw (never deserialized) | RAM of `blackbox_node` | 1.59 GB of packets, node RSS 1.67 GB stable; 0.12 core on the development PC (i7-11700) at 740 messages/s, expect ~0.2-0.25 on the robot |
 | light ring, RAM | the same light topics, the last `light_ring_s` 300 s (at most `light_max_mb` 300 MB), so an incident does not depend on the bag files | RAM | ~4 MB / 100 s |
 | incident folder | on a trigger, after `post_s` 15 s: `heavy.bag` [T-80 s, T+15 s] (`heavy_pre_s`) + `ouster_metadata.json`, `light.bag` [T-180 s, T+15 s] (`light_pre_s`) + the last message of each latched topic (route GeoJSON, `/tf_static`, STOP latch, corridor), `rosout.txt`, `gui_api.jsonl` (the GUI's API log lines of the window), `summary.md` / `summary.json` | `<root>/incidents/<date>_<time>_<kind>/`, capped at `incidents_max_gb` 30 GB (oldest folder first) | heavy.bag 1.15 GB (lz4) for 95 s; writing ~15 s at ~1 core, the folder complete ~30 s after the trigger |
@@ -23,7 +23,7 @@ on the robot.
 `stop_latched`; every cmd_vel stage: `/nav/cmd_vel_raw` (move_base_flex) -> `/cmd_vel` or `/nav/cmd_vel`
 (gate armed; `/nav/cmd_vel_dryrun`, `/nav/cmd_vel_shadow`) -> `/husky_velocity_controller/cmd_vel` (twist_mux output)
 -> `cmd_vel_out` (controller), `/joy_teleop/cmd_vel`, `/e_stop`; joystick `/joy_teleop/joy` (52 Hz: the dead-man
-evidence); `/localization/{status,pose,events}`; FAST-LIO `/Odometry`; wheel odometry `/odometry/wheel_fixed`,
+evidence); `/localization/{status,pose,events}`; FAST-LIO `/odometry/fastlio`; wheel odometry `/odometry/wheel_fixed`,
 `/husky_velocity_controller/odom`, `/joint_states`, `/imu/data`; `/tf`, `/tf_static`; the Husky's `/status`
 (battery, e-stop), `/diagnostics_agg`, `/gnss/fix`, `/ouster/ptp_guard/status`; `/nav/live_traversability/stats`;
 `/move_base_flex/exe_path/{goal,result}`; `/blackbox/live_grid` (the live traversability grid at `grid_hz` 1 Hz,

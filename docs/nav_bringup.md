@@ -8,9 +8,9 @@ wrappers. Status: validated offline on the 2026-11-30 bags (shadow mode) and in 
 **not yet run on the robot** (see the [first robot test plan](#first-robot-test-plan)).
 
 ```
-/ouster/points ─┐
-/Odometry (FAST-LIO) ─┼─> live_traversability ──obstacles/clearing (PointCloud2)──> costmaps (global: static product +
-/imu/data ──────┘          (umh_map_builder cores)  └─grid (OccupancyGrid, odom)──┐   live + inflation; local: live +
+/ouster/points ────┐
+/odometry/fastlio ─┼─> live_traversability ──obstacles/clearing (PointCloud2)──> costmaps (global: static product +
+/imu/data ─────────┘       (umh_map_builder cores)  └─grid (OccupancyGrid, odom)──┐   live + inflation; local: live +
                                                                                   │   corridor wall + inflation)
 GUI / CLI ──FollowRoute action──> route_manager ──exe_path──> move_base_flex (TEB) ──/nav/cmd_vel_raw──> cmd_gate
           <─status / GeoJSON──   (umh_map_builder.routing)        ^ corridor (OccupancyGrid)            │ /nav/cmd_vel
@@ -22,13 +22,13 @@ GUI / CLI ──FollowRoute action──> route_manager ──exe_path──> mo
 ## Live traversability layer (`live_traversability_node`, `live_layer.py`)
 
 **Input and frame.** `/ouster/points` (every 2nd scan = 5 Hz, `process_every`; every 2nd of the 1024 columns,
-`col_step`), deskewed per column with the FAST-LIO poses (`/Odometry`, interpolated between the scan start and end) and
-accumulated in FAST-LIO's `camera_init` frame (6-DoF, locally drift-free). The frame is leveled once per FAST-LIO run
-with the UM7 roll / pitch (`/imu/data`): `camera_init` is the IMU attitude at FAST-LIO's start, so after a restart on a
-ramp it is tilted. The layer does not use `/cloud_registered`, which the robot's FAST-LIO configuration publishes
-downsampled to 0.5 m (too coarse for curbs), with a 1 m blind radius and every 4th point. It does not use the 2D EKF
-`odom` frame either: that frame has no roll / pitch / z, so scans accumulated in it would be mis-leveled on slopes. A
-FAST-LIO restart (jump or gap in `/Odometry`) resets the layer.
+`col_step`), deskewed per column with the FAST-LIO poses (`/odometry/fastlio`, interpolated between the scan start and
+end) and accumulated in FAST-LIO's `camera_init` frame (6-DoF, locally drift-free). The frame is leveled once per
+FAST-LIO run with the UM7 roll / pitch (`/imu/data`): `camera_init` is the IMU attitude at FAST-LIO's start, so after a
+restart on a ramp it is tilted. The layer does not use `/fastlio/cloud_registered`, which the robot's FAST-LIO
+configuration publishes downsampled to 0.5 m (too coarse for curbs), with a 1 m blind radius and every 4th point. It
+does not use the 2D EKF `odom` frame either: that frame has no roll / pitch / z, so scans accumulated in it would be
+mis-leveled on slopes. A FAST-LIO restart (jump or gap in `/odometry/fastlio`) resets the layer.
 
 **Memory.** Voxels of 0.2 m (the products' grid, same lattice) x 5 cm (point count, z sum, scans that hit them, last
 hit), kept within window / 2 + 4 m of the robot and for 300 s. The ground under and just around the robot is never
@@ -98,7 +98,8 @@ costmap to the message.
   `/cmd_vel`, the robot's twist_mux input)**: `nav.launch` remaps it to `/nav/cmd_vel_raw`, so only the gate publishes
   to the robot.
 - **Global costmap** (`map`): StaticLayer on `products/costmap/global_costmap` (raw semantics, published latched on
-  `/umh_map/global_costmap` by the route manager, which resolves `LATEST`), the live ObstacleLayer, inflation 0.9 m.
+  `/nav/route_manager/global_costmap` by the route manager, which resolves `LATEST`), the live ObstacleLayer, inflation
+  0.9 m.
 - **Local costmap** (`odom`, rolling 10 x 10 m, 0.1 m): live ObstacleLayer, corridor keep-out wall (StaticLayer on the
   route manager's `~corridor`, `use_maximum`), inflation 0.6 m. The static product is not in the local costmap: its
   artifacts on driven paths (1.2 % of the driven cells blocked, for example the double ground layer at (-102, 38), door
@@ -296,7 +297,7 @@ mission computes the limit, the gate applies it.
 | `~active`, `~speed_limit` | Bool / Float32, 5 Hz | heartbeat for the gate |
 | `~corridor` | OccupancyGrid, latched | keep-out wall (local costmap) |
 | `~events` | String JSON | `{t, event}`: state changes, detours, re-routes |
-| `/umh_map/global_costmap` | OccupancyGrid, latched | the version's `products/costmap/global_costmap` (raw values) for the global costmap |
+| `/nav/route_manager/global_costmap` | OccupancyGrid, latched | the version's `products/costmap/global_costmap` (raw values) for the global costmap |
 
 `~status` fields:
 - `state`, `message`, `progress_m`, `remaining_m`, `length_m`, `travelled_m`, `speed_limit`, `cross_track_m`,
@@ -684,8 +685,8 @@ everything at any moment.
    `robot.launch mode:=nav` (dry run: `/nav/cmd_vel_dryrun`, nothing listens to it). Check:
    `rostopic hz /nav/live_traversability/obstacles` (~1.7 Hz with robot.launch's reduced profile),
    `/nav/route_manager/status`, `rosnode info /move_base_flex` publishes `/nav/cmd_vel_raw` (NOT `/cmd_vel`),
-   `rostopic info /cmd_vel` has no publisher, `top`: live_traversability < 0.8 core, FAST-LIO `/Odometry` still 10 Hz
-   with the multispectral capture running.
+   `rostopic info /cmd_vel` has no publisher, `top`: live_traversability < 0.8 core, FAST-LIO `/odometry/fastlio` still
+   10 Hz with the multispectral capture running.
 1. **Dry run outdoors (shadow, 10 min)**: open, wide, driven path with few people (for example the plaza / wide path
    from (95, -27) to (22, -35), 88 m on v0005, corridor at least 4.2 m wide). Localization OK. The operator drives by joystick at walking
    speed while the stack runs with `robot.launch mode:=nav shadow:=true` (joystick ignored, `/nav/cmd_vel_shadow`) and
@@ -711,9 +712,9 @@ everything at any moment.
 6. **Abort (release the dead-man / take the joystick, then stop the test) if**: the robot moves with the dead-man
    released or ignores the joystick; any speed > 0.55 m/s (`/odometry/wheel_fixed`); it heads off the paved path or
    > 1 m from the route on a wide path; it does not stop for a person in front (> 1 m before contact); localization
-   not OK while it keeps moving; oscillation / repeated pivoting in place; `/Odometry` < 9 Hz or the CPU saturated.
-   Not part of the first tests: the start / end hall (narrow door with threshold, see Open issues), night, crowds,
-   ramps.
+   not OK while it keeps moving; oscillation / repeated pivoting in place; `/odometry/fastlio` < 9 Hz or the CPU
+   saturated. Not part of the first tests: the start / end hall (narrow door with threshold, see Open issues), night,
+   crowds, ramps.
 
 ## Testing at scale
 

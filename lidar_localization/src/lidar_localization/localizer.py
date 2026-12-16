@@ -171,7 +171,7 @@ class Localizer(object):
             self.path += float(np.linalg.norm(T[:3, 3] - last_T[:3, 3]))
 
     def on_scan(self, t, pts_body):
-        """Deskewed scan in the body frame at stamp t (FAST-LIO publishes it with the /Odometry stamp)."""
+        """Deskewed scan in the body frame at stamp t (FAST-LIO publishes it with the /odometry/fastlio stamp)."""
         T = self.odom.at(t, max_gap=0.15)
         if T is None or not self.segment_active:
             return False

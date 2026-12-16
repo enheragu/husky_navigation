@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """DEV tool (rospy): records FAST-LIO's outputs compactly for the offline localization harness (tools/eval_offline.py).
 
-Subscribes /Odometry (camera_init -> body) and the deskewed scan /cloud_registered (camera_init frame, as the robot
-config publishes it) or /cloud_registered_body, pairs them by stamp, moves the scan to the body frame and stores it
-as int16 centimetres (+-327 m). Output folder:
-  odom_NNNNN.npz   stamp (K,), t (K,3), q (K,4) [x y z w]          every /Odometry message
+Subscribes /odometry/fastlio (camera_init -> body) and the deskewed scan /fastlio/cloud_registered (camera_init frame,
+as the robot config publishes it) or /fastlio/cloud_registered_body, pairs them by stamp, moves the scan to the body
+frame and stores it as int16 centimetres (+-327 m). Output folder:
+  odom_NNNNN.npz   stamp (K,), t (K,3), q (K,4) [x y z w]          every /odometry/fastlio message
   scans_NNNNN.npz  stamp (K,), n (K,), xyz int16 (sum n, 3)          every paired scan (body frame, cm)
 written every --chunk scans (and at shutdown), so a crash loses at most one chunk.
 
-  rosrun lidar_localization record_fastlio.py _out:=<dir> [_cloud_topic:=/cloud_registered] [_cloud_frame:=world]
+  rosrun lidar_localization record_fastlio.py _out:=<dir> [_cloud_topic:=<topic>] [_cloud_frame:=world]
 """
 import os
 import threading
@@ -36,8 +36,8 @@ class Recorder(object):
         self.n_chunk = 0
         self.n_scans = 0
         self.n_odom = 0
-        rospy.Subscriber("/Odometry", Odometry, self.on_odom, queue_size=200)
-        rospy.Subscriber(rospy.get_param("~cloud_topic", "/cloud_registered"), PointCloud2, self.on_cloud,
+        rospy.Subscriber("/odometry/fastlio", Odometry, self.on_odom, queue_size=200)
+        rospy.Subscriber(rospy.get_param("~cloud_topic", "/fastlio/cloud_registered"), PointCloud2, self.on_cloud,
                          queue_size=50, buff_size=2 ** 26)
         rospy.on_shutdown(self.flush)
         rospy.Timer(rospy.Duration(30.0), lambda e: rospy.loginfo("record_fastlio: %d odometry, %d scans",

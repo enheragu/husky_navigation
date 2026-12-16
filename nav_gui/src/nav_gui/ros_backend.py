@@ -8,7 +8,7 @@ Inputs (all optional; a missing one shows as "sin datos"):
   pose of /localization/pose), /gnss/fix (pose
   when there is no map frame, e.g. mode:=record), /nav/route_manager/status | route_geojson | events,
   /nav/cmd_gate/state, /nav/live_traversability/grid (+ TF to the map), /joy_teleop/joy (connected),
-  /joy_teleop/cmd_vel (in use), /odometry/wheel_fixed (actual speed), /Odometry (FAST-LIO rate),
+  /joy_teleop/cmd_vel (in use), /odometry/wheel_fixed (actual speed), /odometry/fastlio (FAST-LIO rate),
   /map_session_logger/status, /status (husky_msgs/HuskyStatus of husky_base: battery, hardware e-stop, driver
   temperatures and faults; read as rospy.AnyMsg and parsed by husky.py, husky_msgs is not needed).
 Commands: /nav/route_manager/plan_route, follow_route (action; cancel = an empty GoalID on its cancel topic: cancels
@@ -111,7 +111,7 @@ class RosBackend(object):
         S(gp("~joy_cmd_topic", "/joy_teleop/cmd_vel"), Twist, lambda m: self.model.on_joy_cmd(), queue_size=1)
         S(gp("~speed_topic", "/odometry/wheel_fixed"), Odometry,
           lambda m: self.model.on_speed(m.twist.twist.linear.x, m.twist.twist.angular.z), queue_size=1)
-        S(gp("~fastlio_topic", "/Odometry"), Odometry, lambda m: self.model.on_fastlio(), queue_size=5)
+        S(gp("~fastlio_topic", "/odometry/fastlio"), Odometry, lambda m: self.model.on_fastlio(), queue_size=5)
         S(gp("~logger_topic", "/map_session_logger/status"), String, self.on_json(self.model.on_logger), queue_size=2)
         S(gp("~gnss_topic", "/gnss/fix"), NavSatFix, self.on_gnss, queue_size=2)
         S(gp("~husky_status_topic", "/status"), rospy.AnyMsg, self.on_husky, queue_size=2)

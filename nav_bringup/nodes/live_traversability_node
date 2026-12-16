@@ -2,7 +2,7 @@
 """live_traversability_node (ROS1 rospy; Python 3.8 robot / 3.12 RoboStack): the live local traversability layer.
 Thin wrapper around nav_bringup.live_layer.LiveLayer (all algorithms there, no ROS).
 
-In:  /ouster/points (ouster_ros 0.5.2 organized cloud, os_sensor, per-point t), /Odometry (FAST-LIO camera_init ->
+In:  /ouster/points (ouster_ros 0.5.2 organized cloud, os_sensor, per-point t), /odometry/fastlio (camera_init ->
      body = os_imu; used to deskew and accumulate the scans), /imu/data (UM7 roll / pitch: levels the FAST-LIO frame,
      which is the IMU attitude at FAST-LIO's start), static TF base_link -> os_sensor / os_imu (URDF fallbacks),
      TF odom -> base_link (only for the debug / route-manager grid).
@@ -10,7 +10,7 @@ Out: ~obstacles (PointCloud2, base_link, stamp = scan end): lethal cells, 4 poin
      ObstacleLayer marking source; ~clearing (PointCloud2, base_link): known traversable cells -> the same layer's
      clearing (ray-trace) source (sensor_frame base_link); ~grid (nav_msgs/OccupancyGrid in odom: 0 free, 100 lethal,
      -1 unknown; the route manager's blockage / detour input); ~stats (std_msgs/String JSON, timings).
-A FAST-LIO restart (new camera_init: jump / gap in /Odometry) resets the layer.
+A FAST-LIO restart (new camera_init: jump / gap in /odometry/fastlio) resets the layer.
 """
 import json
 import threading
@@ -96,7 +96,7 @@ class LiveNode(object):
         self.pub_clear = rospy.Publisher("~clearing", PointCloud2, queue_size=2)
         self.pub_grid = rospy.Publisher("~grid", OccupancyGrid, queue_size=2)
         self.pub_stats = rospy.Publisher("~stats", String, queue_size=2)
-        rospy.Subscriber(gp("~odometry_topic", "/Odometry"), Odometry, self.on_odom, queue_size=50)
+        rospy.Subscriber(gp("~odometry_topic", "/odometry/fastlio"), Odometry, self.on_odom, queue_size=50)
         rospy.Subscriber(gp("~imu_topic", "/imu/data"), Imu, self.on_imu, queue_size=50)
         rospy.Subscriber(gp("~cloud_topic", "/ouster/points"), PointCloud2, self.on_cloud, queue_size=2,
                          buff_size=2 ** 26)

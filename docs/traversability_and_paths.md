@@ -71,7 +71,7 @@ NOT baked in: the costmap_2d inflation layer computes them from the lethal cells
 layer settings for move_base_flex's global costmap:
 
 ```yaml
-static_layer: {map_topic: /umh_map/global_costmap, trinary_costmap: false, lethal_cost_threshold: 100,
+static_layer: {map_topic: /nav/route_manager/global_costmap, trinary_costmap: false, lethal_cost_threshold: 100,
                track_unknown_space: true, unknown_cost_value: 255, use_maximum: true}
 inflation_layer: {inflation_radius: 0.9, cost_scaling_factor: 5.0}
 footprint: [[-0.495, -0.335], [-0.495, 0.335], [0.495, 0.335], [0.495, -0.335]]   # inscribed 0.335 m

@@ -19,7 +19,10 @@ import sys
 
 import numpy as np
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+HERE = os.path.dirname(os.path.abspath(__file__))
+for p in ("../src", "../../map_session_logger/src"):
+    sys.path.insert(0, os.path.join(HERE, p))
+from map_session_logger.odometry_bag import FASTLIO, read_odometry  # noqa: E402
 from wheel_odom_fix.core import Config, WheelOdomFix  # noqa: E402
 
 JOINTS = ("front_left_wheel", "front_right_wheel", "rear_left_wheel", "rear_right_wheel")
@@ -44,16 +47,9 @@ def load_tum(path, dt=0.0, lever=SENSOR_XY):
     return to_base(a[:, 0] + dt, a[:, 1:3], quat_yaw(a[:, 4:8]), lever)
 
 
-def load_odom_bag(path, topic="/Odometry"):
-    from pathlib import Path
-    from rosbags.highlevel import AnyReader
-    rows = []
-    with AnyReader([Path(path)]) as r:
-        for c, _t, raw in r.messages(connections=[c for c in r.connections if c.topic == topic]):
-            m = r.deserialize(raw, c.msgtype)
-            p, q = m.pose.pose.position, m.pose.pose.orientation
-            rows.append([m.header.stamp.sec + m.header.stamp.nanosec * 1e-9, p.x, p.y, p.z, q.x, q.y, q.z, q.w])
-    return np.array(rows)
+def load_odom_bag(path, topic=FASTLIO):
+    st, _, tq, _ = read_odometry(path, topic)
+    return np.c_[st, tq]
 
 
 def align_se2(src, dst):

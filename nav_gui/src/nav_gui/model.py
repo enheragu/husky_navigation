@@ -586,7 +586,7 @@ class NavModel(object):
         self.speed = None             # (v, w, t)
         self.logger = None            # map_session_logger status + "t"
         self.husky = None             # husky.summary() of /status + "t" + "raw"
-        self.fastlio = collections.deque(maxlen=50)     # arrival times of /Odometry
+        self.fastlio = collections.deque(maxlen=50)     # arrival times of /odometry/fastlio
         self.route = {"id": 0, "geojson": None}
         self.trail = Trail()
         self.events = EventLog()

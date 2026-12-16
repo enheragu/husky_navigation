@@ -19,7 +19,7 @@ DIRS = W.beam_dirs(32, 360)
 
 
 def scan(T_world_body, boxes, voxel=0.5):
-    """Simulated deskewed scan in the body frame, voxel-downsampled like FAST-LIO's /cloud_registered."""
+    """Simulated deskewed scan in the body frame, voxel-downsampled like FAST-LIO's /fastlio/cloud_registered."""
     o = T_world_body[:3, 3]
     dw = DIRS @ T_world_body[:3, :3].T
     r = W.ray_cast(o, dw, boxes)

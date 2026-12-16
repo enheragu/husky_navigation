@@ -7,7 +7,7 @@
          autonomy.service  mode:=autonomy allow_arm:=true armed_topic:=/nav/cmd_vel
        or by hand in a terminal (docs/robot_runbook.md; deploy/check_robot.sh first), never both at once.
 
-       mode:=record    FAST-LIO (/Odometry, respawn) + map_session_logger (one session per run in sessions_root): on
+       mode:=record    FAST-LIO (respawn) + map_session_logger (one session per run in sessions_root): on
                        every outing, it grows the lifelong map.
        mode:=localize  record + lidar_localization (the only map -> odom, /localization/status, /localization/pose)
                        + the black box (nav_blackbox: light rosbag of the navigation topics split every 5 min into

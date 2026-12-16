@@ -5,7 +5,7 @@ queue on the way overflows and ROS drops the oldest messages without a warning. 
 while fewer than `window` clouds are pending, and publishes synchronously, so nothing can be dropped: a busy PC only
 makes it slower.
 
-A cloud with header stamp h (first column time) is settled once FAST-LIO publishes an /Odometry stamped
+A cloud with header stamp h (first column time) is settled once FAST-LIO publishes an /odometry/fastlio stamped
 >= h + margin_s: FAST-LIO stamps its odometry with the scan END time (h + ~0.1 s at 10 Hz). A later odometry also
 settles earlier clouds that FAST-LIO consumed without publishing (its first scan only builds the map).
 """

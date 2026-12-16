@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare FAST-LIO /Odometry trajectories by identical header stamps (same clouds -> same stamps).
+"""Compare FAST-LIO /odometry/fastlio trajectories by identical header stamps (same clouds -> same stamps).
 
   compare_odometry.py <out.json> NAME=bag[:topic] NAME=bag[:topic] ... [--span S] [--pairs a,b c,d]
 
@@ -9,26 +9,23 @@ yaw difference, path length, and how many stamps match. Needs rosbags + numpy (e
 """
 import argparse
 import json
-from pathlib import Path
+import os
+import sys
 
 import numpy as np
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../map_session_logger/src"))
+from map_session_logger.odometry_bag import FASTLIO, read_odometry  # noqa: E402
 
 
 def load(spec):
     name, path = spec.split("=", 1)
-    topic = "/Odometry"
+    topic = FASTLIO
     if ".bag:" in path:
         path, topic = path.split(".bag:", 1)
         path += ".bag"
-    from rosbags.highlevel import AnyReader
-    rows = []
-    with AnyReader([Path(path)]) as r:
-        for c, _t, raw in r.messages(connections=[c for c in r.connections if c.topic == topic]):
-            m = r.deserialize(raw, c.msgtype)
-            p, q = m.pose.pose.position, m.pose.pose.orientation
-            rows.append([m.header.stamp.sec * 1000000000 + m.header.stamp.nanosec, p.x, p.y, p.z, q.x, q.y, q.z, q.w])
-    a = np.array(rows, dtype=object)
-    return name, np.array([int(x) for x in a[:, 0]], dtype=np.int64), a[:, 1:].astype(np.float64)
+    _, ns, tq, _ = read_odometry(path, topic)
+    return name, ns, tq
 
 
 def yaw(q):

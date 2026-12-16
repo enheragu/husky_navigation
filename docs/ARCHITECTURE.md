@@ -62,6 +62,24 @@ destination or a route on a web map, and the robot plans along known paths and a
 | `husky_nav_robot` (in `deploy/`) | robot launch with modes record / localize / nav + pydeps env hook | yes |
 | `nav_blackbox` | black box: light rosbag of the navigation always on, RAM ring of the Ouster packets, one folder per incident (STOP, takeover, FAILED, long BLOCKED, LOST, FAST-LIO divergence, button / service); PC tool to replay an incident in the simulation or the shadow harness ([nav_blackbox.md](nav_blackbox.md)) | yes |
 
+## Odometries
+Every pose estimate the robot publishes as `nav_msgs/Odometry` is in `/odometry/`, named after what it estimates or
+fuses; the driver's raw wheel odometry stays in `/husky_velocity_controller/odom`.
+
+| topic | what it is | fuses | frame | published by |
+|---|---|---|---|---|
+| `/odometry/global` | **the robot in the map**, the pose to use for navigation: no drift while localized | `/odometry/fastlio` + registration of the scan against the map | `map` | `lidar_localization` (`slam` service) |
+| `/odometry/fastlio` | LiDAR odometry: smooth, drifts slowly, starts at zero in each run | Ouster points + Ouster IMU | `camera_init` (pose of `os_imu`) | FAST-LIO (`slam` service) |
+| `/odometry/combined` | position in the campus without a map, meters of error; the one the captures store | `dead_reckoning` + `gps_aided` | `odom`, jumps with GNSS | husky_manager `ekf_se_map` |
+| `/odometry/dead_reckoning` | local motion for control; TF `odom->base_link` | `wheel_fixed` + UM7 yaw | `odom` | husky_manager `ekf_se_odom` |
+| `/odometry/wheel_fixed` | wheel odometry without the left-encoder fault | wheel velocities + UM7 yaw | `odom` | `wheel_odom_fix` |
+| `/odometry/gps_aided` | the GNSS fix as a position | GNSS | `odom` | husky_manager `navsat_transform` |
+
+`/odometry/global` does not average the wheels or the GNSS in: they are checks (divergence, where to relocalize),
+because without RTK their error is far larger than the registration's. Without a localization (LOST) it is not
+published. FAST-LIO's other outputs are in `/fastlio/`. Bags recorded before 2026-12 have the first two as `/localization/odometry` and
+`/Odometry`: read odometries with `map_session_logger.odometry_bag`, which accepts both names.
+
 ## Conventions
 - ROS1 Noetic. Python must run on **Python 3.8** (robot) and 3.12 (development environment): no `match`, no `X | Y`
   types, no 3.9+ standard library APIs. Keep algorithms in plain Python / C++ modules separate from the ROS wrappers
@@ -70,7 +88,7 @@ destination or a route on a web map, and the robot plans along known paths and a
   `/imu/data` (UM7, 20 Hz, orientation_in_robot_frame), `/joint_states`, `/husky_velocity_controller/odom`,
   `/gnss/fix`, `/gnss/nmea_sentence`, `/odometry/{dead_reckoning,combined,gps_aided}`.
 - FAST-LIO extrinsics (os_sensor in os_imu, from the Ouster metadata): R = I, T = [-0.006253, 0.011775, -0.007645] m.
-  FAST-LIO `/Odometry` is the os_imu (body) pose at its own stamp (offset 0, measured); trajectory time offsets
+  FAST-LIO `/odometry/fastlio` is the os_imu (body) pose at its own stamp (offset 0, measured); trajectory time offsets
   stay a per-source parameter (KISS-ICP poses need one). FAST-LIO is the only odometry; the kiss-icp library is used only for its ICP
   registration (relocalization, map builder).
 - GNSS antenna lever arm from os_sensor, in base_link axes (URDF): (+0.519, 0, -0.329) m; apply it when comparing with

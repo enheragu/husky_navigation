@@ -4,7 +4,7 @@
 # with a CPU monitor per node. Private master :11441 (sim time from the bag clock).
 #
 #   replay_eval.sh <bag dir> <out dir> <mode> [rate=1] [start=0] [duration=all] [-- extra roslaunch args for the node]
-#     mode record   : FAST-LIO + tools/record_fastlio.py (compact /Odometry + scans for tools/eval_offline.py)
+#     mode record   : FAST-LIO + tools/record_fastlio.py (compact /odometry/fastlio + scans for tools/eval_offline.py)
 #     mode localize : + wheel_odom_fix + lidar_localization (launch/localization.launch) + rosbag record of its outputs;
 #                     the bag's /tf, /tf_static, /gnss/fix, /joint_states, /imu/data are played too (the robot's own
 #                     odom -> base_link from ekf_se_odom; the bags have no map -> odom).
@@ -56,8 +56,9 @@ if [ "$MODE" = localize ]; then
   roslaunch lidar_localization localization.launch imu_topic:=$IMU_TOPIC "$@" > "$OUT/localization.log" 2>&1 &
   PIDS=($! "${PIDS[@]}")
   wait_node lidar_localization
-  rosbag record -O "$OUT/localization_out.bag" /localization/status /localization/pose /localization/odometry \
-    /localization/events /tf /Odometry /odometry/wheel_fixed /gnss/fix __name:=loc_rec > "$OUT/rosbag_record.log" 2>&1 &
+  rosbag record -O "$OUT/localization_out.bag" /localization/status /localization/pose /odometry/global \
+    /localization/events /tf /odometry/fastlio /odometry/wheel_fixed /gnss/fix __name:=loc_rec \
+    > "$OUT/rosbag_record.log" 2>&1 &
   PIDS=($! "${PIDS[@]}")
   wait_node loc_rec
   TOPICS="$TOPICS /tf /tf_static /gnss/fix /joint_states /imu/data"
@@ -71,7 +72,7 @@ T0=$(date +%s); echo "$(date +%T) play $BAGDIR ($MODE): start $START s, duration
 rosbag play --clock -q --wait-for-subscribers --queue 20000 -r "$RATE" -s "$START" ${DUR:+-u "$DUR"} "$BAGDIR"/*.bag \
   --topics $TOPICS < /dev/null > "$OUT/play.log" 2>&1
 echo "$(date +%T) play finished after $(( $(date +%s) - T0 )) s; waiting for the replay node and FAST-LIO to drain"
-while timeout 30 rostopic echo -n 1 /Odometry/header/seq > /dev/null 2>&1; do sleep 1; done
+while timeout 30 rostopic echo -n 1 /odometry/fastlio/header/seq > /dev/null 2>&1; do sleep 1; done
 sleep 5
 kill -INT $CPUMON; wait $CPUMON || true
 grep -h "ouster replay:" "$OUT/replay.log" | tail -1 || true

@@ -1,6 +1,6 @@
 # live_traversability_node: node keys + `layer:` (nav_bringup.live_layer.LIVE_DEFAULTS; every key optional)
 cloud_topic: /ouster/points
-odometry_topic: /Odometry           # FAST-LIO (camera_init -> os_imu)
+odometry_topic: /odometry/fastlio           # FAST-LIO (camera_init -> os_imu)
 imu_topic: /imu/data                # UM7 roll / pitch levels the FAST-LIO frame
 col_step: 2                         # use every 2nd of the 1024 columns (0.35 deg)
 process_every: 2                    # scans at 5 Hz

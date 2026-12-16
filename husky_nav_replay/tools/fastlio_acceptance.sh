@@ -29,6 +29,7 @@ cleanup() { for p in "${PIDS[@]}"; do kill -INT $p 2>/dev/null || true; done; sl
 trap cleanup EXIT
 roscore -p 11421 > "$OUT/roscore.log" 2>&1 & PIDS+=($!)
 until rosparam list >/dev/null 2>&1; do sleep 0.5; done
+# this copy of the robot's launch keeps FAST-LIO's own names: /Odometry, not /odometry/fastlio
 roslaunch $RSE/config/fastlio.launch config:="$OUT/config.yaml" > "$OUT/fastlio.log" 2>&1 & PIDS=($! "${PIDS[@]}")
 until rosnode list 2>/dev/null | grep -q laserMapping; do sleep 0.5; done
 rosparam set use_sim_time true
@@ -48,7 +49,7 @@ if [ $MODE = stream ]; then
 else
   echo "$(date +%T) paced replay $BAGDIR: ${DUR} s (backend $BACKEND)"
   rosrun husky_nav_replay ouster_replay_node __ns:=ouster __name:=os_cloud_node _metadata:="$BAGDIR/ouster_metadata.json" \
-    _backend:=$BACKEND _bag_dir:="$BAGDIR" _duration:=$DUR > "$OUT/replay.log" 2>&1
+    _backend:=$BACKEND _bag_dir:="$BAGDIR" _duration:=$DUR _ack_topic:=/Odometry > "$OUT/replay.log" 2>&1
 fi
 echo "$(date +%T) replay finished after $(( $(date +%s) - T0 )) s; waiting for FAST-LIO to drain"
 # drained = no new /Odometry for 60 s (the bag file size is no signal: rosbag writes 768 kB chunks)

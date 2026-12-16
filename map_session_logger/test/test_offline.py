@@ -209,6 +209,49 @@ class PointCloudBagTest(unittest.TestCase):
         self.assertGreater(ok.sum(), 0)
         np.testing.assert_allclose(s.kf["gnss_var_e"][ok], 0.000196)
 
+    def test_odometry_under_any_of_its_names(self):
+        """A renamed odometry topic is read from bags with the former name; the current one wins if both are there."""
+        from map_session_logger import odometry_bag as ob
+        from map_session_logger.offline import TrajectorySource
+        ts = get_typestore(Stores.ROS1_NOETIC)
+        N = ts.types
+
+        def write(name, topics):
+            path = os.path.join(self.tmp, name)
+            with Writer(path) as w:
+                for k, topic in enumerate(topics):
+                    c = w.add_connection(topic, "nav_msgs/msg/Odometry", typestore=ts)
+                    for i in range(3):
+                        stamp = N["builtin_interfaces/msg/Time"](sec=1780000000 + i, nanosec=123456789)
+                        cov = np.zeros(36)
+                        V = N["geometry_msgs/msg/Vector3"](x=0.0, y=0.0, z=0.0)
+                        w.write(c, (1780000000 + i) * 10 ** 9, ts.serialize_ros1(N["nav_msgs/msg/Odometry"](
+                            header=N["std_msgs/msg/Header"](seq=i, stamp=stamp, frame_id="camera_init"),
+                            child_frame_id="body",
+                            pose=N["geometry_msgs/msg/PoseWithCovariance"](pose=N["geometry_msgs/msg/Pose"](
+                                position=N["geometry_msgs/msg/Point"](x=float(i), y=float(k), z=0.5),
+                                orientation=N["geometry_msgs/msg/Quaternion"](x=0.0, y=0.0, z=0.0, w=1.0)),
+                                covariance=cov),
+                            twist=N["geometry_msgs/msg/TwistWithCovariance"](twist=N["geometry_msgs/msg/Twist"](
+                                linear=V, angular=V), covariance=cov)), "nav_msgs/msg/Odometry"))
+            return path
+
+        old = write("old.bag", ["/Odometry"])
+        st, ns, tq, name = ob.read_odometry(old)
+        self.assertEqual(name, "/Odometry")
+        self.assertEqual(ns.tolist(), [(1780000000 + i) * 10 ** 9 + 123456789 for i in range(3)])
+        np.testing.assert_allclose(st, ns * 1e-9, atol=1e-6)
+        np.testing.assert_array_equal(tq, [[i, 0, 0.5, 0, 0, 0, 1] for i in range(3)])
+        src = TrajectorySource("fl", "odom_bag", old)
+        self.assertEqual((src.describe()["topic"], len(src.traj)), ("/Odometry", 3))
+        both = write("both.bag", ["/Odometry", ob.FASTLIO])
+        self.assertEqual(ob.read_odometry(both)[3], ob.FASTLIO)
+        self.assertEqual(ob.read_odometry(both)[2][0, 1], 1.0)
+        self.assertEqual(ob.read_odometry(both, "/Odometry")[3], "/Odometry")       # an explicit name is respected
+        self.assertEqual(ob.recorded_names("/odometry/wheel_fixed"), ("/odometry/wheel_fixed",))
+        with self.assertRaisesRegex(IOError, "/odometry/global or /localization/odometry"):
+            ob.read_odometry(old, ob.GLOBAL)
+
     def test_zipped_bag_stream(self):
         """A zipped bag read in place gives the same messages and the same session as the extracted bag."""
         import filecmp

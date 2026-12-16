@@ -37,7 +37,7 @@ run by hand on the robot, with no button in the web manager:
 ~/eeha/husky_navigation/deploy/record_slam_bag.sh start | stop | status
 ```
 The topics are listed only in the script (`TOPICS`, and `NAV_TOPICS` for this stack), together with what is left out
-on purpose. `/Odometry` (FAST-LIO, 10 Hz) makes the bag self-contained for the odometry comparisons without
+on purpose. `/odometry/fastlio` (FAST-LIO, 10 Hz) makes the bag self-contained for the odometry comparisons without
 re-running FAST-LIO; the map sessions are written by map_session_logger, not by the bag. The script replaces the copy
 that lived only on the data disk (`/media/administrator/data/rosbags/record_slam_bag.sh`), which had no topics of this
 stack.

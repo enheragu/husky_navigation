@@ -19,7 +19,7 @@ only makes it slower. Exits when the bag ends.
   ~bag_dir (str)             bag folder (all split bags in name order, like play_packets.sh)
   ~start (0) ~duration (0)   seconds from the bag start; duration 0 = to the end
   ~window (10)               clouds published and not yet processed by the consumer
-  ~ack_topic ("/Odometry")   the consumer's nav_msgs/Odometry, stamped with the scan end time (FAST-LIO)
+  ~ack_topic ("/odometry/fastlio")   the consumer's nav_msgs/Odometry, stamped with the scan end time (FAST-LIO)
   ~stall_timeout (600)       wall seconds with a full window and no odometry before giving up (exit 2)
 """
 import glob
@@ -171,7 +171,7 @@ class OusterReplay(object):
         stall = float(rospy.get_param("~stall_timeout", 600.0))
         self.bag_pos_s, self.t_wall0 = 0.0, time.time()
         self.pacer = Pacer(int(rospy.get_param("~window", 10)))  # last: the report thread reads the two above
-        rospy.Subscriber(rospy.get_param("~ack_topic", "/Odometry"), Odometry,
+        rospy.Subscriber(rospy.get_param("~ack_topic", "/odometry/fastlio"), Odometry,
                          lambda m: self.pacer.ack(m.header.stamp.to_sec()), queue_size=100000)
         pub_clock = rospy.Publisher("/clock", Clock, queue_size=None)
         files = sorted(glob.glob(os.path.join(self.bag_dir, "*.bag")))

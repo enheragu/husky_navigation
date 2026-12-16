@@ -1,16 +1,16 @@
 # map_session_logger node parameters (loaded into the node's private namespace by the launch file).
 out_root: /media/administrator/data/map_sessions   # one folder per run is created here
 robot: husky_a200
-scan_source: ouster_raw          # fastlio_body (/cloud_registered_body, needs fastlio.launch body_cloud:=true) | fastlio_world (/cloud_registered) | ouster_raw (/ouster/points)
-odom_topic: /Odometry
-cloud_body_topic: /cloud_registered_body
-cloud_world_topic: /cloud_registered
+scan_source: ouster_raw          # ouster_raw (points_topic) | fastlio_world (cloud_world_topic) | fastlio_body (cloud_body_topic, needs fastlio.launch body_cloud:=true)
+odom_topic: /odometry/fastlio
+cloud_body_topic: /fastlio/cloud_registered_body
+cloud_world_topic: /fastlio/cloud_registered
 points_topic: /ouster/points
 gnss_topic: /gnss/fix
 imu_topic: /ouster/imu
 wheel_topic: /odometry/wheel_fixed
 metadata_topic: /ouster/metadata
-odom_time_offset: 0.0            # added to /Odometry stamps (time the pose refers to)
+odom_time_offset: 0.0            # added to /odometry/fastlio stamps (time the pose refers to)
 base_frame: base_link
 body_frame: os_imu               # FAST-LIO body frame (= its IMU) in tf
 sensor_frame: os_sensor

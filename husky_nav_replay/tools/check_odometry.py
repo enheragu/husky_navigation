@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Continuity check of a recorded odometry (odomcheck.continuity): rate, gaps > --max-gap, steps > --max-step.
 
-  check_odometry.py <odom.bag> [--topic /Odometry] [--max-gap 0.5] [--max-step 1.0] [--json out.json]
+  check_odometry.py <odom.bag> [--topic /odometry/fastlio] [--max-gap 0.5] [--max-step 1.0] [--json out.json]
 
 Prints one summary line (+ the first gaps / jumps) and exits 1 if the odometry is not continuous: such a
 trajectory must not reach a map session. Needs rosbags + numpy (Python 3.8 or 3.12).
@@ -10,33 +10,28 @@ import argparse
 import json
 import os
 import sys
-from pathlib import Path
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+HERE = os.path.dirname(os.path.abspath(__file__))
+for p in ("../src", "../../map_session_logger/src"):
+    sys.path.insert(0, os.path.join(HERE, p))
 from husky_nav_replay.odomcheck import continuity  # noqa: E402
+from map_session_logger.odometry_bag import FASTLIO, read_odometry  # noqa: E402
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("bag")
-    ap.add_argument("--topic", default="/Odometry")
+    ap.add_argument("--topic", default=FASTLIO)
     ap.add_argument("--max-gap", type=float, default=0.5)
     ap.add_argument("--max-step", type=float, default=1.0)
     ap.add_argument("--json")
     a = ap.parse_args()
-    from rosbags.highlevel import AnyReader
-    t, p = [], []
-    with AnyReader([Path(a.bag)]) as r:
-        conns = [c for c in r.connections if c.topic == a.topic]
-        if not conns:
-            sys.exit("no %s in %s" % (a.topic, a.bag))
-        for conn, _, raw in r.messages(connections=conns):
-            m = r.deserialize(raw, conn.msgtype)
-            t.append(m.header.stamp.sec + m.header.stamp.nanosec * 1e-9)
-            q = m.pose.pose.position
-            p.append((q.x, q.y, q.z))
-    res = continuity(t, p, a.max_gap, a.max_step)
-    res["bag"], res["topic"] = a.bag, a.topic
+    try:
+        t, _, tq, topic = read_odometry(a.bag, a.topic)
+    except IOError as e:
+        sys.exit(str(e))
+    res = continuity(t, tq[:, :3], a.max_gap, a.max_step)
+    res["bag"], res["topic"] = a.bag, topic
     if a.json:
         with open(a.json, "w") as f:
             json.dump(res, f, indent=1)

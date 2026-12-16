@@ -190,7 +190,8 @@ T = {"/ouster/points": (10, 1.0, True, "all", None), "/ouster/imu": (100, 10, Tr
      "/gnss/fix": (1, 0.5, True, "", fix_status), "/tf": (None, None, False, "all", tf_pairs),
      "/ouster/ptp_guard/status": (None, None, False, "", string_data), "/joy_teleop/joy": (None, None, True, "", None)}
 if running:
-    T.update({"/Odometry": (10, 1.0, True, "ours", None), "/odometry/wheel_fixed": (None, None, True, "ours", None)})
+    T.update({"/odometry/fastlio": (10, 1.0, True, "ours", None),
+              "/odometry/wheel_fixed": (None, None, True, "ours", None)})
     if "/lidar_localization" in running:
         T["/localization/status"] = (None, None, False, "ours", diag_message)
     if "/blackbox" in running:

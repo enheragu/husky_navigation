@@ -26,10 +26,11 @@ for p in ("../src", "../../map_session_logger/src", "../../umh_map_builder/src")
     sys.path.insert(0, os.path.join(HERE, p))
 
 from map_session_logger.geometry import inv, pose_matrix, rot_z  # noqa: E402
+from map_session_logger.odometry_bag import read_odometry  # noqa: E402
 from lidar_localization import evaluation as E  # noqa: E402
 from lidar_localization.localizer import Localizer  # noqa: E402
 from lidar_localization.maps import MapVersion, PlaceDB  # noqa: E402
-from lidar_localization.offline import Faults, Recording, load_odometry_bag, run  # noqa: E402
+from lidar_localization.offline import Faults, Recording, run  # noqa: E402
 
 # URDF / FAST-LIO extrinsics (2026-11-30): os_sensor in base_link, os_sensor in os_imu (FAST-LIO body)
 T_BASE_SENSOR = pose_matrix(np.array([0.0062, 0.0, 0.825]), np.array([0, 0, 0, 1.0]))
@@ -69,7 +70,7 @@ def main():
     ap.add_argument("--gnss-offset", type=float, nargs=2, default=(0.0, 0.0))
     ap.add_argument("--prior", action="append", default=[])
     ap.add_argument("--fault", action="append", default=[])
-    ap.add_argument("--odom-from", default=None, help="bag with /Odometry of another FAST-LIO run of the same bag (used "
+    ap.add_argument("--odom-from", default=None, help="bag with the odometry of another FAST-LIO run of the same bag (used "
                     "until the localizer requests a FAST-LIO restart; then the recording, re-based)")
     ap.add_argument("--params", default=os.path.join(HERE, "..", "config", "localization.yaml"))
     ap.add_argument("--set", action="append", default=[], help="param=value overrides (YAML values)")
@@ -105,7 +106,11 @@ def main():
         T[:3, :3] = rot_z(math.radians(yaw))
         T[:3, 3] = [x, y, 0.0]
         priors.append((rec.t0 + t, T, sxy, math.radians(syaw)))
-    faults = Faults(a.fault, rec.t0, replacement=load_odometry_bag(a.odom_from) if a.odom_from else None)
+    other = None
+    if a.odom_from:
+        st, _, tq, _ = read_odometry(a.odom_from)
+        other = (st, pose_matrix(tq[:, :3], tq[:, 3:]))
+    faults = Faults(a.fault, rec.t0, replacement=other)
     print("running %s from %.0f s ..." % (a.out, a.start), flush=True)
     res = run(loc, rec, t_from, t_to, faults=faults, gnss=not a.no_gnss, gnss_offset=a.gnss_offset, priors=priors,
               progress=lambda t, l: print("  t=%.0f s  %s (%s)" % (t - rec.t0, l.status, l.reason), flush=True))

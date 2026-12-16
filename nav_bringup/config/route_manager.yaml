@@ -8,7 +8,7 @@ narrow_controller: TebNarrow      # narrow passages and doors
 annotations: ""                   # map annotations (doors, narrow zones); "" = <map_root>/annotations/pois.json
 dist_tolerance: 0.6
 corridor_size_m: 40.0
-publish_global_costmap: true      # products/costmap/global_costmap (raw) -> /umh_map/global_costmap (latched)
+publish_global_costmap: true      # products/costmap/global_costmap (raw) -> /nav/route_manager/global_costmap (latched)
 mission:
   max_speed: 0.5
   degraded_speed: 0.25

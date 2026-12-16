@@ -15,10 +15,10 @@ TOPICS=(/ouster/lidar_packets /ouster/imu_packets /ouster/imu /ouster/ptp_guard/
         /tf /tf_redundant /tf_static /status /diagnostics_agg /event
         /joy_teleop/joy /joy_teleop/cmd_vel /husky_velocity_controller/cmd_vel)
 # husky_navigation (< 0.1 MB/s together; a topic nobody publishes is simply absent from the bag). Not recorded on
-# purpose: /cloud_registered* and /nav/live_traversability/obstacles|clearing (recomputable from the packets) and
-# /umh_map/global_costmap (the whole map, 4.5 MB per message, already in the map version's products/costmap).
-NAV_TOPICS=(/odometry/wheel_fixed /Odometry
-            /localization/status /localization/pose /localization/odometry /localization/events /initialpose /diagnostics
+# purpose: /fastlio/* and /nav/live_traversability/obstacles|clearing (recomputable from the packets) and
+# /nav/route_manager/global_costmap (the whole map, 4.5 MB per message, already in the map version's products/costmap).
+NAV_TOPICS=(/odometry/wheel_fixed /odometry/fastlio
+            /localization/status /localization/pose /odometry/global /localization/events /initialpose /diagnostics
             /nav/route_manager/status /nav/route_manager/events /nav/route_manager/route_geojson /nav/route_manager/active
             /nav/route_manager/speed_limit /nav/cmd_gate/state /nav/cmd_gate/stop_latched /nav/cmd_vel_raw
             /nav/cmd_vel_dryrun /nav/cmd_vel /e_stop /map_session_logger/status

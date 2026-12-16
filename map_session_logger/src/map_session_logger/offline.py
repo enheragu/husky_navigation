@@ -16,6 +16,7 @@ import numpy as np
 from . import __version__
 from .geometry import Trajectory, deskew_points, inv, pose_matrix, quat_to_rot
 from .keyframes import GnssFix
+from .odometry_bag import FASTLIO, read_odometry
 from .pointcloud2 import cloud_dtype, max_point_time, timed_points
 from .recorder import SessionRecorder
 from .surface import deskew_columns, ground_rows
@@ -37,34 +38,21 @@ def software_info():
     return {"package": "map_session_logger", "version": __version__, "git": git}
 
 
-def load_odometry_bag(path, topic="/Odometry"):
-    """nav_msgs/Odometry poses (child frame in header frame) from a ROS1 bag -> (stamps, T)."""
-    from rosbags.highlevel import AnyReader
-    st, T = [], []
-    with AnyReader([Path(path)]) as r:
-        conns = [c for c in r.connections if c.topic == topic]
-        for c, _, raw in r.messages(connections=conns):
-            m = r.deserialize(raw, c.msgtype)
-            p, q = m.pose.pose.position, m.pose.pose.orientation
-            st.append(m.header.stamp.sec + m.header.stamp.nanosec * 1e-9)
-            T.append(pose_matrix(np.array([p.x, p.y, p.z]), np.array([q.x, q.y, q.z, q.w])))
-    return np.array(st), np.array(T)
-
-
 class TrajectorySource(object):
     """A trajectory of the scan frame (os_sensor). kind 'tum' (KISS-ICP: pose of os_sensor) or 'odom_bag'
-    (FAST-LIO /Odometry: pose of os_imu, converted with T_imu_sensor). time_offset_s is added to the stamps so
+    (FAST-LIO /odometry/fastlio: pose of os_imu, converted with T_imu_sensor). time_offset_s is added to the stamps so
     that stamp + offset is the time the pose refers to (KISS TUM stamps are the first column time while the pose
     is the end-of-scan pose)."""
 
-    def __init__(self, name, kind, path, time_offset_s=0.0, T_body_scan=None, max_time=None, topic="/Odometry"):
+    def __init__(self, name, kind, path, time_offset_s=0.0, T_body_scan=None, max_time=None, topic=FASTLIO):
         self.name, self.kind, self.path = name, kind, path
         self.time_offset = float(time_offset_s)
         if kind == "tum":
             d = np.loadtxt(path, ndmin=2)
             st, T = d[:, 0], pose_matrix(d[:, 1:4], d[:, 4:8])
         elif kind == "odom_bag":
-            st, T = load_odometry_bag(path, topic)
+            st, _, tq, topic = read_odometry(path, topic)
+            T = pose_matrix(tq[:, :3], tq[:, 3:])
         else:
             raise ValueError("unknown trajectory kind %s" % kind)
         if T_body_scan is not None:

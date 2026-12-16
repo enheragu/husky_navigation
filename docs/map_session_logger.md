@@ -32,7 +32,7 @@ captures (`scripts/session_from_mult.py`), by the same recorder code.
 A keyframe is taken when the pose moved ≥ 1 m, turned ≥ 10 deg, or 10 s passed while moving (moved ≥ 0.1 m or
 2 deg since the last keyframe, so odometry jitter of a parked robot creates nothing). For each keyframe:
 
-- pose `T_odom_scan` and stamp. The stamp is the time the pose refers to (FAST-LIO: the `/Odometry` stamp of the
+- pose `T_odom_scan` and stamp. The stamp is the time the pose refers to (FAST-LIO: the `/odometry/fastlio` stamp of the
   scan; offline: the last column time of the scan, see [Time conventions](#time-conventions-verified));
 - the deskewed scan in the **scan frame**, cropped to 1-40 m, centroid voxel filter 0.2 m (mean intensity and
   reflectivity per voxel), then the **novelty filter**: only voxels (0.2 m, odometry frame) that this session did not
@@ -185,12 +185,12 @@ On the robot it runs inside `robot.launch` in every mode (`logger`, `sessions_ro
   per-point `t`) deskewed by the node with the FAST-LIO trajectory (pose converted with `~T_body_sensor`). It keeps
   **reflectivity**, which FAST-LIO drops, and the scan frame is os_sensor like the offline sessions. It costs one
   deskew + voxel filter per keyframe (~0.1-0.2 s on a desktop CPU).
-- `scan_source: fastlio_body`: `/Odometry` +
-  `/cloud_registered_body` (FAST-LIO body = os_imu frame, FAST-LIO's own deskew, intensity only). FAST-LIO publishes
-  that topic only with `publish/scan_bodyframe_pub_en: true`: `fastlio.launch body_cloud:=true`, which `robot.launch`
-  sets with `session_scan_source:=fastlio_body`.
-- `scan_source: fastlio_world`: `/cloud_registered` (camera_init frame) moved to the body frame with the pose of the
-  same stamp. With `dense_publish_en: false` (lidar_localization's FAST-LIO config) FAST-LIO publishes it already
+- `scan_source: fastlio_body`: `/odometry/fastlio` +
+  `/fastlio/cloud_registered_body` (FAST-LIO body = os_imu frame, FAST-LIO's own deskew, intensity only). FAST-LIO
+  publishes that topic only with `publish/scan_bodyframe_pub_en: true`: `fastlio.launch body_cloud:=true`, which
+  `robot.launch` sets with `session_scan_source:=fastlio_body`.
+- `scan_source: fastlio_world`: `/fastlio/cloud_registered` (camera_init frame) moved to the body frame with the pose of
+  the same stamp. With `dense_publish_en: false` (lidar_localization's FAST-LIO config) FAST-LIO publishes it already
   downsampled, so the map gets sparser.
 - A FAST-LIO restart (respawn after a crash, or lidar_localization restarting it after a divergence: the odometry
   starts again at the origin of a new camera_init frame, `geometry.is_odometry_restart`, the same test as the
@@ -262,9 +262,9 @@ covariance.
   unchanged), while `husky_kiss.py` stamps each pose with the **first** column time. The pose therefore refers to
   stamp + (w - 1) / w / 10 Hz = **+0.0999 s** (`:auto`). Check on the walk-test bag: consecutive keyframes overlay with
   a median nearest-neighbor distance of 0.079 m with +0.0999 s, against 0.107 m (0 s) and 0.111 m (+0.2 s).
-- FAST-LIO `/Odometry` is the pose of `body` = os_imu; the generator converts it to os_sensor with the metadata's
-  `imu_to_sensor_transform` (T_imu_sensor translation (-0.006253, 0.011775, -0.007645) m) with no time offset: the pose
-  refers to its own stamp (FAST-LIO's rotation against the Ouster gyro: 0.000-0.001 s on three runs).
+- FAST-LIO `/odometry/fastlio` is the pose of `body` = os_imu; the generator converts it to os_sensor with the
+  metadata's `imu_to_sensor_transform` (T_imu_sensor translation (-0.006253, 0.011775, -0.007645) m) with no time
+  offset: the pose refers to its own stamp (FAST-LIO's rotation against the Ouster gyro: 0.000-0.001 s on three runs).
 
 ## Sessions from the multispectral captures (`session_from_mult.py`)
 

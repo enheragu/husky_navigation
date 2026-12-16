@@ -31,7 +31,7 @@ The robot's driver logs "Client version 0.5.2+a12011a". That is ouster-ros 0.5.2
 |---|---|
 | `src/husky_nav_replay/ouster_legacy.py` | exact numpy port of the above (metadata, LUT, LEGACY batcher, cloud layout, IMU); no ROS, no SDK |
 | `src/husky_nav_replay/decoder.py` | `OusterDecoder(meta_json, backend)`: backend `sdk` (default) batches with ouster-sdk; `numpy` uses the port. Handles both ouster-sdk APIs (0.11/0.12 `ouster.sdk.client`, ≥ 0.13 `ouster.sdk.core`). |
-| `nodes/ouster_replay_node` | rospy node `/ouster/os_cloud_node` (namespace `ouster`, as on the robot): `lidar_packets`, `imu_packets` → `points`, `imu` + static TF; params `~metadata`, `~backend` (`sdk`; falls back to `numpy` without ouster-sdk), `~lidar_queue` (20000 packets), `~tf_prefix`, `~publish_static_tf` (true). With `~bag_dir` it runs in [paced mode](#paced-replay-computing-an-odometry-on-the-pc): `~start`, `~duration`, `~window` (10 clouds), `~ack_topic` (`/Odometry`), `~stall_timeout` (600 s without odometry: it gives up) |
+| `nodes/ouster_replay_node` | rospy node `/ouster/os_cloud_node` (namespace `ouster`, as on the robot): `lidar_packets`, `imu_packets` → `points`, `imu` + static TF; params `~metadata`, `~backend` (`sdk`; falls back to `numpy` without ouster-sdk), `~lidar_queue` (20000 packets), `~tf_prefix`, `~publish_static_tf` (true). With `~bag_dir` it runs in [paced mode](#paced-replay-computing-an-odometry-on-the-pc): `~start`, `~duration`, `~window` (10 clouds), `~ack_topic` (`/odometry/fastlio`), `~stall_timeout` (600 s without odometry: it gives up) |
 | `src/husky_nav_replay/pacing.py` | `Pacer`: counts the clouds that FAST-LIO has not processed yet and blocks when there are `window` of them. An odometry stamped ≥ cloud stamp + 0.05 s marks a cloud as processed. |
 | `src/husky_nav_replay/odomcheck.py`, `tools/check_odometry.py` | continuity of an odometry: rate, gaps > 0.5 s and steps > 1 m (exit 1 if there are any). The height range is only reported: the map builder corrects slow drift. |
 | `launch/ouster_replay.launch` | the node only (`metadata:=`, `backend:=`, `lidar_queue:=`) |
@@ -39,7 +39,7 @@ The robot's driver logs "Client version 0.5.2+a12011a". That is ouster-ros 0.5.2
 | `tools/validate_offline.py` | one bag read, no ROS master. Checks: IMU against the recorded `/ouster/imu`; SDK against port decoding; cloud sanity; small fixture |
 | `tools/ros_e2e_check.sh`, `tools/check_ros_output.py` | end-to-end check through ROS: the node's `/ouster/imu` and first clouds recorded next to the robot's `/ouster/imu`, compared field by field |
 | `tools/fastlio_acceptance.sh` | FAST-LIO fed by this node on the first N s of a bag (99999 = whole bag), with the robot's FAST-LIO launch and config; mode `paced` (default) or `stream`; ends with `check_odometry.py` (`<out>/odom_check.json`, exit 1 if not continuous) |
-| `tools/compare_odometry.py` | `/Odometry` against `/Odometry`, matched by identical stamps |
+| `tools/compare_odometry.py` | `/odometry/fastlio` against `/odometry/fastlio`, matched by identical stamps |
 | `test/` | 24 unit tests (synthetic packets, pacing, continuity; the real-data fixture case is skipped if the fixture is missing) |
 
 ouster-sdk is used for batching. It must be importable on both Pythons: 0.11.1 on Python 3.8 and 0.15.1 on Python
@@ -76,8 +76,9 @@ clouds, as in ouster_ros) drops the oldest clouds without a warning. FAST-LIO ne
 can make it diverge.
 
 In paced mode (`~bag_dir`), the node reads the packets of the bag folder itself and sends a cloud only while fewer than
-`~window` clouds are waiting for FAST-LIO's `/Odometry`. The IMU messages and the clouds are published synchronously,
-so a slow subscriber makes the node wait. No scan is lost, and a busy computer only makes the replay slower.
+`~window` clouds are waiting for FAST-LIO's `/odometry/fastlio`. The IMU messages and the clouds are published
+synchronously, so a slow subscriber makes the node wait. No scan is lost, and a busy computer only makes the replay
+slower.
 
 `fastlio_acceptance.sh` uses this mode by default. For a whole bag (`NAV_HEAVY_IO_LOCK` comes from `dev/dev_env.sh`,
 see [dev/README.md](../dev/README.md)):
@@ -127,7 +128,7 @@ both streamed (rate 0.5) and paced.
 - In both modes, the node turned 191959 packets into 2999 clouds and 29991 IMU messages, with no empty scans. The
   `/ouster/imu` of the streamed run is bit-identical to the robot's (29991/29991, against the `small.npz` extract of the
   day bag).
-- Every `/Odometry` stamp of the streamed replay exists in both robot runs, so the cloud stamps are identical.
+- Every `/odometry/fastlio` stamp of the streamed replay exists in both robot runs, so the cloud stamps are identical.
 - Over 0–300 s (203 m of path):
 
 | pair | matched stamps | position diff max / RMS / end | RMS after rigid alignment | yaw diff max |

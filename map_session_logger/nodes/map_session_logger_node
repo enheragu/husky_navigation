@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """map_session_logger node (ROS1, rospy; Python 3.8 and 3.12): records one map session per run.
 
-Subscribes FAST-LIO /Odometry (pose of the FAST-LIO body frame = os_imu in camera_init) and a deskewed scan:
-  scan_source fastlio_body  : /cloud_registered_body (body frame; needs scan_bodyframe_pub_en: true)
-  scan_source fastlio_world : /cloud_registered (camera_init frame) moved to the body frame with the pose
+Subscribes FAST-LIO /odometry/fastlio (pose of the FAST-LIO body frame = os_imu in camera_init) and a deskewed scan:
+  scan_source fastlio_body  : /fastlio/cloud_registered_body (body frame; needs scan_bodyframe_pub_en: true)
+  scan_source fastlio_world : /fastlio/cloud_registered (camera_init frame) moved to the body frame with the pose
                               (with dense_publish_en: false FAST-LIO publishes it already voxel-downsampled)
   scan_source ouster_raw    : /ouster/points (os_sensor, per-point t) deskewed here with the odometry (keeps
                               reflectivity; the scan frame is then os_sensor)    [default]
@@ -68,7 +68,7 @@ class LoggerNode(object):
             self.disabled = True
         meta = {"robot": gp("~robot", "husky_a200"),
                 "source": {"kind": "live", "node": rospy.get_name(), "scan_source": self.source,
-                           "odom_topic": gp("~odom_topic", "/Odometry"), "odom_time_offset_s": self.time_offset,
+                           "odom_topic": gp("~odom_topic", "/odometry/fastlio"), "odom_time_offset_s": self.time_offset,
                            "trajectory": {"name": "fast_lio", "kind": "ros_odometry", "time_offset_s": self.time_offset}},
                 "sensor": {"lidar": None, "imu_topic": gp("~imu_topic", "/ouster/imu"), "gnss_topic": gp("~gnss_topic", "/gnss/fix")},
                 "frames": {"odom": "camera_init", "scan": self.scan_frame, "base": base},
@@ -82,7 +82,7 @@ class LoggerNode(object):
         if zf and (self.rec_cfg.get("fine") or {}).get("enable"):
             self.zone_test = self._zone_test(zf, gp("~map_frame", "map"))
         self.rec = SessionRecorder(self.out_root, meta, self.rec_cfg, log=rospy.loginfo, zone_test=self.zone_test)
-        self.last_odom_T = None            # raw /Odometry pose: a FAST-LIO restart starts a new session
+        self.last_odom_T = None            # raw /odometry/fastlio pose: a FAST-LIO restart starts a new session
         self.lock = threading.Lock()
         self.odom = TimeBuffer(10.0)       # stamp -> T_odom_scan
         self.scans = ScanQueue()           # up to 2 s of clouds waiting for their odometry
@@ -91,8 +91,8 @@ class LoggerNode(object):
         self.imu_frame_param = gp("~imu_frame_rotation", None)
         self.last_stamp = None
         rospy.Subscriber(meta["source"]["odom_topic"], Odometry, self.on_odom, queue_size=50)
-        topic = {"fastlio_body": gp("~cloud_body_topic", "/cloud_registered_body"),
-                 "fastlio_world": gp("~cloud_world_topic", "/cloud_registered"),
+        topic = {"fastlio_body": gp("~cloud_body_topic", "/fastlio/cloud_registered_body"),
+                 "fastlio_world": gp("~cloud_world_topic", "/fastlio/cloud_registered"),
                  "ouster_raw": gp("~points_topic", "/ouster/points")}[self.source]
         rospy.Subscriber(topic, PointCloud2, self.on_cloud, queue_size=10, buff_size=1 << 26)
         rospy.Subscriber(meta["sensor"]["gnss_topic"], NavSatFix, self.on_gnss, queue_size=20)

@@ -76,23 +76,6 @@ class Recording(object):
         return self.js[:, 0], v
 
 
-def load_odometry_bag(path, topic="/Odometry"):
-    """(stamps (N,), T (N,4,4)) of a nav_msgs/Odometry topic in a ROS1 bag (rosbags, no ROS needed)."""
-    from rosbags.rosbag1 import Reader
-    from rosbags.typesys import Stores, get_typestore
-    ts = get_typestore(Stores.ROS1_NOETIC)
-    st, tq = [], []
-    with Reader(path) as r:
-        conns = [c for c in r.connections if c.topic == topic]
-        for c, _, raw in r.messages(connections=conns):
-            m = ts.deserialize_ros1(raw, c.msgtype)
-            p, q = m.pose.pose.position, m.pose.pose.orientation
-            st.append(m.header.stamp.sec + m.header.stamp.nanosec * 1e-9)
-            tq.append((p.x, p.y, p.z, q.x, q.y, q.z, q.w))
-    tq = np.array(tq)
-    return np.array(st), pose_matrix(tq[:, :3], tq[:, 3:])
-
-
 class Faults(object):
     """Fault injection on the odometry stream.
       diverge:<t>[:<accel>]   FAST-LIO diverges from bag time t (s from the start): accelerating drift down and
