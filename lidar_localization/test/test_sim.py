@@ -168,6 +168,28 @@ class TestLocalizer(unittest.TestCase):
         self.assertLess(max(v for t, v in errs if not fault_t <= t < fault_t + 1.2), 0.3)
         self.assertIn(st[stamps[-1]], (OK, "DEGRADED"))
 
+    def test_late_messages_do_not_restart_fastlio(self):
+        # after a long relocalization the queued messages arrive in any order: odometry first, the IMU of the same time
+        # later. Nothing is lost, so FAST-LIO must not be restarted (it was, twice, in the outing of 2026-12-16).
+        restarts = []
+        loc = Localizer(sim.FakeMap(W.make_world(seed=0), W.gt_trajectory(1, laps=1.0, wobble=0.0), step=20), None, {},
+                        T_base_body=sim.SENSOR, restart_cb=restarts.append, log=lambda s: None)
+        T = np.eye(4)
+        for k in range(50):
+            for j in range(10):
+                loc.on_imu(100.0 + 0.1 * k + 0.01 * j, sim.imu_acc(T))
+            loc.on_odometry(100.0 + 0.1 * k, T)
+        for k in range(50, 80):                    # 3 s of queued odometry
+            loc.on_odometry(100.0 + 0.1 * k, T)
+        for i in range(500, 800):                  # and the IMU of those 3 s
+            loc.on_imu(100.0 + 0.01 * i, sim.imu_acc(T))
+        loc.on_odometry(108.0, T)
+        loc.step(110.0)                            # 2 s without a message: late, not lost
+        self.assertEqual(restarts, [])
+        self.assertTrue(loc.segment_active)
+        loc.step(112.5)                            # 4.5 s: FAST-LIO is hung
+        self.assertEqual(len(restarts), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

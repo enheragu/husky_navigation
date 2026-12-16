@@ -26,9 +26,10 @@ GUARD_DEFAULTS = {
     "wheel_timeout_s": 1.0,        # no wheel odometry newer than this: wheel check skipped
     "still_mismatch_s": 5.0,       # wheels moving (> 0.3 m/s), LiDAR still (< 0.05 m/s) this long -> warn
     "imu_gap_warn_s": 0.25,
-    "imu_gap_fail_s": 1.0,
+    "imu_gap_fail_s": 1.0,         # between the stamps of two messages: data were lost
     "odom_gap_warn_s": 0.35,
-    "odom_gap_fail_s": 2.0,
+    "odom_gap_fail_s": 2.0,        # (same)
+    "silence_fail_s": 4.0,         # nothing received for this long, on the clock: late data are not lost data
     "reset_dist_m": 0.5,           # a new FAST-LIO run starts at the origin of a new camera_init frame
 }
 
@@ -150,23 +151,23 @@ class OdomGuard(object):
     def clean_for(self, now):
         return float("inf") if self.anomaly_t is None else now - self.anomaly_t
 
-    def health(self, now, clock=True):
-        """('ok' | 'warn' | 'fail', reasons list, onset or None). clock=False skips the outage checks against `now`
-        (the caller was busy: its message callbacks may simply not have run yet)."""
+    def health(self, now, clock=True, idle_since=None):
+        """('ok' | 'warn' | 'fail', reasons list, onset or None). clock=False skips the silence checks against `now`
+        (the caller was busy: its message callbacks may simply not have run yet). idle_since: end of the caller's last
+        heavy work; a silence counts from there at the earliest."""
         if self.failed is not None:
             return "fail", [self.failed[0]], self.failed[1]
         reasons = list(self.warn.values())
         p = self.p
         if not clock:
             return ("warn" if reasons else "ok"), reasons, None
-        if self.last_imu is not None and now - self.last_imu > p["imu_gap_warn_s"]:
-            reasons.append("imu gap %.2f s" % (now - self.last_imu))
-            if now - self.last_imu > p["imu_gap_fail_s"] and self.last_t is not None:
-                self._fail("imu_gap %.1f s" % (now - self.last_imu), self.last_imu)
-                return "fail", [self.failed[0]], self.failed[1]
-        if self.last_t is not None and now - self.last_t > p["odom_gap_warn_s"]:
-            reasons.append("odometry gap %.2f s" % (now - self.last_t))
-            if now - self.last_t > p["odom_gap_fail_s"]:
-                self._fail("odometry gap %.1f s" % (now - self.last_t), self.last_t)
-                return "fail", [self.failed[0]], self.failed[1]
+        for last, name, label in ((self.last_imu, "imu", "imu"), (self.last_t, "odom", "odometry")):
+            if last is None:
+                continue
+            silence = now - (last if idle_since is None else max(last, idle_since))
+            if silence > p[name + "_gap_warn_s"]:
+                reasons.append("%s silent for %.2f s" % (label, silence))
+                if silence > p["silence_fail_s"] and self.last_t is not None:
+                    self._fail("%s silent for %.1f s" % (label, now - last), last)
+                    return "fail", [self.failed[0]], self.failed[1]
         return ("warn" if reasons else "ok"), reasons, None

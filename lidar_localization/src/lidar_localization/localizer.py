@@ -107,6 +107,7 @@ class Localizer(object):
         self.status, self.reason = LOST, "not localized yet"
         self.now = None
         self._clock_checks_from = -1e18
+        self._idle_since = -1e18               # end of the last long step
         self._new_segment(None, first=True)
 
     # ================================================================== inputs
@@ -156,7 +157,7 @@ class Localizer(object):
         last_t, last_T = self.odom.last()
         self.odom.add(t, T)
         self.gravity.on_odometry(t, T[:3, :3])
-        health, reasons, onset = self.guard.health(t)
+        health, reasons, onset = self.guard.health(t, clock=False)     # t is a stamp: other messages may be queued
         if health == "fail" and self.segment_active:
             self._end_segment(t, "; ".join(reasons), onset)
         elif not self.segment_active and self.guard.clean_for(t) >= self.p["recover_clean_s"]:
@@ -216,7 +217,7 @@ class Localizer(object):
                 "sigma_xy": sxy, "sigma_yaw_deg": math.degrees(syaw), "in_map": self.in_map,
                 "map_distance": self.map_dist, "registrations_ok": self.n_reg_ok, "registration_failures": self.consec_fail,
                 "last_registration_age": (self.now - self.last_reg_ok) if (self.now and self.last_reg_ok) else None,
-                "fastlio": self.guard.health(self.now)[0] if self.now else "unknown"}
+                "fastlio": self.guard.health(self.now, clock=False)[0] if self.now else "unknown"}
 
     # ================================================================== heavy work (call periodically)
     def step(self, now=None):
@@ -229,7 +230,7 @@ class Localizer(object):
         # outage checks against the clock only when the message callbacks had the time to run since the last heavy
         # step (a 2 s relocalization holds the node's lock / the GIL: stale inputs then are not an outage)
         clock = now >= self._clock_checks_from
-        health, reasons, onset = self.guard.health(now, clock=clock)
+        health, reasons, onset = self.guard.health(now, clock=clock, idle_since=self._idle_since)
         if health == "fail" and self.segment_active:
             self._end_segment(now, "; ".join(reasons), onset)
         w0 = time.time()
@@ -244,6 +245,7 @@ class Localizer(object):
                 self._track(now)
         busy = time.time() - w0
         if busy > 0.2:     # long step: give the message callbacks time to catch up before judging outages
+            self._idle_since = now + busy
             self._clock_checks_from = now + busy + 0.3
         self._update_status(now, clock)
         return work
@@ -542,7 +544,7 @@ class Localizer(object):
     # ------------------------------------------------------------------ status
     def _update_status(self, now, clock=True):
         p = self.p
-        health, reasons, _ = self.guard.health(now, clock=clock)
+        health, reasons, _ = self.guard.health(now, clock=clock, idle_since=self._idle_since)
         if not self.segment_active:
             st, why = LOST, self.reason if self.status == LOST else "odometry failure"
         elif self.lock is None:

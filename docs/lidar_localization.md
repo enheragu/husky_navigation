@@ -95,8 +95,11 @@ against the map within 50 m, then overlap ≥ 0.35, inliers ≥ 0.6, RMSE ≤ 0.
 
 **Divergence guard** (`guard.py`) on the FAST-LIO odometry. A **failure** is a jump (displacement > 2.5 m/s × dt +
 0.3 m, or a turn > 150 deg/s × dt + 5 deg), a horizontal speed > 2.5 m/s or a vertical speed > 0.5 m/s held 0.3 s
-(0.5 s windows), a LiDAR speed > 1.6 × wheel speed (`/odometry/wheel_fixed`) + 0.6 m/s for 1.5 s, an IMU gap > 1 s or
-an odometry gap > 2 s. A **warning** (`DEGRADED`) is a vertical speed > 0.25 m/s, short gaps (IMU > 0.25 s, odometry >
+(0.5 s windows), a LiDAR speed > 1.6 × wheel speed (`/odometry/wheel_fixed`) + 0.6 m/s for 1.5 s, lost data (more than 1 s between the
+stamps of two IMU messages, 2 s between two odometries) or silence (`silence_fail_s`: nothing received for 4 s). Late
+messages are not a failure: after a long step of the localization, or when the computer stalls, they arrive with
+continuous stamps, and silence counts from the end of that step. Missions do not wait for the 4 s, they stop when the
+pose is 1 s old. A **warning** (`DEGRADED`) is a vertical speed > 0.25 m/s, short silences (IMU > 0.25 s, odometry >
 0.35 s), or the wheels moving (> 0.3 m/s) while the LiDAR is still for 5 s. A failure ends the odometry *segment*:
 `map -> odom` is frozen at 0.2 s before the onset (the EKF odometry carries the pose on), the status becomes `LOST`,
 FAST-LIO is killed (`~restart_fastlio`, its launch respawns it; at most every 30 s), and the new FAST-LIO run

@@ -13,6 +13,7 @@ Out: TF map -> odom (the only publisher of it), computed from the map pose of ba
 Services: ~relocalize (std_srvs/Trigger): drop the lock and relocalize (GNSS / Scan Context).
 FAST-LIO restart: on a divergence the node kills ~fastlio_node (its launch respawns it) when ~restart_fastlio is true.
 """
+import collections
 import json
 import math
 import os
@@ -74,6 +75,7 @@ class LocalizationNode(object):
         self.cloud_in_world = bool(gp("~cloud_in_world", True))
         self.fastlio_node = gp("~fastlio_node", "/laserMapping")
         self.lock = threading.RLock()
+        self.imu_queue = collections.deque()   # filled without the lock: a long relocalization must not hold the IMU back
         # ---------------------------------------------------------------- map
         map_root = os.path.expanduser(gp("~map_root", "/home/administrator/maps/umh"))
         version = resolve_version(map_root, gp("~map_version", "LATEST"))
@@ -174,6 +176,7 @@ class LocalizationNode(object):
         T = odom_matrix(msg)
         key = msg.header.stamp.to_nsec()
         with self.lock:
+            self.drain_imu()
             self.loc.on_odometry(t, T)
             self.odom_T[key] = T
             if len(self.odom_T) > 100:
@@ -203,8 +206,12 @@ class LocalizationNode(object):
 
     def on_imu(self, msg):
         a = msg.linear_acceleration
-        with self.lock:
-            self.loc.on_imu(msg.header.stamp.to_sec(), (a.x, a.y, a.z))
+        self.imu_queue.append((msg.header.stamp.to_sec(), (a.x, a.y, a.z)))
+
+    def drain_imu(self):
+        """Hand the received IMU messages to the localizer (lock held)."""
+        while self.imu_queue:
+            self.loc.on_imu(*self.imu_queue.popleft())
 
     def on_wheel(self, msg):
         with self.lock:
@@ -312,6 +319,7 @@ class LocalizationNode(object):
                 if self.statics_pending:
                     self.update_statics()
                 with self.lock:
+                    self.drain_imu()
                     if self.loc.now is not None:
                         self.loc.step(max(rospy.get_time(), self.loc.now))
                     # FAST-LIO silent (failed / restarting): keep the frozen map -> odom alive on the clock

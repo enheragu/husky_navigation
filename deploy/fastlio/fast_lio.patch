@@ -1,6 +1,7 @@
 Build fixes for hku-mars/FAST_LIO 7cc4175 on the Husky (applied by deploy/install_robot.sh to a copy of the
 verified source; same fixes as the PC dev copy, without its C++17 / 2-thread changes): Release build type,
-the generated-message build race (fast_lio/Pose6D.h), and the missing eigen_conversions build dependency.
+the generated-message build race (fast_lio/Pose6D.h), and the missing eigen_conversions build dependency. One fix
+at run time: the debug files in Log/ are only written with runtime_pos_log_enable.
 
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
@@ -32,3 +33,23 @@ the generated-message build race (fast_lio/Pose6D.h), and the missing eigen_conv
    <build_depend>geometry_msgs</build_depend>
    <build_depend>nav_msgs</build_depend>
    <build_depend>roscpp</build_depend>
+--- a/src/laserMapping.cpp
++++ b/src/laserMapping.cpp
+@@ -833,9 +833,14 @@
+     fp = fopen(pos_log_dir.c_str(),"w");
+ 
+     ofstream fout_pre, fout_out, fout_dbg;
+-    fout_pre.open(DEBUG_FILE_DIR("mat_pre.txt"),ios::out);
+-    fout_out.open(DEBUG_FILE_DIR("mat_out.txt"),ios::out);
+-    fout_dbg.open(DEBUG_FILE_DIR("dbg.txt"),ios::out);
++    // husky_navigation deploy: upstream flushes mat_pre.txt at every scan, so a busy disk stalls the odometry. Closed
++    // streams ignore what is written to them.
++    if (runtime_pos_log)
++    {
++        fout_pre.open(DEBUG_FILE_DIR("mat_pre.txt"),ios::out);
++        fout_out.open(DEBUG_FILE_DIR("mat_out.txt"),ios::out);
++        fout_dbg.open(DEBUG_FILE_DIR("dbg.txt"),ios::out);
++    }
+     if (fout_pre && fout_out)
+         cout << "~~~~"<<ROOT_DIR<<" file opened" << endl;
+     else

@@ -40,7 +40,8 @@ max_speed_mps: 2.5
 max_vz_mps: 0.5
 wheel_ratio: 1.6                # LiDAR speed > 1.6 x wheel speed + 0.6 m/s for 1.5 s -> failure
 wheel_margin_mps: 0.6
-imu_gap_fail_s: 1.0
+imu_gap_fail_s: 1.0             # between the stamps of two messages: data were lost
 odom_gap_fail_s: 2.0
+silence_fail_s: 4.0             # nothing received for this long: late data are not lost data (missions stop after 1 s)
 restart_fastlio: true           # kill FAST-LIO on a failure (its launch respawns it); the new frame is re-anchored
 accel_bias: [0.24, 0.0, 0.0]    # Ouster IMU horizontal accelerometer bias (os_imu axes) for the gravity direction

@@ -11,7 +11,7 @@ TOPICS=(/ouster/lidar_packets /ouster/imu_packets /ouster/imu /ouster/ptp_guard/
         /imu/data /imu/mag /imu/rpy
         /husky_velocity_controller/odom /joint_states /cmd_vel /husky_velocity_controller/cmd_vel_out
         /odometry/dead_reckoning /odometry/combined /odometry/gps_aided /navsat/gps_filtered
-        /gnss/fix /gnss/fix_quality /gnss/vel /gnss/heading /gnss/nmea_sentence /time_reference
+        /gnss/fix /gnss/fix_quality /gnss/ntrip_status /gnss/vel /gnss/heading /gnss/nmea_sentence /time_reference
         /tf /tf_redundant /tf_static /status /diagnostics_agg /event
         /joy_teleop/joy /joy_teleop/cmd_vel /husky_velocity_controller/cmd_vel)
 # husky_navigation (< 0.1 MB/s together; a topic nobody publishes is simply absent from the bag). Not recorded on

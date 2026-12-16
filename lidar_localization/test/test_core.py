@@ -130,6 +130,18 @@ class TestGuard(unittest.TestCase):
         self.assertEqual(h, "fail")
         self.assertIn("imu", r[0])
 
+    def test_silence_on_the_clock(self):
+        # late messages are not lost messages: only a long silence, counted from the end of the caller's work, fails
+        g, (h, r, _) = self.run_guard()          # last odometry at 119.9, last IMU at 119.99
+        self.assertEqual(g.health(122.5)[0], "warn")
+        self.assertEqual(g.health(125.0, clock=False)[0], "ok")
+        self.assertEqual(g.health(125.0, idle_since=124.9)[0], "ok")
+        self.assertEqual(g.health(128.0, idle_since=124.9)[0], "warn")
+        h, r, onset = g.health(129.0, idle_since=124.9)
+        self.assertEqual(h, "fail")
+        self.assertIn("silent", r[0])
+        self.assertAlmostEqual(onset, 119.99, places=3)
+
     def test_reset(self):
         g = OdomGuard()
         for k in range(50):
