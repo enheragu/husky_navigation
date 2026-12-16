@@ -123,7 +123,7 @@ def run_core(d, use_imu=True, **cfg):
                 r = imu[i]
                 core.on_imu(r[1], r[4], tuple(r[8:12]))
         else:
-            st = core.on_joints(t, JOINTS, js[i, 5:9])
+            st = core.on_joints(t, JOINTS, js[i, 5:9], js[i, 1:5])
             if st is not None:
                 out.append((st.t, st.x, st.y, st.yaw, st.v, st.wz))
     o = np.array(out)
@@ -233,13 +233,8 @@ def main():
     variants = {
         "um7 yaw (scale %.3f)" % scale: dict(speed_scale=scale, track_width_eff=track, yaw_source="um7"),
         "um7 yaw, scale 1.0": dict(speed_scale=1.0, track_width_eff=track, yaw_source="um7"),
-        "fused tau 20 s": dict(speed_scale=scale, track_width_eff=track, yaw_source="fused", fused_tau=20.0,
-                               gyro_scale=1.04),
-        "fused tau 60 s": dict(speed_scale=scale, track_width_eff=track, yaw_source="fused", fused_tau=60.0,
-                               gyro_scale=1.04),
-        "fused tau 120 s": dict(speed_scale=scale, track_width_eff=track, yaw_source="fused", fused_tau=120.0,
-                                gyro_scale=1.04),
-        "gyro + standstill bias": dict(speed_scale=scale, yaw_source="gyro", track_width_eff=track, gyro_scale=1.04),
+        "fused (gyro, bias also from the um7 yaw)": dict(speed_scale=scale, track_width_eff=track, yaw_source="fused"),
+        "gyro + standstill bias": dict(speed_scale=scale, yaw_source="gyro", track_width_eff=track, gyro_scale=1.0),
         "gyro, no bias update": dict(speed_scale=scale, yaw_source="gyro", zupt=False, track_width_eff=track),
         "wheels only, no IMU (track %.2f m)" % track: dict(speed_scale=scale, track_width_eff=track, _no_imu=True),
     }
@@ -272,8 +267,7 @@ def main():
             res["results"][rname][name] = e
     for name, c in cores.items():
         res.setdefault("core_stats", {})[name] = {"rejected": c.n_rejected, "gaps": c.n_gaps,
-                                                 "bias_updates": c.n_bias_updates, "final_bias": c.bias,
-                                                 "gated": c.n_gated, "resets": c.n_resets}
+                                                 "bias_updates": c.n_bias_updates, "final_bias": c.heading.x[1]}
     with open(os.path.join(a.out, "eval.json"), "w") as f:
         json.dump(res, f, indent=1)
     for rname in res["results"]:

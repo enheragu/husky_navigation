@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Left-encoder fault check on /joint_states: per window, wheel POSITION advance vs the integral of the wheel VELOCITY
-for each side (wheel_odom_fix.core.encoder_windows). The fault (husky_base, seen from 2026-03): after 7-13 min of
-driving at >= ~0.85 m/s the left position stops advancing while its velocity stays right -> left ratio << 1, frozen > 0.
+"""Left-encoder fault check on /joint_states: per window, wheel POSITION advance (encoder) vs the integral of the wheel
+VELOCITY (the command, echoed by the board) for each side (wheel_odom_fix.core.encoder_windows). The fault (seen from
+2026-03): once warm, after 7-13 min of driving, the left encoder stops counting at ~1 m/s -> left ratio << 1.
 
   encoder_check.py [--window 10] [--csv out.csv]          live (rospy), one line per window; Ctrl-C prints a summary
   encoder_check.py --bag a.bag [b.bag ...] [--window 60]  the same from recorded bags (rosbag API)

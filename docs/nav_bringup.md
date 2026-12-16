@@ -111,7 +111,7 @@ costmap to the message.
   keeps a clearance to the costmap obstacles with the exact rectangular footprint (polygon model, `min_obstacle_dist`
   0.2 m), which narrow corridors (p10 widths 0.9-1.3 m on driven edges) need; DWA samples velocities without a horizon
   and handles narrow passages and pivoting poorly. Homotopy-class planning is off (CPU; detours come from the route
-  manager). Max 0.5 m/s, 0.6 rad/s; odometry `/odometry/wheel_fixed` (correct velocities despite the encoder fault).
+  manager). Max 0.5 m/s, 0.6 rad/s; odometry `/odometry/wheel_fixed` (right despite the encoder faults).
 
 ## Launch (`launch/nav.launch`)
 

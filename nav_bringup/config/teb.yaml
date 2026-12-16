@@ -1,6 +1,6 @@
 # TEB for the Husky A200 (skid steer: differential-drive model, pivot turns allowed, no lateral motion)
 TebLocalPlannerROS: &teb
-  odom_topic: /odometry/wheel_fixed     # wheel_odom_fix: correct velocities despite the left-encoder fault
+  odom_topic: /odometry/wheel_fixed     # wheel_odom_fix: right despite the encoder faults
   map_frame: odom
   # trajectory
   teb_autosize: true

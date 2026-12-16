@@ -5,8 +5,8 @@ Autonomous routes on the UMH campus (indoor, outdoor, mixed, trees; paved paths;
 destination or a route on a web map, and the robot plans along known paths and avoids obstacles.
 
 ## Layers
-1. **Odometry**: FAST-LIO (Ouster points + Ouster IMU at 100 Hz) and `wheel_odom_fix` (wheel velocities + UM7
-   absolute yaw; the controller's wheel odometry is unusable while the left-encoder position fault is active).
+1. **Odometry**: FAST-LIO (Ouster points + Ouster IMU at 100 Hz) and `wheel_odom_fix` (encoders when
+   slow, command when fast + UM7 gyro; the controller's odometry is unusable while the encoders are faulty).
 2. **Localization** (`lidar_localization`): FAST-LIO odometry + relocalization in the prior UMH map (the only
    `map->odom` publisher), and a divergence guard (jumps, impossible speeds, vertical runaway, data gaps) that restarts
    FAST-LIO and relocalizes. The robot's robot_localization EKF smooths `odom->base_link` and carries the pose while
@@ -53,7 +53,7 @@ destination or a route on a web map, and the robot plans along known paths and a
 |---|---|---|
 | `husky_nav_replay` | offline harness: rebuilds `/ouster/points` + `/ouster/imu` from recorded packets (same fields / frames / stamps as ouster_ros 0.5.2 on the robot) ([husky_nav_replay.md](husky_nav_replay.md)) | NO (dev only) |
 | `ouster_ros` (in `dev/ouster_ros_stub`) | messages-only stub for the recorded packet topics ([../dev/README.md](../dev/README.md)) | NO (dev only) |
-| `wheel_odom_fix` | `/odometry/wheel_fixed` from `/joint_states` velocities + `/imu/data` yaw | yes |
+| `wheel_odom_fix` | `/odometry/wheel_fixed` from `/joint_states` (encoders or command) + `/imu/data` yaw | yes |
 | `lidar_localization` | FAST-LIO bringup / config, relocalization, divergence guard | yes |
 | `map_session_logger` | keyframe recorder per run | yes |
 | `umh_map_builder` | offline multi-session map builder + products (elevation, traversability, costmap, path graph) + route planner | PC / robot while charging; route planner on the robot |
@@ -71,8 +71,8 @@ fuses; the driver's raw wheel odometry stays in `/husky_velocity_controller/odom
 | `/odometry/global` | **the robot in the map**, the pose to use for navigation: no drift while localized | `/odometry/fastlio` + registration of the scan against the map | `map` | `lidar_localization` (`slam` service) |
 | `/odometry/fastlio` | LiDAR odometry: smooth, drifts slowly, starts at zero in each run | Ouster points + Ouster IMU | `camera_init` (pose of `os_imu`) | FAST-LIO (`slam` service) |
 | `/odometry/combined` | position in the campus without a map, meters of error; the one the captures store | `dead_reckoning` + `gps_aided` | `odom`, jumps with GNSS | husky_manager `ekf_se_map` |
-| `/odometry/dead_reckoning` | local motion for control; TF `odom->base_link` | `wheel_fixed` + UM7 yaw | `odom` | husky_manager `ekf_se_odom` |
-| `/odometry/wheel_fixed` | wheel odometry without the left-encoder fault | wheel velocities + UM7 yaw | `odom` | `wheel_odom_fix` |
+| `/odometry/dead_reckoning` | local motion for control; TF `odom->base_link` | `wheel_fixed` | `odom` | husky_manager `ekf_se_odom` |
+| `/odometry/wheel_fixed` | wheel odometry without the encoder faults | encoders up to 0.6 m/s, command above + UM7 gyro | `odom` | `wheel_odom_fix` |
 | `/odometry/gps_aided` | the GNSS fix as a position | GNSS | `odom` | husky_manager `navsat_transform` |
 
 `/odometry/global` does not average the wheels or the GNSS in: they are checks (divergence, where to relocalize),
@@ -126,7 +126,7 @@ published. FAST-LIO's other outputs are in `/fastlio/`. Bags recorded before 202
   `ouster_metadata.json` (beam angles, transforms, mode, serial, firmware; UDP ports, hostname and status are
   ignored; `map_session_logger.sensor`).
 - Known data issues: the controller's wheel odometry is corrupted at ~1 m/s by the left-encoder fault (since at least
-  March 2026); the UM7 rate-gyro bias warms up to ~+0.003 rad/s (its orientation output stays good; its reported gyro
+  March 2026); the UM7 rate-gyro bias warms up to ~+0.003 rad/s (its yaw does not drift, but it is no compass: [wheel_odom_fix.md](wheel_odom_fix.md#the-um7-yaw-is-no-compass); its reported gyro
   variance is too small for that bias); the Ouster gyro z has a -0.0067 to -0.0089 rad/s bias (≈ -0.43 °/s): never
   fuse `/ouster/imu` yaw rate in a plain EKF; the Ouster accelerometer has a ~0.24 m/s² horizontal bias
   (≈ 1.4° of fake tilt; the map builder estimates it per session). The map has ghost ground layers at range and

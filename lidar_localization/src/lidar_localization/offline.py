@@ -71,7 +71,7 @@ class Recording(object):
         return T
 
     def wheel_speed(self):
-        """(t, v) from the joint velocities like wheel_odom_fix (speed scale 0.944)."""
+        """(t, v) from the joint velocities, which are the commanded speed (scale 0.944 as in wheel_odom_fix)."""
         v = SPEED_SCALE * WHEEL_RADIUS * 0.25 * self.js[:, 5:9].sum(axis=1)
         return self.js[:, 0], v
 

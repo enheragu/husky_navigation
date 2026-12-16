@@ -28,6 +28,7 @@ def drive(core, t0, t1, v, wz, yaw0=0.0, imu=True, track=None, gyro_bias=0.0, jo
             ev.append((t0 + i / imu_hz, 0))
     ev.sort()
     out = None
+    pos = core.test_pos = getattr(core, "test_pos", [0.0, 0.0])      # encoders, rad: they go on between calls
     for t, k in ev:
         yaw = yaw0 + wz * (t - t0)
         if k == 0:
@@ -36,7 +37,9 @@ def drive(core, t0, t1, v, wz, yaw0=0.0, imu=True, track=None, gyro_bias=0.0, jo
         else:
             vl, vr = v - wz * track / 2, v + wz * track / 2
             wl, wr = vl / (R * core.cfg.speed_scale), vr / (R * core.cfg.speed_scale)
-            st = core.on_joints(t, NAMES, [wl, wr, wl, wr])
+            pos[0] += wl / joint_hz
+            pos[1] += wr / joint_hz
+            st = core.on_joints(t, NAMES, [wl, wr, wl, wr], [pos[0], pos[1], pos[0], pos[1]])
             out = st if st is not None else out
     return out
 
@@ -57,7 +60,7 @@ class TestHelpers(unittest.TestCase):
 
 class TestStraightAndArc(unittest.TestCase):
     def test_straight_line_with_scale(self):
-        core = WheelOdomFix(Config(speed_scale=0.944))
+        core = WheelOdomFix(Config(speed_scale=0.944, yaw_source="um7"))
         st = drive(core, 0.0, 10.0, 1.0, 0.0, yaw0=0.3)
         self.assertEqual(st.status, "ok")
         # first wheel sample at t=0.1 only initializes: 9.9 s of motion
@@ -76,7 +79,7 @@ class TestStraightAndArc(unittest.TestCase):
         self.assertIsNone(core.on_joints(0.15, perm[:3], [1.0, 1.0, 1.0]))
         self.assertEqual(core.n_rejected, 1)
 
-    def test_arc_follows_um7_heading(self):
+    def test_arc(self):
         core = WheelOdomFix()
         v, wz, T = 1.0, 0.2, 10.0
         st = drive(core, 0.0, T, v, wz)
@@ -88,7 +91,7 @@ class TestStraightAndArc(unittest.TestCase):
         self.assertAlmostEqual(st.wz, wz, places=9)
 
     def test_um7_wrap_across_pi(self):
-        core = WheelOdomFix()
+        core = WheelOdomFix(Config(yaw_source="um7"))
         st = drive(core, 0.0, 4.0, 1.0, 0.5, yaw0=math.pi - 1.0)  # crosses +pi -> -pi
         rad = 1.0 / 0.5
         y0, y1 = math.pi - 1.0 + 0.05, math.pi - 1.0 + 2.0
@@ -97,7 +100,7 @@ class TestStraightAndArc(unittest.TestCase):
         self.assertAlmostEqual(st.yaw, wrap(y1), places=6)
 
     def test_zero_initial_yaw(self):
-        core = WheelOdomFix(Config(zero_initial_yaw=True))
+        core = WheelOdomFix(Config(yaw_source="um7", zero_initial_yaw=True))
         st = drive(core, 0.0, 2.0, 1.0, 0.0, yaw0=1.2)
         self.assertAlmostEqual(st.yaw, 0.0, places=9)
         self.assertAlmostEqual(st.y, 0.0, places=9)
@@ -115,9 +118,10 @@ class TestStaleInputs(unittest.TestCase):
         self.assertGreater(st.yaw_var, 1.0)
         # heading propagated with (vr - vl) / track: 0.3 rad/s for ~1.5 s after the timeout
         self.assertGreater(st.yaw - yaw_before, 0.3 * 1.4)
-        st = drive(core, 7.0, 8.0, 0.0, 0.0, yaw0=0.0)  # IMU back (absolute yaw 0)
+        yaw_stale = st.yaw
+        st = drive(core, 7.0, 12.0, 0.0, 0.0, yaw0=0.6)  # IMU back: on from the wheels' heading, towards the UM7 turn
         self.assertEqual(st.status, "ok")
-        self.assertAlmostEqual(st.yaw, 0.0, places=6)
+        self.assertTrue(yaw_stale < st.yaw < 0.61, (yaw_stale, st.yaw))
 
     def test_no_imu_at_all_starts_at_zero(self):
         core = WheelOdomFix(Config(imu_timeout=0.3))
@@ -144,15 +148,32 @@ class TestStaleInputs(unittest.TestCase):
         self.assertEqual(core.n_rejected, 3)
 
 
-class TestGyroSources(unittest.TestCase):
-    def test_standstill_bias_estimate(self):
-        bias = 0.003
-        core = WheelOdomFix(Config(yaw_source="gyro", zupt=True, zupt_gain=0.5))
-        drive(core, 0.0, 20.0, 0.0, 0.0, gyro_bias=bias)  # standing still
-        self.assertAlmostEqual(core.bias, bias, places=4)
-        y0 = core.yaw
-        st = drive(core, 20.0, 120.0, 1.0, 0.0, gyro_bias=bias)
-        self.assertLess(abs(st.yaw - y0), 0.01)  # without the estimate: 0.3 rad
+class TestHeading(unittest.TestCase):
+    def test_bias_from_a_short_stop(self):
+        core = WheelOdomFix(Config(yaw_source="gyro"))
+        drive(core, 0.0, 2.0, 0.0, 0.0, gyro_bias=0.003)
+        self.assertAlmostEqual(core.heading.x[1], 0.003, delta=5e-4)
+        st = drive(core, 2.0, 102.0, 1.0, 0.0, gyro_bias=0.003)
+        self.assertLess(abs(st.yaw), 0.06)                                            # without the stop: 0.3 rad
+        self.assertLess(abs(st.yaw), 3 * math.sqrt(st.yaw_var))
+
+    def test_coasting_turn_is_not_a_standstill(self):
+        """The command of a turn on the spot is already 0, the wheels still turn (opposite ways) and so does the robot."""
+        core = WheelOdomFix(Config(yaw_source="gyro"))
+        drive(core, 0.0, 5.0, 0.0, 0.0)
+        pos = core.test_pos
+        for i in range(1, 11):                                                        # 1 s at 0.3 rad/s, command 0
+            t = 5.0 + 0.1 * i
+            core.on_imu(t, 0.3, q_yaw(0.0))
+            pos[0] -= 0.18 * 0.1 / R
+            pos[1] += 0.18 * 0.1 / R
+            core.on_joints(t, NAMES, [0.0] * 4, [pos[0], pos[1], pos[0], pos[1]])
+        self.assertLess(abs(core.heading.x[1]), 1e-3)
+        for i in range(1, 41):                                                        # turned by hand: no wheel moves
+            core.on_imu(6.0 + 0.05 * i, 0.3, q_yaw(0.0))
+            if i % 2 == 0:
+                core.on_joints(6.0 + 0.05 * i, NAMES, [0.0] * 4, [pos[0], pos[1], pos[0], pos[1]])
+        self.assertLess(abs(core.heading.x[1]), 1e-3)
 
     def test_gyro_without_bias_update_drifts(self):
         core = WheelOdomFix(Config(yaw_source="gyro", zupt=False))
@@ -160,20 +181,127 @@ class TestGyroSources(unittest.TestCase):
         st = drive(core, 10.0, 110.0, 1.0, 0.0, gyro_bias=0.003)
         self.assertAlmostEqual(st.yaw, 0.003 * 110, delta=0.01)
 
-    def test_fused_tracks_um7_and_learns_bias(self):
-        core = WheelOdomFix(Config(yaw_source="fused", fused_tau=10.0, zupt=False))
-        st = drive(core, 0.0, 300.0, 1.0, 0.0, yaw0=0.4, gyro_bias=0.003)
-        self.assertAlmostEqual(core.bias, 0.003, delta=2e-4)
-        self.assertAlmostEqual(st.yaw, 0.4, delta=0.01)
+    def test_um7_yaw_stops_the_drift_without_stops(self):
+        out = {}
+        for source in ("gyro", "fused"):
+            core = WheelOdomFix(Config(yaw_source=source, zupt=False))
+            out[source] = drive(core, 0.0, 600.0, 1.0, 0.0, gyro_bias=0.003)
+        self.assertGreater(abs(out["gyro"].yaw), 1.7)
+        self.assertLess(abs(out["fused"].yaw), 0.25)
 
-    def test_fused_rejects_magnetic_spike(self):
-        core = WheelOdomFix(Config(yaw_source="fused", fused_tau=20.0, fused_gate=0.3, zupt=False))
+    def test_um7_yaw_is_not_a_direction(self):
+        """The UM7 yaw turns 60 deg in two minutes (leaving the laboratory) and stays there: the robot did not turn. The
+        bias takes part of it, so it does reach the heading, but less than with the UM7 yaw as is."""
+        core = WheelOdomFix(Config())
+        drive(core, 0.0, 5.0, 0.0, 0.0)
+        field = lambda t: 1.05 * min(1.0, max(0.0, (t - 30.0) / 120.0))               # noqa: E731
+        st = drive(core, 5.0, 600.0, 1.0, 0.0, um7_yaw=field)
+        self.assertLess(abs(st.yaw), 0.7)
+
+    def test_magnetic_jump(self):
+        core = WheelOdomFix(Config())
         drive(core, 0.0, 30.0, 1.0, 0.0)
-        spike = lambda t: 1.0 if 30.0 < t < 35.0 else 0.0  # noqa: E731  5 s, 57 deg disturbance
+        spike = lambda t: 1.0 if 30.0 < t < 35.0 else 0.0                              # noqa: E731
         st = drive(core, 30.0, 40.0, 1.0, 0.0, um7_yaw=spike)
-        self.assertLess(abs(st.yaw), 0.01)
-        self.assertGreater(core.n_gated, 0)
+        self.assertLess(abs(st.yaw), 0.03)
 
+
+class TestEncoderFaults(unittest.TestCase):
+    """The velocities of /joint_states are the command: only the positions tell what the wheels did."""
+
+    def run_wheels(self, seconds, command, real, encoder=lambda t, l, r: (l, r), yaw=lambda t: 0.0, core=None, t0=0.0):
+        """command, real: t -> (left, right) m/s; encoder: (t, left, right) increments in m -> what the board counts."""
+        core = core or WheelOdomFix(Config())
+        pos = core.test_pos = getattr(core, "test_pos", [0.0, 0.0])
+        out = []
+        for i in range(int(seconds * 10) + 1):
+            t = t0 + 0.1 * i
+            core.on_imu(t, (yaw(t) - yaw(t - 0.1)) / 0.1, q_yaw(yaw(t)))
+            if i:
+                d = encoder(t, *[x * 0.1 for x in real(t)])
+                pos[0] += d[0] / R
+                pos[1] += d[1] / R
+            c = [x / R for x in command(t)]
+            out.append(core.on_joints(t, NAMES, [c[0], c[1], c[0], c[1]], [pos[0], pos[1], pos[0], pos[1]]))
+        return core, out
+
+    def test_slow_left_encoder_dies(self):
+        go = lambda t: (0.5, 0.5)                                                     # noqa: E731
+        core, out = self.run_wheels(60, go, go, lambda t, l, r: (l if t < 20 else 0.0, r))
+        self.assertEqual({s.source for s in out[:200]}, {"both"})
+        self.assertEqual({s.source for s in out[215:]}, {"right"})
+        self.assertEqual(out[-1].status, "right_encoder_only")
+        self.assertAlmostEqual(out[-1].x, 30.0, delta=0.25)                           # lost only while noticing it
+        self.assertAlmostEqual(out[-1].v, 0.5, delta=0.01)
+
+    def test_fast_both_encoders_fade(self):
+        """As on 2026-12-04: at 1 m/s the left count fades to none, then the right one, and the robot goes on."""
+        go = lambda t: (1.0, 1.0)                                                     # noqa: E731
+        fade = lambda t, a: min(1.0, max(0.0, 1.0 - (t - a) / 100.0))                 # noqa: E731
+        core, out = self.run_wheels(400, go, go, lambda t, l, r: (l * fade(t, 60), r * fade(t, 200)))
+        self.assertEqual({s.source for s in out[1:]}, {"command"})
+        self.assertAlmostEqual(out[-1].x, 400.0, delta=0.2)
+        self.assertAlmostEqual(min(s.v for s in out), 1.0, delta=0.001)
+        self.assertEqual([out[k].status for k in (500, 1500, 3000)], ["ok", "left_encoder_low", "encoders_low"])
+
+    def test_slowing_down_goes_back_to_the_encoders(self):
+        """Fast with the left encoder dead, then slow: it counts well again, and it is used at once."""
+        go = lambda t: (1.0, 1.0) if t < 30 else (0.5, 0.5)                           # noqa: E731
+        core, out = self.run_wheels(60, go, go, lambda t, l, r: (0.0 if t < 30 else l, r))
+        self.assertEqual({s.source for s in out[302:]}, {"both"})
+        self.assertEqual(out[-1].status, "ok")
+        self.assertAlmostEqual(out[-1].x, 45.0, delta=0.15)
+
+    def test_emergency_stop_while_fast(self):
+        """The command is still 1 m/s, but the motors are off: the encoders say that the robot stopped."""
+        go = lambda t: (1.0, 1.0)                                                     # noqa: E731
+        core, _ = self.run_wheels(10, go, go)
+        core.motors_off = True
+        core, out = self.run_wheels(10, go, lambda t: (0.0, 0.0), core=core, t0=10.1)
+        self.assertAlmostEqual(out[-1].x, 10.0, delta=0.15)
+        self.assertAlmostEqual(out[-1].v, 0.0, delta=0.001)
+
+    def test_encoder_trusted_again_only_after_a_while(self):
+        go = lambda t: (0.5, 0.5)                                                     # noqa: E731
+        core, out = self.run_wheels(70, go, go, lambda t, l, r: (0.0 if 10 < t < 20 else l, r))
+        back = next(s.t for s in out if s.t > 20 and s.source == "both")
+        self.assertTrue(20 + 20.0 / 0.5 <= back <= 20 + 20.0 / 0.5 + 3, back)
+
+    def test_robot_held_while_commanded(self):
+        """Emergency stop or motors off: both encoders still, the command is not believed."""
+        core, out = self.run_wheels(20, lambda t: (0.5, 0.5), lambda t: (0.5, 0.5) if t < 10 else (0.0, 0.0))
+        self.assertEqual({s.source for s in out}, {"both"})
+        self.assertAlmostEqual(out[-1].x, 5.0, delta=0.1)
+        self.assertAlmostEqual(out[-1].v, 0.0, delta=0.01)
+
+    def test_blocked_wheel_is_not_an_encoder_fault(self):
+        """The left wheel really stops: the robot turns and the IMU sees it, so both encoders are right."""
+        track = Config().track_width_eff
+        core, out = self.run_wheels(6, lambda t: (0.5, 0.5), lambda t: (0.0, 0.5), yaw=lambda t: 0.5 / track * t)
+        self.assertEqual({s.source for s in out}, {"both"})
+        self.assertAlmostEqual(out[-1].distance, 1.5, delta=0.1)
+
+    def test_both_encoders_wrong_or_missing(self):
+        go = lambda t: (0.5, 0.5)                                                     # noqa: E731
+        core, out = self.run_wheels(20, go, go, lambda t, l, r: (0.0, -r) if t > 5 else (l, r))
+        self.assertEqual(out[-1].source, "none")
+        self.assertEqual(out[-1].status, "no_encoder")
+        self.assertGreater(out[-1].v_var, 10 * out[40].v_var)
+        core = WheelOdomFix(Config())
+        for i in range(101):
+            core.on_imu(0.1 * i, 0.0, q_yaw(0.0))
+            st = core.on_joints(0.1 * i, NAMES, [0.5 / R] * 4, ())                    # no positions in the message
+        self.assertEqual(st.source, "none")
+        self.assertAlmostEqual(st.x, 5.0, delta=0.06)
+
+    def test_base_restart(self):
+        """husky_base starts again: its positions jump to zero, and the odometry goes on."""
+        go = lambda t: (0.5, 0.5)                                                     # noqa: E731
+        core, out = self.run_wheels(30, go, go)
+        core.test_pos[:] = [0.0, 0.0]
+        core, out = self.run_wheels(30, go, go, core=core, t0=30.1)
+        self.assertAlmostEqual(out[-1].x, 30.05, delta=0.2)
+        self.assertEqual(out[-1].source, "both")
 
 
 class TestEncoderWindows(unittest.TestCase):

@@ -84,6 +84,10 @@ EKF live, the session logger, the live localization and the CPU with the multisp
 
 ### 1.1 Bench test of the left encoder (wheels in the air, 15-20 min)
 
+Done on 2026-12-16: the fault reproduces (results in [wheel_odom_fix.md](wheel_odom_fix.md#the-problem)). Repeat it
+after repairing the encoder: 10 min at 1.0 m/s warm the motors enough. The outings showed later that the right encoder fails too,
+from ~48 °C of motor temperature: warm the motors above 50 °C when repeating it.
+
 Robot on the stands (wheels free), nobody near the wheels, emergency stop within reach. Terminals on the robot:
 ```bash
 # T1: husky_base log at debug (node and logger names: check them with the first two commands)

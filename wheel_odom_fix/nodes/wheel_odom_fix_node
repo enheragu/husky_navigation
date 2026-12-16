@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""/joint_states wheel VELOCITIES + /imu/data (UM7) -> /odometry/wheel_fixed (nav_msgs/Odometry, odom -> base_link).
+"""/joint_states (encoders, command) + /imu/data (UM7) -> /odometry/wheel_fixed (nav_msgs/Odometry, odom -> base_link).
 
-Replaces /husky_velocity_controller/odom while the left encoder POSITION fault is active (see docs/wheel_odom_fix.md).
+Replaces /husky_velocity_controller/odom while the encoders are faulty (see docs/wheel_odom_fix.md).
 No TF by default (robot_localization owns odom -> base_link). All private parameters are the fields of
 wheel_odom_fix.core.Config (config/wheel_odom_fix.yaml) plus:
   ~odom_frame ("odom"), ~base_frame ("base_link"), ~publish_tf (false),
-  ~joint_topic ("joint_states"), ~imu_topic ("imu/data"), ~odom_topic ("odometry/wheel_fixed")
+  ~joint_topic ("joint_states"), ~imu_topic ("imu/data"), ~odom_topic ("odometry/wheel_fixed"),
+  ~status_topic ("status": husky_msgs/HuskyStatus; with the emergency stop pressed the command is ignored)
 Stale input handling: no /joint_states for joint_timeout -> nothing is published (warning); IMU older than
 imu_timeout -> heading from the wheel speed difference, yaw/yaw-rate covariances inflated (warning).
 """
@@ -19,6 +20,10 @@ from nav_msgs.msg import Odometry
 from sensor_msgs.msg import Imu, JointState
 
 from wheel_odom_fix.core import Config, WheelOdomFix
+try:
+    from husky_msgs.msg import HuskyStatus
+except ImportError:            # off the robot: no emergency stop to read
+    HuskyStatus = None
 
 BIG = 1e6  # variance of the components this odometry does not measure
 
@@ -50,6 +55,8 @@ class Node(object):
         rospy.Subscriber(rospy.get_param("~imu_topic", "imu/data"), Imu, self.on_imu, queue_size=50, tcp_nodelay=True)
         rospy.Subscriber(rospy.get_param("~joint_topic", "joint_states"), JointState, self.on_joints, queue_size=50,
                          tcp_nodelay=True)
+        if HuskyStatus is not None:
+            rospy.Subscriber(rospy.get_param("~status_topic", "status"), HuskyStatus, self.on_status, queue_size=1)
         rospy.Timer(rospy.Duration(1.0), self.watchdog)
         rospy.loginfo("wheel_odom_fix: yaw_source %s, wheel_radius %.4f, speed_scale %.3f, gyro_scale %.3f",
                       cfg.yaw_source, cfg.wheel_radius, cfg.speed_scale, cfg.gyro_scale)
@@ -61,11 +68,15 @@ class Node(object):
         with self.lock:
             self.core.on_imu(stamp_s(m.header), m.angular_velocity.z, q)
 
+    def on_status(self, m):
+        with self.lock:
+            self.core.motors_off = bool(m.e_stop)
+
     def on_joints(self, m):
         if not m.velocity:
             return
         with self.lock:
-            st = self.core.on_joints(stamp_s(m.header), m.name, m.velocity)
+            st = self.core.on_joints(stamp_s(m.header), m.name, m.velocity, m.position)
         if st is None:
             return
         self.last_joint_time = rospy.get_time()

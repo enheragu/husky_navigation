@@ -2,27 +2,30 @@
 # outing against the LiDAR trajectories (docs/wheel_odom_fix.md, tools/eval_offline.py).
 wheel_radius: 0.1651          # m (husky_control)
 speed_scale: 0.944            # wheel speed over-reads ~6 %: 0.944 vs KISS-ICP, 0.943 vs FAST-LIO (straight segments)
-yaw_source: um7               # um7 | fused | gyro  (um7 gave the lowest ATE; see the doc for fused)
-yaw_offset: 0.0               # rad added to the UM7 yaw (declination is applied downstream by navsat_transform)
-zero_initial_yaw: false       # keep the absolute (magnetic) UM7 heading, like ekf_se_odom's odom frame
-gyro_scale: 1.04              # UM7 gyro z reads ~4 % low vs LiDAR (used by twist wz and the fused/gyro sources)
-gyro_bias: 0.0                # rad/s initial; re-estimated at standstill (zupt) and by the fused filter
+yaw_source: fused             # fused: the gyro, its bias also from the UM7 yaw | gyro: without it | um7: the UM7 yaw as is
+gyro_scale: 1.0               # UM7 / LiDAR turn 1.000 in 63 turns (used by twist wz and the fused/gyro sources)
+gyro_bias: 0.0                # rad/s initial; estimated at standstill and from the slow drift against the UM7 yaw
 zupt: true
 zupt_wheel_speed: 0.02        # rad/s
-zupt_min_time: 1.0            # s
-zupt_gain: 0.2
-fused_tau: 60.0               # s (yaw_source fused)
-fused_gate: 0.6               # rad
-fused_reset_after: 30.0       # s
+zupt_min_time: 0.3            # s
+zupt_max_rate: 0.02           # rad/s: more than this off the bias is a turn, not a standstill
+bias_walk: 3.0e-5             # rad/s per sqrt(s): the gyro bias warms up
+um7_yaw_walk: 0.0068          # rad per sqrt(s) (3 deg in a minute): how the magnetic field turns the UM7 yaw
 track_width_eff: 1.2          # m: skid-steer effective track ((vr - vl) / wz), 1.20 vs KISS, 1.24 vs FAST-LIO
+trust_speed: 0.6              # m/s commanded: up to here the encoders (never failed), faster the command (within 1 %)
+low_check_m: 5.0              # m: faster, every this far each encoder is compared with the command (status only)
+low_ratio: 0.97               # encoder / command below this: status left_encoder_low / right_encoder_low
+check_window: 2.0             # s over which the two encoders are compared (up to trust_speed)
+check_tol: [0.06, 0.05, 0.35] # m: a + b * distance; + c * |turn in rad| against the IMU (skid-steer)
+trust_after_m: 20.0           # m the encoders must agree again before a rejected one is used
+speed_window: 0.5             # s: the commanded speed is corrected with the encoders' over this time
 left_joints: [front_left_wheel, rear_left_wheel]
 right_joints: [front_right_wheel, rear_right_wheel]
 max_wheel_speed: 25.0         # rad/s
 max_dt: 0.5                   # s
 imu_timeout: 0.5              # s
 joint_timeout: 0.5            # s
-um7_yaw_std: 0.12             # rad (~7 deg): UM7 yaw vs LiDAR std 6.5-7.6 deg on the day outing
-gyro_yaw_drift: 0.003         # rad/s
+um7_yaw_std: 0.12             # rad, yaw_source um7: std against LiDAR 6.5-8.6 deg
 speed_std: [0.02, 0.03]       # m/s: a + b |v|
 wz_std: 0.02                  # rad/s
 xy_std_per_m: 0.03

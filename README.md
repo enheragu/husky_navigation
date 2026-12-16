@@ -20,7 +20,7 @@ with the operator's dead-man trigger held.
 | Package | Description | On the robot |
 |---------|-------------|:---:|
 | [lidar_localization](lidar_localization/) | FAST-LIO bringup, relocalization in the prior map (the only `map -> odom`), divergence guard ([docs](docs/lidar_localization.md)) | yes |
-| [wheel_odom_fix](wheel_odom_fix/) | Wheel odometry from the wheel velocities and the UM7 yaw, robust to the left-encoder fault ([docs](docs/wheel_odom_fix.md)) | yes |
+| [wheel_odom_fix](wheel_odom_fix/) | Wheel odometry from the wheels and the UM7 gyro, robust to the encoder faults ([docs](docs/wheel_odom_fix.md)) | yes |
 | [map_session_logger](map_session_logger/) | One compact map session per run (keyframes, poses, GNSS); offline converters from bags and multispectral captures ([docs](docs/map_session_logger.md)) | yes |
 | [umh_map_builder](umh_map_builder/) | Multi-session map builder, map products (elevation, traversability, costmap, path graph, web tiles) and the route planner ([docs](docs/umh_map_builder.md), [products](docs/traversability_and_paths.md)) | planner only |
 | [nav_bringup](nav_bringup/) | Live traversability layer, move_base_flex + TEB, route manager, velocity gate ([docs](docs/nav_bringup.md)) | yes |
