@@ -41,7 +41,7 @@ REFERENCE_FORMAT = "umh_reference/1"
 ANCHOR_DEFAULTS = {
     "enable": True,
     "reference_dir": None,          # default <map_root>/cache/reference
-    "base_height_m": 0.074,         # base_link above the mapped ground (ARCHITECTURE: 0.074 m measured)
+    "base_height_m": 0.132,         # base_link above the ground (URDF base_footprint)
     "sample_step_m": 0.5,           # trajectory sampling for the orthophoto score
     "open_sky_radius_m": 1.1,       # no map structure higher than open_sky_height_m above the ground within this radius
     "open_sky_height_m": 2.5,
@@ -114,21 +114,27 @@ class Reference(object):
     def ortho(self):
         """(gray float32 (H, W), e0 = west edge, n1 = north edge, pixel_m) of the tile mosaic."""
         if self._ortho is None:
-            from PIL import Image
-            o = self.meta["ortho"]
-            px = float(o["pixel_m"])
-            imgs = [(t, np.asarray(Image.open(os.path.join(self.dir, t["file"])).convert("L"), np.float32))
-                    for t in o["tiles"]]
-            e0 = min(float(t["e_min"]) for t, _ in imgs)
-            n1 = max(float(t["n_max"]) for t, _ in imgs)
-            W = max(int(round((float(t["e_min"]) - e0) / px)) + a.shape[1] for t, a in imgs)
-            H = max(int(round((n1 - float(t["n_max"])) / px)) + a.shape[0] for t, a in imgs)
-            g = np.full((H, W), np.nan, np.float32)
-            for t, a in imgs:
-                r0, c0 = int(round((n1 - float(t["n_max"])) / px)), int(round((float(t["e_min"]) - e0) / px))
-                g[r0:r0 + a.shape[0], c0:c0 + a.shape[1]] = a
-            self._ortho = (g, e0, n1, px)
+            self._ortho = self._mosaic("L", np.float32, np.nan)
         return self._ortho
+
+    def ortho_rgb(self):
+        """(RGB uint8 (H, W, 3), e0, n1, pixel_m) of the tile mosaic, black outside the tiles (not kept in memory)."""
+        return self._mosaic("RGB", np.uint8, 0)
+
+    def _mosaic(self, mode, dtype, fill):
+        from PIL import Image
+        o = self.meta["ortho"]
+        px = float(o["pixel_m"])
+        imgs = [(t, np.asarray(Image.open(os.path.join(self.dir, t["file"])).convert(mode), dtype)) for t in o["tiles"]]
+        e0 = min(float(t["e_min"]) for t, _ in imgs)
+        n1 = max(float(t["n_max"]) for t, _ in imgs)
+        W = max(int(round((float(t["e_min"]) - e0) / px)) + a.shape[1] for t, a in imgs)
+        H = max(int(round((n1 - float(t["n_max"])) / px)) + a.shape[0] for t, a in imgs)
+        g = np.full((H, W) + imgs[0][1].shape[2:], fill, dtype)
+        for t, a in imgs:
+            r0, c0 = int(round((n1 - float(t["n_max"])) / px)), int(round((float(t["e_min"]) - e0) / px))
+            g[r0:r0 + a.shape[0], c0:c0 + a.shape[1]] = a
+        return g, e0, n1, px
 
     def path_contrast(self):
         """Local-contrast brightness (0.4 m smoothing vs 6 m surroundings, in surrounding sd, clipped to +-3) of the

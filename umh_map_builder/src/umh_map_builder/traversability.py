@@ -8,6 +8,7 @@ Costs follow the map_server / costmap_2d static-layer convention used for the ex
 0..99 traversable cost, 100 lethal, 255 unknown (read with `mode: raw`, `trinary_costmap: false`)."""
 import numpy as np
 from scipy import ndimage
+from scipy.spatial import cKDTree
 
 from .elevation import GROUND_HINT, GROUND_OBSERVED, merged
 
@@ -275,6 +276,13 @@ def smooth_mean(a, valid, size):
         return np.where(den > 1e-9, num / np.maximum(den, 1e-12), np.nan)
 
 
+def no_surface_test(cover, p):
+    """Cells inside buildings (cover class above surface_close_unpaved_max_cover), where close-range reflectivity and
+    texture do not tell ground that is not for driving: joints, grates, mats and people exceed the limits and there is
+    no lawn or soil."""
+    return np.asarray(cover) > int(p.get("surface_close_unpaved_max_cover", 2))
+
+
 def close_rule(elev, p, cover=None):
     """Close-range absolute tests (surface v2). Returns (has, unpaved, paved_ok, band) bool masks or None when the
     rule is disabled / the layers are missing. cover (optional uint8, covered.py classes): cells whose class is above
@@ -296,7 +304,7 @@ def close_rule(elev, p, cover=None):
             cnt = ndimage.correlate(unpaved.astype(np.int16), np.ones((3, 3), np.int16), mode="constant")
             unpaved = unpaved & (cnt >= k)
         if cover is not None:
-            indoor = unpaved & (np.asarray(cover) > int(p.get("surface_close_unpaved_max_cover", 2)))
+            indoor = unpaved & no_surface_test(cover, p)
             has &= ~indoor
             unpaved &= ~indoor
         paved_ok = has & ~(rough | veg) & (rc <= p["surface_close_refl_paved"])
@@ -540,3 +548,22 @@ def sweep_footprint(poses, grid, length, width, margin=0.0, values=None):
         return out
     with np.errstate(invalid="ignore", divide="ignore"):
         return out, np.where(vc > 0, vs / np.maximum(vc, 1), np.nan)
+
+
+def swept_hits(P, grid, mask, halfwidth):
+    """Cells of mask under the robot body moving along the polyline P (K, >=2): centre within halfwidth of it. Returns
+    (cells (N, 2) row / col, their distance to the polyline)."""
+    P = np.asarray(P, float)[:, :2]
+    seg = np.hypot(*np.diff(P, axis=0).T)
+    n = np.maximum(1, np.ceil(seg / (grid.res / 2)).astype(int))
+    S = np.concatenate([P[k] + (np.arange(n[k])[:, None] / n[k]) * (P[k + 1] - P[k]) for k in range(len(P) - 1)]
+                       + [P[-1:]])
+    r = int(np.ceil(halfwidth / grid.res)) + 1
+    i, j, _ = grid.index(S)
+    oi, oj = np.mgrid[-r:r + 1, -r:r + 1]
+    I, J = (i[:, None] + oi.ravel()[None]).ravel(), (j[:, None] + oj.ravel()[None]).ravel()
+    ok = (I >= 0) & (I < grid.nx) & (J >= 0) & (J < grid.ny)
+    cells = np.unique(np.c_[J[ok], I[ok]], axis=0)
+    cells = cells[mask[cells[:, 0], cells[:, 1]]]
+    d, _ = cKDTree(S).query(np.c_[grid.x0 + (cells[:, 1] + 0.5) * grid.res, grid.y0 + (cells[:, 0] + 0.5) * grid.res])
+    return cells[d <= halfwidth], d[d <= halfwidth]

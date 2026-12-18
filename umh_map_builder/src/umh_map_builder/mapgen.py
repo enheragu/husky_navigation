@@ -23,7 +23,7 @@ MAP_DEFAULTS = {
     "min_free": 3,
     "dynamic_enable": True,
     "confirm_days": 2, "confirm_min_hit": 3,     # 0: one session that saw through a voxel always removes it
-    "sensor_height_m": 0.96,     # LiDAR above the ground (URDF: os_sensor 0.825 m above base_link, base_link 0.132 m)
+    "sensor_height_m": 0.902,    # LiDAR above the ground (URDF: os_sensor 0.77 m above base_link, base_link 0.132 m)
     # fine tiles (sessions recorded with fine voxels in fine-map zones): voxel (None: the sessions' own) and the max
     # range of the fine points used; written to tiles_fine/ next to the 0.2 m tiles
     "fine_voxel_m": None, "fine_max_range_m": 12.0,

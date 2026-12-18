@@ -209,7 +209,7 @@ class ReferenceTest(unittest.TestCase):
             return np.clip(v + rng.normal(0, 25, Eg.shape), 0, 255)
         ref, mu = write_reference(self.tmp, enu, ortho=ortho, dtm_h=92.0, N=50.0)
 
-        def traj(L, z=0.074):
+        def traj(L, z=0.132):
             T = np.tile(np.eye(4), (len(L), 1, 1))
             T[:, :2, 3] = L
             T[:, 2, 3] = 92.0 + 50.0 - ORIGIN[2] + z      # ground on the DTM: dz ~ 0
@@ -269,7 +269,7 @@ class ReferenceTest(unittest.TestCase):
 
         def traj(y):
             T = np.tile(np.eye(4), (400, 1, 1))
-            T[:, 0, 3], T[:, 1, 3], T[:, 2, 3] = np.linspace(-110, 110, 400), y, gz + 0.074
+            T[:, 0, 3], T[:, 1, 3], T[:, 2, 3] = np.linspace(-110, 110, 400), y, gz + 0.132
             return T
         prm, quiet = {"bootstrap": 6, "facade_radius_m": 10.0}, lambda *a: None
         trajs = [("north", traj(4.0)), ("south", traj(-6.0))]

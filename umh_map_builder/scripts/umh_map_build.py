@@ -10,6 +10,7 @@
                    <version>/products/: elevation + traversability tiles, global costmap, path graph (see
                    docs/traversability_and_paths.md); --config products.yaml (overrides, see config/products.yaml);
                    --graph-only rebuilds only the path graph from the existing product tiles (and the web map);
+                   --navgrid-only rebuilds only the navigation grid from them (and the web map);
                    --web-only rebuilds only products/web (GUI map tiles, small graph + OSM GeoJSON, webmap.py)
 Options: --config builder.yaml (overrides of the defaults, see config/builder.yaml),
          --compare <session name>=<label>:<tum|odom_bag>:<path>[:<time offset s>]  extra trajectories for the report,
@@ -37,13 +38,13 @@ def load_compare(specs):
     if not specs:
         return out
     from map_session_logger.offline import TrajectorySource
-    from map_session_logger.sensor import tq_matrix
+    from map_session_logger.extrinsics import T_IMU_SENSOR
     for spec in specs:
         name, rest = spec.split("=", 1)
         parts = rest.split(":")
         label, kind, path = parts[0], parts[1], parts[2]
         off = float(parts[3]) if len(parts) > 3 else 0.0
-        T_body = tq_matrix([-0.006253, 0.011775, -0.007645, 0, 0, 0, 1]) if kind == "odom_bag" else None
+        T_body = T_IMU_SENSOR if kind == "odom_bag" else None
         src = TrajectorySource(label, kind, path, off, T_body_scan=T_body)
         out.setdefault(name, []).append((label, src.traj.stamps, src.traj.T))
     return out
@@ -62,6 +63,8 @@ def main():
     ap.add_argument("--products", action="store_true", help="build / add: also build the products of the new version")
     ap.add_argument("--products-config")
     ap.add_argument("--graph-only", action="store_true", help="products: only rebuild the path graph from existing tiles")
+    ap.add_argument("--navgrid-only", action="store_true", help="products: only rebuild the navigation grid from existing "
+                    "tiles")
     ap.add_argument("--web-only", action="store_true", help="products: only rebuild products/web (GUI map)")
     ap.add_argument("--out", help="anchor: write the estimate (JSON) to this file")
     ap.add_argument("--reuse-loops", metavar="VNNNN", help="build: re-use the verified loops of this version among "
@@ -81,6 +84,8 @@ def main():
         if a.web_only:
             from umh_map_builder import webmap
             webmap.build_web(os.path.join(a.map_root, v), (params or {}).get("web"), log=lambda m: print(m, flush=True))
+        elif a.navgrid_only:
+            products.rebuild_navgrid(os.path.join(a.map_root, v), params, log=lambda m: print(m, flush=True))
         elif a.graph_only:
             products.rebuild_graph(os.path.join(a.map_root, v), params, log=lambda m: print(m, flush=True))
         else:

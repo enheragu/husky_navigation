@@ -11,6 +11,7 @@ import tempfile
 import unittest
 
 import numpy as np
+from scipy.spatial import cKDTree
 from scipy import ndimage
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -263,10 +264,41 @@ class GeometryTest(unittest.TestCase):
         self.assertLess(to_bin(G, obj)[:, 0].min(), 0.2)
         self.assertTrue(any("1 without room" in m for m in log))
 
+    def test_junction_on_an_object(self):
+        """Driven edges a and b and a not driven edge c meet on a post inside a filled hole, and the pixel chain of b jumps
+        over a second post. The track passes 1.6 m south: the junction moves to that side although c, walled in, cannot
+        follow it, and a and b keep the robot clear of both posts."""
+        res = 0.2
+        y, x = (np.mgrid[0:100, 0:150] + 0.5) * res
+        g = E.GridSpec(0.0, 0.0, res, 150, 100)
+        W = ~((np.abs(np.abs(x - 10.1) - 0.5) < 0.15) & (y > 10.6))         # c runs between two walls 0.7 m apart
+        posts = [(10.1, 10.1), (20.1, 10.1)]
+        cls = np.where(np.min([np.hypot(x - a, y - b) for a, b in posts], 0) < 0.25, T.LETHAL, T.FREE)
+        driven = (np.abs(y - 8.5) < 0.35)
+        track = np.abs(y - 8.5) < 0.25
+
+        def line(j0, i0, j1, i1):
+            n = max(abs(j1 - j0), abs(i1 - i0))
+            return np.round(np.c_[np.linspace(j0, j1, n + 1), np.linspace(i0, i1, n + 1)]).astype(int)
+        b = line(50, 51, 50, 140)
+        b = b[(b[:, 1] < 95) | (b[:, 1] > 105)]
+        G = PG.Graph([np.array([q]) for q in ((50, 5), (50, 50), (50, 140), (90, 50))],
+                     [(0, 1, line(50, 5, 50, 49)), (1, 2, b), (1, 3, line(51, 50, 90, 50))])
+        for k, e in G.edges.items():
+            e["driven"] = k < 2
+        D = ndimage.distance_transform_edt(W) * res
+        self.assertEqual(PG.detour_objects(G, W, D, cls, driven, track, PG.merged({}), res), (2, 1))
+        node = PG._pix_xy(G.nodes[1]["pix"], g)[0]
+        self.assertLess(node[1], 9.2)
+        self.assertLess(np.hypot(*(node - posts[0])), 2.05)
+        for k in (0, 1):
+            P, _ = PG._centreline(G, G.edges[k], g, PG.merged({}))
+            self.assertEqual(len(T.swept_hits(P, g, cls == T.LETHAL, 0.335)[0]), 0, k)
+
     def test_link_crossed_off_centreline_is_driven(self):
         """Driven edges a and b joined by a 6 m link L with a bench 0.6 m beside it (driven radius 1.2 m) that the track
-        passes 3 m off: L is driven; with a wall between the track and L, if L is narrower than min_width_m, or for
-        the link M between a and another driven edge c that no track runs along, not."""
+        passes 3 m off: L is driven; with a wall between the track and L, if L is narrower than min_width_m, with a post
+        on L under the robot body, or for the link M between a and another driven edge c that no track runs along, not."""
         res = 0.2
         g = E.GridSpec(0.0, 0.0, res, 200, 100)
         y, x = (np.mgrid[0:100, 0:200] + 0.5) * res
@@ -275,7 +307,7 @@ class GeometryTest(unittest.TestCase):
             n = int(round(max(abs(x1 - x0), abs(y1 - y0)) / res))
             return np.round(np.c_[np.linspace(y0, y1, n + 1), np.linspace(x0, x1, n + 1)] / res - 0.5).astype(int)
 
-        def run(wall, width=1.0):
+        def run(wall, width=1.0, post=None):
             W = (x > 0.4) & (x < 39.6) & (y > 0.4) & (y < 19.6)
             W &= ~((x > 15) & (x < 19) & (y > 10.6) & (y < 11.4))          # bench beside L
             W &= ~((x < 13) & (y > 13.4) & (y < 13.8))                     # wall between a and c
@@ -292,7 +324,10 @@ class GeometryTest(unittest.TestCase):
             poses = {"s1": np.c_[px, 10.0 - off, np.zeros_like(px)],
                      "s2": np.c_[px[px >= 14.0], np.full((px >= 14.0).sum(), 17.0), np.zeros((px >= 14.0).sum())]}
             D = ndimage.distance_transform_edt(W) * res
-            n = PG.bridge_crossed(G, g, W, D, poses, PG.merged({}))
+            obstacles = ~W
+            if post is not None:                                           # (in a filled hole: W does not show it)
+                obstacles |= np.hypot(x - 17.0, y - post) < 0.15
+            n = PG.bridge_crossed(G, g, W, D, obstacles, poses, PG.merged({}))
             return G, n
 
         G, n = run(wall=False)
@@ -305,6 +340,9 @@ class GeometryTest(unittest.TestCase):
         self.assertEqual(n, 0)
         G, n = run(wall=False, width=0.5)
         self.assertFalse(G.edges[1]["driven"])
+        for post, driven in ((10.1, False), (9.9, False), (9.1, True)):    # L at y = 10.1, the body 0.67 m wide
+            G, n = run(wall=False, post=post)
+            self.assertEqual(G.edges[1]["driven"], driven, post)
 
     def test_plaza_link_crossed_is_driven(self):
         """A 10 m wide plaza: driven edges at both ends joined through its middle by a link L of 15 m that the track,
@@ -328,7 +366,7 @@ class GeometryTest(unittest.TestCase):
             px = np.arange(1.0, 79.0, 0.1)
             off = 3.0 * np.clip(np.minimum(px - (xa - 2.0), (xb + 2.0) - px) / 2.0, 0.0, 1.0)
             poses = {"s1": np.c_[px, 6.0 - off, np.zeros_like(px)]}
-            PG.bridge_crossed(G, g, W, D, poses, PG.merged({}))
+            PG.bridge_crossed(G, g, W, D, ~W, poses, PG.merged({}))
             self.assertEqual(G.edges[1]["driven"], driven, length)
 
     def test_thin_and_graph(self):

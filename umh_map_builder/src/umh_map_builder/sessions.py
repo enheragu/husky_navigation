@@ -239,7 +239,7 @@ class SessionData(object):
         u[bad] = np.nan
         return u
 
-    def antenna_height_m(self, base_height_m=0.074):
+    def antenna_height_m(self, base_height_m=0.132):
         """GNSS antenna height above the ground: antenna in base_link + base_link above the ground."""
         a = transform(self.s.T_base_scan(), self.lever[None])[0]
         return float(a[2] + base_height_m)

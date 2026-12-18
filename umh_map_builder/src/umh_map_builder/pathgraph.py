@@ -459,7 +459,8 @@ def build_graph(grid, L, driven_masks, session_poses, params=None, log=print):
         n, left = detour_objects(g, W, D, L["cls"], driven_any, track, p, res)
         log("  path graph: %d edges led around lethal cells in filled holes, %d without room somewhere" % (n, left))
         attrs_all(g, grid, L, D, dist_s, driven_any, p)
-    n = bridge_crossed(g, grid, W, D, session_poses, p)
+    obstacles = (L["cls"] == T.LETHAL) & ((L["reasons"] & T.R_GEOMETRIC) > 0) & ~driven_any
+    n = bridge_crossed(g, grid, W, D, obstacles, session_poses, p)
     log("  path graph: %d edges of short links the robot drove across off their centreline marked driven" % n)
     # keep the components that contain a driven edge
     comp = g.components()
@@ -498,12 +499,24 @@ def _cheapest(cost, a, b):
     return np.argwhere(ok)[out[::-1]]
 
 
+def _filled(pix):
+    """Pixel chain with the cells of the straight line where it jumps (the pixels of a merged node are not in it), and the
+    mask of the given pixels."""
+    n = np.maximum(np.abs(np.diff(pix, axis=0)).max(1), 1)
+    given = np.zeros(n.sum() + 1, bool)
+    given[np.r_[0, np.cumsum(n)]] = True
+    return np.concatenate([np.round(np.linspace(a, b, k, endpoint=False)).astype(int) for a, b, k in zip(pix[:-1], pix[1:], n)]
+                          + [pix[-1:]]), given
+
+
 def detour_objects(g, W, D, cls, driven_any, track, p, res):
     """Filling small holes keeps a bin or a tree from splitting a centreline, but leaves the centreline on top of it. The
     stretches where the robot does not fit (half width + margin to non-walkable cells and to the lethal cells of filled
-    holes; the driven tracks always fit) are replaced by the cheapest way around (clearance up to detour_clear_m, driven
-    cells preferred, at most detour_extra_m longer); nodes there move to the nearest free cell. The graph keeps its nodes
-    and edges, and the edges the sessions that drove them. Returns (edges changed, edges that keep a stretch over an
+    holes; the driven tracks always fit), also where the pixel chain jumps (junctions, merged nodes), are replaced by the
+    cheapest way around (clearance up to detour_clear_m, driven cells preferred, at most detour_extra_m longer). A
+    junction there moves to a free cell within detour_pad_m / 2 from which its driven edges can follow: the nearest driven
+    one, the nearest one or the first one on those edges, with detour_clear_m around it if possible. The graph keeps its
+    nodes and edges, and the edges the sessions that drove them. Returns (edges changed, edges that keep a stretch over an
     obstacle: no room around)."""
     Dt = ndimage.distance_transform_edt(W & ~((cls == T.LETHAL) & ~driven_any)) * res
     free = W & ((Dt >= p["robot_width_m"] / 2.0 + p["center_margin_m"]) | track)
@@ -520,24 +533,25 @@ def detour_objects(g, W, D, cls, driven_any, track, p, res):
     cost[driven_any & room] *= 0.6
     pad = int(round(p["detour_pad_m"] / res))
     lead = int(round(1.0 / res))
-    near = ndimage.distance_transform_edt(~room, return_distances=False, return_indices=True)
 
     def way_around(a, z, pix):
-        box = np.r_[pix, [a], [z]]
-        lo, hi = np.maximum(box.min(0) - pad, 0), np.minimum(box.max(0) + pad + 1, W.shape)
+        old = np.r_[[a], pix, [z]]
+        lo, hi = np.maximum(old.min(0) - pad, 0), np.minimum(old.max(0) + pad + 1, W.shape)
         w = _cheapest(cost[lo[0]:hi[0], lo[1]:hi[1]], a - lo, z - lo)
-        return None if w is None or _path_len(w, res) > _path_len(pix, res) + p["detour_extra_m"] else w + lo
+        return None if w is None or _path_len(w, res) > _path_len(old, res) + p["detour_extra_m"] else w + lo
 
     def led_around(e, moved):
         """(new pixels, replaced mask, ends without room, stretches without room) of an edge, or None: nothing blocked."""
-        pix, n = e["pix"], len(e["pix"])
+        pix, own = _filled(np.r_[[centre[e["u"]]], e["pix"], [centre[e["v"]]]])
+        own[0] = own[-1] = False
+        n = len(pix)
         b = blocked[pix[:, 0], pix[:, 1]].copy()
         b[0] |= e["u"] in moved
         b[-1] |= e["v"] in moved
         if not b.any():
             return None
         lab, m = ndimage.label(ndimage.binary_dilation(b, iterations=lead))
-        out, new, at, ends, fails = [], [], 0, set(), 0
+        out, new, use, at, ends, fails = [], [], [], 0, set(), 0
         for k in range(1, m + 1):
             q = np.flatnonzero(lab == k)
             i0, i1 = max(q[0], at), q[-1]
@@ -547,35 +561,48 @@ def detour_objects(g, W, D, cls, driven_any, track, p, res):
             a = moved.get(e["u"], centre[e["u"]]) if i0 == 0 else pix[i0]
             z = moved.get(e["v"], centre[e["v"]]) if i1 == n - 1 else pix[i1]
             w = way_around(a, z, pix[i0:i1 + 1])
-            if w is None:
+            found = w is not None
+            if not found:
                 fails += 1
                 ends |= ({e["u"]} if i0 == 0 else set()) | ({e["v"]} if i1 == n - 1 else set())
-                w, r = pix[i0:i1 + 1], False
-            else:
-                r = True
+                w = pix[i0:i1 + 1]
             out += [pix[at:i0], w]
-            new += [np.zeros(i0 - at, bool), np.full(len(w), r)]
+            new += [np.zeros(i0 - at, bool), np.full(len(w), found)]
+            use += [own[at:i0], np.ones(len(w), bool) if found else own[i0:i1 + 1]]
             at = i1 + 1
-        out, new = np.concatenate(out + [pix[at:]]), np.concatenate(new + [np.zeros(n - at, bool)])
+        use = np.concatenate(use + [own[at:]])
+        out, new = np.concatenate(out + [pix[at:]])[use], np.concatenate(new + [np.zeros(n - at, bool)])[use]
         keep = np.r_[True, np.any(np.diff(out, axis=0) != 0, axis=1)]
         return out[keep], new[keep], ends, fails
 
-    moved = {}
-    for n, c in centre.items():
-        t = near[:, c[0], c[1]]
-        if not free[c[0], c[1]] and np.hypot(*(t - c)) * res <= p["detour_pad_m"] / 2.0:
-            moved[n] = t
-    while True:         # a node moves only if all its edges can follow it
+    # junctions without room: the free cells they can move to, the first one last
+    options = {n: [] for n, c in centre.items() if not free[c[0], c[1]]}
+    ends = {n: [e["pix"] if e["u"] == n else e["pix"][::-1] for e in g.edges.values() if e["driven"] and n in (e["u"], e["v"])]
+            for n in options}
+    for q in (room, room & (Dt >= p["detour_clear_m"])):
+        near = [ndimage.distance_transform_edt(~m, return_distances=False, return_indices=True) for m in (q & driven_any, q)]
+        for n, t in options.items():
+            c = centre[n]
+            on = np.concatenate([x[q[x[:, 0], x[:, 1]]][:1] for x in ends[n]] + [np.zeros((0, 2), int)])
+            z = np.r_[[m[:, c[0], c[1]] for m in near], on[np.argsort(np.hypot(*(on - c).T))]]
+            t += list(z[np.hypot(*(z - c).T) * res <= p["detour_pad_m"] / 2.0][::-1])
+    moved = {n: t.pop() for n, t in options.items() if t}
+    while True:         # a junction moves only where all its driven edges can follow it
         res_e = {k: led_around(e, moved) for k, e in g.edges.items()}
         stay = set()
         for k, r in res_e.items():
-            if r is not None:
-                stay |= r[2] if len(r[0]) >= 2 else {g.edges[k]["u"], g.edges[k]["v"]}
+            if r is not None and len(r[0]) < 2:
+                stay |= {g.edges[k]["u"], g.edges[k]["v"]}
+            elif r is not None and g.edges[k]["driven"]:
+                stay |= r[2]
         stay &= set(moved)
         if not stay:
             break
         for n in stay:
-            del moved[n]
+            if options[n]:
+                moved[n] = options[n].pop()
+            else:
+                del moved[n]
     changed = left = 0
     for k, r in res_e.items():
         if r is None:
@@ -646,18 +673,17 @@ def split_by_coverage(g, D, dist_s, p, res):
     return changed
 
 
-def bridge_crossed(g, grid, W, D, session_poses, p):
+def bridge_crossed(g, grid, W, D, obstacles, session_poses, p):
     """In a wide area the centreline of the free space can run metres from the robot's track, so a short link between
     two driven edges stays below driven_fraction although the robot drove across it, and cuts the driven network. A
-    chain of not-driven edges at least min_width_m wide (p10; through nodes without a driven edge) of at most
-    bridge_max_m between two nodes with a driven edge becomes driven if a stretch of one session's track (consecutive
+    chain of not-driven edges at least min_width_m wide (p10; through nodes without a driven edge), none of them with
+    `obstacles` (bool grid) under the robot body along its centreline (no room around them: see detour_objects), of at
+    most bridge_max_m between two nodes with a driven edge becomes driven if a stretch of one session's track (consecutive
     poses) stays within bridge_offset_m of the chain with only walkable cells on the straight line to it (the same open
     area), passes within the driven radius max(cover_min_m, half width) of a driven edge at each end, and comes within
     bridge_offset_m of every chain cell. Returns the number of edges marked."""
     res, cap = grid.res, float(p["bridge_offset_m"])
-
-    def xy(pix):
-        return np.c_[grid.x0 + (pix[:, 1] + 0.5) * res, grid.y0 + (pix[:, 0] + 0.5) * res]
+    half = float(p["robot_width_m"]) / 2.0
     at = {}                                           # node -> its driven edges
     for e in g.edges.values():
         if e["driven"]:
@@ -665,7 +691,8 @@ def bridge_crossed(g, grid, W, D, session_poses, p):
                 at.setdefault(n, []).append(e)
     adj, length = {}, {}
     for k, e in g.edges.items():
-        if not e["driven"] and e["u"] != e["v"] and e["width_p10_m"] >= p["min_width_m"]:
+        if not e["driven"] and e["u"] != e["v"] and e["width_p10_m"] >= p["min_width_m"] and \
+                not len(T.swept_hits(_centreline(g, e, grid, p)[0], grid, obstacles, half)[0]):
             adj.setdefault(e["u"], []).append(k)
             adj.setdefault(e["v"], []).append(k)
             length[k] = _path_len(e["pix"], res)
@@ -688,7 +715,7 @@ def bridge_crossed(g, grid, W, D, session_poses, p):
     def touches(R, n):          # does the stretch R pass within the driven radius of a driven edge at node n?
         if n not in ends:
             q = np.concatenate([e["pix"] for e in at[n]])
-            ends[n] = (cKDTree(xy(q)), np.maximum(p["cover_min_m"], D[q[:, 0], q[:, 1]]))
+            ends[n] = (cKDTree(_pix_xy(q, grid)), np.maximum(p["cover_min_m"], D[q[:, 0], q[:, 1]]))
         tree, rad = ends[n]
         d, i = tree.query(R)
         return bool(np.any(d <= rad[i]))
@@ -696,7 +723,7 @@ def bridge_crossed(g, grid, W, D, session_poses, p):
     t = np.linspace(0.0, 1.0, 2 * int(math.ceil(cap / res)) + 1)
     marked = set()
     for a, path, b in chains.values():
-        C = xy(np.concatenate([g.edges[k]["pix"] for k in path]))
+        C = _pix_xy(np.concatenate([g.edges[k]["pix"] for k in path]), grid)
         tc = cKDTree(C)
         lo, hi = C.min(0) - cap, C.max(0) + cap
         who = set()
@@ -780,6 +807,30 @@ def _off_object(xs, xy, blocked, grid, reach=3):
     return w * xy + (1.0 - w) * xs
 
 
+def _pix_xy(pix, grid):
+    """Map positions (N, 2) of the pixels (row, col)."""
+    return np.c_[grid.x0 + (pix[:, 1] + 0.5) * grid.res, grid.y0 + (pix[:, 0] + 0.5) * grid.res]
+
+
+def _centreline(g, e, grid, p):
+    """Exported centreline of an edge: the pixel chain with its ends at the node positions (junction centroids), the
+    staircase smoothed and simplified. Returns (points (K, 2), indices of the K pixels they come from)."""
+    xy = _pix_xy(e["pix"], grid)
+    xy[0], xy[-1] = (_pix_xy(g.nodes[e[n]]["pix"].mean(0)[None], grid)[0] for n in ("u", "v"))
+    if len(xy) > 4:
+        k = int(p["smooth_cells"])
+        xs = xy.copy()
+        for c in range(2):
+            pad = np.r_[np.full(k, xy[0, c]), xy[:, c], np.full(k, xy[-1, c])]
+            xs[:, c] = np.convolve(pad, np.ones(2 * k + 1) / (2 * k + 1), mode="valid")
+        xs[0], xs[-1] = xy[0], xy[-1]
+        if "half" in e:     # detour: the smoothing must not cut its corners over the object
+            xs = _off_object(xs, xy, g.blocked, grid)
+        xy = xs
+    keep = douglas_peucker(xy, p["simplify_m"])
+    return xy[keep], keep
+
+
 def _max_grade(pix, z, res, base_m=1.0):
     ok = np.isfinite(z)
     if ok.sum() < 3:
@@ -809,29 +860,14 @@ def finalize(g, grid, L, p):
     edges = []
     for k in sorted(g.edges):
         e = g.edges[k]
-        pix = e["pix"]
-        xy = np.c_[grid.x0 + (pix[:, 1] + 0.5) * res, grid.y0 + (pix[:, 0] + 0.5) * res]
-        # snap the ends to the node positions (junction centroids)
         u, v = ids[e["u"]], ids[e["v"]]
-        xy[0] = [nodes[u]["x"], nodes[u]["y"]]
-        xy[-1] = [nodes[v]["x"], nodes[v]["y"]]
+        xy, keep = _centreline(g, e, grid, p)
         z = e["z"]
-        if len(xy) > 4:     # smooth the pixel staircase (ends fixed), then simplify
-            k = int(p["smooth_cells"])
-            xs = xy.copy()
-            for c in range(2):
-                pad = np.r_[np.full(k, xy[0, c]), xy[:, c], np.full(k, xy[-1, c])]
-                xs[:, c] = np.convolve(pad, np.ones(2 * k + 1) / (2 * k + 1), mode="valid")
-            xs[0], xs[-1] = xy[0], xy[-1]
-            if "half" in e:     # detour: the smoothing must not cut its corners over the object
-                xs = _off_object(xs, xy, g.blocked, grid)
-            xy = xs
-        keep = douglas_peucker(xy, p["simplify_m"])
         zk = z[keep]
         if not np.isfinite(zk).all() and np.isfinite(z).any():
             zk = np.interp(keep, np.flatnonzero(np.isfinite(z)), z[np.isfinite(z)])
         surf = "paved" if e["paved_frac"] >= 0.8 else ("mixed" if e["paved_frac"] >= 0.3 else "uncertain")
-        edges.append({"id": len(edges), "u": u, "v": v, "points": np.c_[xy[keep], zk],
+        edges.append({"id": len(edges), "u": u, "v": v, "points": np.c_[xy, zk],
                       "length_m": e["length_m"], "width_min_m": e["width_min_m"], "width_p10_m": e["width_p10_m"],
                       "width_median_m": e["width_median_m"], "clearance_min_m": e["clearance_min_m"],
                       "slope_p95_deg": e["slope_p95_deg"], "grade_max_pct": e["grade_max_pct"], "surface": surf,

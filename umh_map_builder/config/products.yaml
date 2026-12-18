@@ -65,6 +65,19 @@ graph:
   cover_min_m: 1.2
   driven_fraction: 0.6
   indoor_overhang_m: 4.5
+navgrid:                    # confidence per cell, what the global planner uses (navgrid.NAVGRID_DEFAULTS has the rest)
+  enable: true
+  known_min: 60             # confidence from which a cell needs no permission
+  use_min: 36               # below it the robot never goes
+  seen_level: 0.55          # confidence of a path seen and never driven, at most (x 100); below known_min
+  near_m: 5.0               # the confidence falls to seen_level beside the driven ground over this distance...
+  change_cost: 20.0         # ...many times faster across a change of reflectivity, texture or height
+  restart_gap_s: 30.0       # a session that starts this soon and this near the end of the previous one is the same drive
+  restart_gap_m: 6.0
+  photo: true               # evidence from the orthophoto (<map_root>/cache/reference) and the OSM cache, if they exist
+  osm: true
+  perimeter_limit: true     # with <map_root>/cache/reference/perimeter.geojson: never outside the campus, also where it drove
+  perimeter_margin_m: 1.5   # the route manager counts on >= 1.5
 costmap:
   enable: true
 renders: true

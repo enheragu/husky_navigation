@@ -41,13 +41,13 @@ DEFAULTS = {
               # from the reference DTM (alt - DTM - geoid N - antenna height) or 0 +- sigma_u without it
               "gnss_bias": True, "gnss_bias_sigma_h_std_m": 2.5, "gnss_bias_sigma_h_rtk_m": 5.0,
               "gnss_bias_sigma_u_m": 5.0,
-              # RTK sigma floors: the reported 1-2 cm is not used as is. On the 2024 runs the RTK agrees with the
-              # loop-consistent trajectories only to ~0.15 m median / 0.3 m p95 (time stamps, lever arm): floors
-              # below ~1 m strain the loops and smear the map (floor test on the campus map: 0.01 m -> 42 % of the
-              # driven cells blocked, 0.5 m -> 8 %, 1 m -> 2.2 %; horizontal 0.3 m with vertical 1 m -> 2.8 %).
-              # Lower them only for runs whose debiased RTK
-              # residuals are at the cm level (report: gnss_residual_bias_removed).
-              "gnss_rtk_status_min": 2, "gnss_rtk_max_sigma_m": 0.05, "gnss_rtk_sigma_floor_m": 1.0,
+              # RTK sigma floors: the reported 1-2 cm is not used as is. Horizontal 0.1 m: the robot's network RTK
+              # (VRS) agrees with the LiDAR odometry to 2.5-3 cm rms in 30-60 s windows. Runs with worse time stamps or
+              # lever arm need 1 m: the RTK of the 2024 lab bags agrees with the loop-consistent trajectories only to
+              # ~0.15 m median / 0.3 m p95 and a small floor strains the loops and smears their map (driven cells
+              # blocked: 0.01 m -> 42 %, 0.5 m -> 8 %, 1 m -> 2.2 %; horizontal 0.1 m with vertical 1 m -> 4.3 %).
+              # Report: gnss_residual_bias_removed.
+              "gnss_rtk_status_min": 2, "gnss_rtk_max_sigma_m": 0.05, "gnss_rtk_sigma_floor_m": 0.10,
               "gnss_rtk_sigma_floor_up_m": 1.0,
               "gnss_rtk_hop_m": 0.3, "gnss_rtk_hop_rel": 0.01, "gnss_rtk_gap_s": 120.0},
     "loops": dict(L.LOOP_DEFAULTS),

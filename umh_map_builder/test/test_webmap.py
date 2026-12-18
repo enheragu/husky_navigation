@@ -90,6 +90,19 @@ class TestWebMap(unittest.TestCase):
         finally:
             shutil.rmtree(tmp)
 
+    def test_shrink_of_a_scale_keeps_the_area(self):
+        a = np.zeros((300, 300), np.uint8)
+        a[:, 100:110] = 100                                       # a 2 m path
+        a[:, 200:240] = 80                                        # a wider one ...
+        a[:, 218:224] = 0                                         # ... with 1.2 m in the middle where it cannot go
+        for k in (2, 5, 9):
+            m = W.shrink(a, k, mean=True)
+            self.assertAlmostEqual((m > 0).mean() / (a > 0).mean(), 1.0, delta=0.08)
+            self.assertEqual(sorted(np.unique(m)), [0, 80, 100])
+        self.assertGreater((W.shrink(a, 9) > 0).mean() / (a > 0).mean(), 1.3)          # classes: the highest wins
+        self.assertTrue((W.shrink(a, 5, mean=True)[150, 220:222] == 0).all())          # the gap stays open
+        self.assertIs(W.shrink(a, 1, mean=True), a)
+
     def test_graph_and_osm(self):
         G = graph()
         gj = W.graph_geojson(G, ENU, "vTEST", 0.1)
@@ -105,7 +118,7 @@ class TestWebMap(unittest.TestCase):
             way(15, [[0, -30], [30, -30], [30, -20], [0, -20], [0, -30]], {"leisure": "garden"}),
             way(16, [[0, 0], [1, 1]], {"shop": "kiosk"}),                                 # not drawn
         ]}
-        o = W.osm_geojson(osm, ENU, G)
+        o = W.osm_geojson(osm, ENU, W.Ground.from_graph(G))
         f = {x["properties"]["osm_id"]: x["properties"] for x in o["features"]}
         self.assertNotIn(16, f)
         self.assertEqual((f[10]["driven_cover"], f[10]["graph_cover"]), (1.0, 1.0))
@@ -116,6 +129,7 @@ class TestWebMap(unittest.TestCase):
         self.assertTrue(goal["reachable"])
         self.assertAlmostEqual(goal["dist_m"], 5.0, delta=0.3)     # building 5 m north of the driven edge
         self.assertEqual(goal["edge"], 1)
+        self.assertFalse(goal["allow_inferred"])
         self.assertTrue(10 <= goal["x"] <= 20)
         self.assertFalse(f[14]["goal"]["reachable"])
         self.assertEqual(f[15]["kind"], "green")
@@ -135,7 +149,7 @@ class TestWebMap(unittest.TestCase):
             node(101, [40, 40], {"entrance": "yes"}),                                   # no building near
             node(102, [15, 10], {"amenity": "bench"}),                                  # not an entrance
         ]}
-        o = W.osm_geojson(osm, ENU, graph())
+        o = W.osm_geojson(osm, ENU, W.Ground.from_graph(graph()))
         f = {x["properties"]["osm_id"]: x for x in o["features"]}
         self.assertNotIn(102, f)
         self.assertEqual(f[100]["geometry"]["type"], "Point")

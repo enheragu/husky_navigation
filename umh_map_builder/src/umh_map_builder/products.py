@@ -12,6 +12,7 @@ Layout (<version>/products/):
   traversability/index.yaml trav_<ix>_<iy>.npz per tile
   costmap/global_costmap.png + .yaml        map_server `mode: raw`: 0..99 cost, 100 lethal, 255 unknown
   costmap/global_occupancy.png + .yaml      trinary fallback (black lethal, white traversable, grey unknown)
+  navgrid/navgrid.npz, navgrid.yaml         confidence that the robot can drive each 0.2 m cell (navgrid.py)
   path_graph/path_graph.geojson, path_graph.yaml
   web/                      web map for the navigation GUI (XYZ tiles, small graph and OSM GeoJSON; webmap.py)
   top_*.png                 renders
@@ -30,6 +31,7 @@ import yaml
 from . import __version__
 from . import covered as CV
 from . import elevation as E
+from . import navgrid as NG
 from . import pathgraph as PG
 from . import surface_map as SM
 from . import traversability as T
@@ -43,6 +45,7 @@ PRODUCT_DEFAULTS = {
     "elevation": {},        # overrides of elevation.ELEVATION_DEFAULTS
     "traversability": {},   # overrides of traversability.TRAV_DEFAULTS
     "costmap": {"enable": True},
+    "navgrid": {},          # overrides of navgrid.NAVGRID_DEFAULTS (enable: false skips it)
     "graph": {},            # overrides of pathgraph.GRAPH_DEFAULTS
     "web": {},              # overrides of webmap.WEB_DEFAULTS (enable: false skips the web map)
     "renders": True,
@@ -189,9 +192,9 @@ def write_tile_npz(path, layers, spec):
     os.replace(tmp, path)
 
 
-def read_layers(vdir, kind, names=None, lo=None, hi=None, sub="products"):
-    """Mosaic of product tiles (kind 'elevation' or 'traversability') over [lo, hi) (default: all tiles).
-    Returns (GridSpec, dict name -> array (float layers as float32))."""
+def read_layers(vdir, kind, names=None, lo=None, hi=None, sub="products", optional=False):
+    """Mosaic of product tiles (kind 'elevation' or 'traversability') over [lo, hi) (default: all tiles); optional:
+    leave out the names these products do not have. Returns (GridSpec, dict name -> array (float layers as float32))."""
     d = os.path.join(vdir, sub, kind)
     with open(os.path.join(d, "index.yaml")) as f:
         idx = yaml.safe_load(f)
@@ -203,7 +206,7 @@ def read_layers(vdir, kind, names=None, lo=None, hi=None, sub="products"):
         lo, hi = k.min(0) * tm, (k.max(0) + 1) * tm
     grid = E.GridSpec.covering(lo, hi, res)
     spec = idx["layers"]
-    names = list(spec) if names is None else list(names)
+    names = list(spec) if names is None else [n for n in names if n in spec or not optional]
     out = {}
     for nm in names:
         dt = np.dtype(spec[nm]["dtype"])
@@ -260,6 +263,86 @@ def folder_size(path):
         for f in files:
             tot += os.path.getsize(os.path.join(root, f))
     return tot
+
+
+def outside_data(vdir, geo, grid, p, nav, log=print):
+    """What the navigation grid takes from outside the map, each None when its file is missing: {photo, osm, perimeter}
+    for navgrid.build and {name: file} of what was found."""
+    import json
+    from . import aerial as A
+    from . import webmap
+    from .anchoring import Reference
+    from .geodesy import Georef
+    georef = Georef(geo)
+    ref_dir = os.path.join(os.path.dirname(os.path.normpath(vdir)), "cache", "reference")
+    data, src = {"photo": None, "osm": None, "perimeter": None}, {}
+    ap = E.merged(nav["aerial"], A.AERIAL_DEFAULTS)
+    ref = Reference.find(ref_dir) if nav["photo"] else None
+    if ref is not None and ref.has_ortho:
+        data["photo"] = A.photo_on_grid(ref, georef, grid, ap["photo_shift_m"])
+        src["photo"] = ref.meta["ortho"].get("source", "orthophoto")
+    osm = webmap.osm_cache_path(vdir, p["web"])
+    if nav["osm"] and os.path.exists(osm):
+        with open(osm) as f:
+            data["osm"] = A.osm_layer(json.load(f), georef, grid, ap)
+        src["osm"] = os.path.basename(osm)
+    doc, rings = A.read_perimeter(ref_dir, georef)
+    if rings:
+        data["perimeter"], src["perimeter"] = rings, doc.get("source", A.PERIMETER)
+    log("  navgrid: from outside the map: %s" % (sorted(src) or "nothing"))
+    return data, src
+
+
+def write_navgrid(vdir, out, p, names, traj, geo, log=print):
+    """<out>/navgrid from the product tiles of <out>, the trajectories and the reference data of the map root. Returns
+    (parameters, summary)."""
+    sub = os.path.relpath(out, vdir)
+    np_ = NG.merged(dict({k: v for k, v in p["traversability"].items() if k == "surface_close_unpaved_max_cover"},
+                         **p["navgrid"]))
+    grid, L = read_layers(vdir, "traversability", NG.INPUTS["traversability"], sub=sub, optional=True)
+    L.update(read_layers(vdir, "elevation", NG.INPUTS["elevation"], (grid.x0, grid.y0),
+                         (grid.x0 + grid.nx * grid.res, grid.y0 + grid.ny * grid.res), sub=sub,
+                         optional=True)[1])
+    data, src = outside_data(vdir, geo, grid, p, np_, log)
+    limit = bool(np_["perimeter_limit"] and data["perimeter"])
+    layers, info = NG.build(grid, L, {nm: traj[nm] for nm in names}, p["robot"], np_, log=log, **data)
+    NG.write(os.path.join(out, "navgrid"), grid, layers, _plain({
+        "format": NG.FORMAT, "map_version": os.path.basename(os.path.normpath(vdir)), "frame": "map",
+        "georef": geo["enu_origin"], "known_min": np_["known_min"], "use_min": np_["use_min"], "grid": grid.as_dict(),
+        "array_layout": "(ny, nx) uint8, row j = y (north), column i = x (east), row 0 = south",
+        "perimeter": {"limit": limit, "margin_m": np_["perimeter_margin_m"], "source": src.get("perimeter")},
+        "evidence": {k: src.get(k) for k in ("photo", "osm")},
+        "layers": NG.LAYERS, "kinds": {str(k): v for k, v in NG.KIND_NAMES.items()}, "sessions": names, "params": np_,
+        "summary": info}))
+    return np_, info
+
+
+def rebuild_navgrid(vdir, params=None, log=print, out_dir=None):
+    """Recomputes only the navigation grid (+ web map, manifest summary) from existing product tiles."""
+    p = merged_params(params)
+    out = out_dir or os.path.join(vdir, "products")
+    tic = time.time()
+    man, geo, _, _, traj = load_inputs(vdir)
+    np_, info = write_navgrid(vdir, out, p, [s["name"] for s in man["sessions"]], traj, geo, log)
+    secs = round(time.time() - tic, 1)
+    if p["web"].get("enable", True):
+        from . import webmap
+        webmap.build_web(vdir, p["web"], log=log, products_dir=out)
+    with open(os.path.join(out, "manifest.yaml")) as f:
+        manifest = yaml.safe_load(f)
+    manifest["summary"]["navgrid"] = info
+    manifest["params"]["navgrid"] = np_
+    manifest["timings_s"]["navgrid_s"] = secs
+    for k in ("navgrid", "web"):
+        if os.path.isdir(os.path.join(out, k)):
+            manifest["sizes_bytes"][k] = folder_size(os.path.join(out, k))
+    tmp = os.path.join(out, "manifest.yaml.tmp")
+    with open(tmp, "w") as f:
+        yaml.safe_dump(_plain(manifest), f, default_flow_style=None, sort_keys=False, width=120)
+    os.replace(tmp, os.path.join(out, "manifest.yaml"))
+    log("navigation grid rebuilt in %s (%.0f s + web map %.0f s, peak RSS %.0f MB)" % (
+        out, secs, time.time() - tic - secs, _peak_rss_mb()))
+    return info
 
 
 def rebuild_graph(vdir, params=None, log=print, out_dir=None):
@@ -463,6 +546,12 @@ def build_products(vdir, params=None, log=print, out_dir=None):
     timings["tiles_write_s"] = round(time.time() - t0, 1)
     if p["costmap"].get("enable", True):
         write_costmap(os.path.join(tmp, "costmap"), grid, mosaic["cost"])
+    nav_p = {"enable": False}
+    nav_info = None
+    if NG.merged(p["navgrid"])["enable"]:
+        t0 = time.time()
+        nav_p, nav_info = write_navgrid(vdir, tmp, p, names, traj, geo, log)
+        timings["navgrid_s"] = round(time.time() - t0, 1)
     # ---- path graph
     t0 = time.time()
     gparams = dict(p["graph"])
@@ -482,6 +571,8 @@ def build_products(vdir, params=None, log=print, out_dir=None):
     # ---- summary
     summary = summarize(grid, mosaic, per_session, graph, hint_shifts)
     summary.update(extra)
+    if nav_info:
+        summary["navgrid"] = nav_info
     if close_cover is not None:
         summary["surface_close_cover"] = close_cover
     if p.get("renders", True):
@@ -494,7 +585,7 @@ def build_products(vdir, params=None, log=print, out_dir=None):
         webmap.build_web(vdir, p["web"], log=log, products_dir=tmp)
         timings["web_s"] = round(time.time() - t0, 1)
     timings["total_s"] = round(time.time() - tic, 1)
-    sizes = {k: folder_size(os.path.join(tmp, k)) for k in ("elevation", "traversability", "costmap", "path_graph", "web")
+    sizes = {k: folder_size(os.path.join(tmp, k)) for k in ("elevation", "traversability", "costmap", "navgrid", "path_graph", "web")
              if os.path.isdir(os.path.join(tmp, k))}
     manifest = {"format": "umh_map_products/1", "map_version": os.path.basename(vdir),
                 "created_utc": datetime.datetime.utcnow().isoformat() + "Z",
@@ -502,7 +593,7 @@ def build_products(vdir, params=None, log=print, out_dir=None):
                 "inputs": {"tiles": "tiles/index.yaml", "trajectories": ["trajectories/%s_base_link.csv" % n for n in names]},
                 "grid": dict(grid.as_dict(), tile_m=tm),
                 "params": {"products": p, "elevation": E.merged(ep), "traversability": T.merged(tp, T.TRAV_DEFAULTS),
-                           "graph": PG.merged(gparams)},
+                           "navgrid": nav_p, "graph": PG.merged(gparams)},
                 "semantics": {"costmap": "0..99 traversal cost, 100 lethal, 255 unknown (no ground evidence); "
                                          "inscribed/inflation are left to the costmap_2d inflation layer"},
                 "summary": summary, "timings_s": timings, "peak_rss_mb": round(_peak_rss_mb(), 0),
@@ -568,39 +659,20 @@ def driven_conflicts(grid, L, graph, params=None, out=None):
     lethal = cls == T.LETHAL
     rows = []
     hw = float(p["halfwidth_m"])
-    r = int(np.ceil(hw / grid.res)) + 1
     for e in graph["edges"]:
         if not e["driven"]:
             continue
-        P = np.asarray(e["points"])[:, :2]
-        if len(P) < 2:
+        cells, d = T.swept_hits(np.asarray(e["points"])[:, :2], grid, lethal, hw)
+        if not len(cells):
             continue
-        seg = np.hypot(*np.diff(P, axis=0).T)
-        n = np.maximum(1, np.ceil(seg / (grid.res / 2)).astype(int))
-        S = np.concatenate([P[k] + (np.arange(n[k])[:, None] / n[k]) * (P[k + 1] - P[k]) for k in range(len(P) - 1)]
-                           + [P[-1:]])
-        i, j, _ = grid.index(S)
-        oi, oj = np.mgrid[-r:r + 1, -r:r + 1]
-        I = (i[:, None] + oi.ravel()[None]).ravel()
-        J = (j[:, None] + oj.ravel()[None]).ravel()
-        ok = (I >= 0) & (I < grid.nx) & (J >= 0) & (J < grid.ny)
-        cells = np.unique(np.c_[J[ok], I[ok]], axis=0)
-        cx = grid.x0 + (cells[:, 1] + 0.5) * grid.res
-        cy = grid.y0 + (cells[:, 0] + 0.5) * grid.res
-        from scipy.spatial import cKDTree
-        d, _ = cKDTree(S).query(np.c_[cx, cy])
-        inside = d <= hw
-        cells, d, cx, cy = cells[inside], d[inside], cx[inside], cy[inside]
-        lm = lethal[cells[:, 0], cells[:, 1]]
-        if not lm.any():
-            continue
-        rs = reasons[cells[lm, 0], cells[lm, 1]]
+        cx, cy = grid.x0 + (cells[:, 1] + 0.5) * grid.res, grid.y0 + (cells[:, 0] + 0.5) * grid.res
+        rs = reasons[cells[:, 0], cells[:, 1]]
         rows.append({"edge": int(e["id"]), "sessions": e.get("session_names", []), "length_m": round(e["length_m"], 1),
-                     "lethal_cells": int(lm.sum()), "min_dist_m": round(float(d[lm].min()), 2),
+                     "lethal_cells": len(cells), "min_dist_m": round(float(d.min()), 2),
                      "reasons": {T.REASON_NAMES[b]: int(np.sum((rs & b) > 0)) for b in
                                  (T.R_OBSTACLE, T.R_STEP, T.R_SLOPE, T.R_ROUGH, T.R_NONPAVED)},
-                     "where": [round(float(np.mean(cx[lm])), 1), round(float(np.mean(cy[lm])), 1)],
-                     "cells_xy": [[round(float(a), 1), round(float(b), 1)] for a, b in zip(cx[lm][:50], cy[lm][:50])]})
+                     "where": [round(float(np.mean(cx)), 1), round(float(np.mean(cy)), 1)],
+                     "cells_xy": [[round(float(a), 1), round(float(b), 1)] for a, b in zip(cx[:50], cy[:50])]})
     rows.sort(key=lambda q: -q["lethal_cells"])
     summary = {"driven_edges": sum(1 for e in graph["edges"] if e["driven"]), "edges_with_lethal": len(rows),
                "lethal_cells": int(sum(q["lethal_cells"] for q in rows)), "halfwidth_m": hw}
@@ -691,6 +763,8 @@ def write_report(path, man):
             r["rough"], r["nonpaved"]))
     L += ["", "## Classes (cells)", "", "```", yaml.safe_dump(s["class_cells"], default_flow_style=False).strip(),
           yaml.safe_dump(s["surface_cells"], default_flow_style=False).strip(), "```", "",
+          "## Navigation grid (m2 by kind)", "", "```",
+          yaml.safe_dump(s.get("navgrid") or "none", default_flow_style=False).strip(), "```", "",
           "## Path graph", "", "```", yaml.safe_dump(s["graph"], default_flow_style=False).strip(), "```", "",
           "## Sizes (bytes)", "", "```", yaml.safe_dump(man["sizes_bytes"], default_flow_style=False).strip(), "```",
           "", "## Timings (s)", "", "```", yaml.safe_dump(man["timings_s"], default_flow_style=False).strip(), "```", ""]
