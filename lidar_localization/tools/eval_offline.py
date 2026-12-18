@@ -4,7 +4,7 @@
   eval_offline.py --rec <fastlio_rec dir> --small <small.npz> --map-root <maps/umh> --version v0001 --db <placedb.npz>
                   --gt <tum in --gt-version> [--gt-version v0002] --out <dir>
                   [--start S] [--duration S] [--no-gnss] [--gnss-offset DX DY] [--prior T:X:Y:YAWDEG:SXY:SYAWDEG]
-                  [--fault diverge:T | jump:T:DX:DY:DYAW | gap:T:DUR ...] [--params localization.yaml] [--est-offset -0.035]
+                  [--fault diverge:T | jump:T:DX:DY:DYAW | gap:T:DUR ...] [--params localization.yaml] [--est-offset 0]
 
 Feeds the FAST-LIO recording (tools/record_fastlio.py) and the bag's light topics through the same Localizer as the
 node (lidar_localization.offline.run) and compares the map pose of os_sensor with the ground truth (the run's
@@ -25,18 +25,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 for p in ("../src", "../../map_session_logger/src", "../../umh_map_builder/src"):
     sys.path.insert(0, os.path.join(HERE, p))
 
-from map_session_logger.geometry import inv, pose_matrix, rot_z  # noqa: E402
+from map_session_logger.extrinsics import ANTENNA_IN_BASE, T_BASE_IMU, T_IMU_SENSOR  # noqa: E402
+from map_session_logger.geometry import pose_matrix, rot_z  # noqa: E402
 from map_session_logger.odometry_bag import read_odometry  # noqa: E402
 from lidar_localization import evaluation as E  # noqa: E402
 from lidar_localization.localizer import Localizer  # noqa: E402
 from lidar_localization.maps import MapVersion, PlaceDB  # noqa: E402
 from lidar_localization.offline import Faults, Recording, run  # noqa: E402
-
-# URDF / FAST-LIO extrinsics (2026-11-30): os_sensor in base_link, os_sensor in os_imu (FAST-LIO body)
-T_BASE_SENSOR = pose_matrix(np.array([0.0062, 0.0, 0.825]), np.array([0, 0, 0, 1.0]))
-T_IMU_SENSOR = pose_matrix(np.array([-0.006253, 0.011775, -0.007645]), np.array([0, 0, 0, 1.0]))
-T_BASE_BODY = T_BASE_SENSOR @ inv(T_IMU_SENSOR)
-ANTENNA_BASE = np.array([0.0062 + 0.519, 0.0, 0.825 - 0.329])
 
 
 def ground_truth(args, mapv):
@@ -74,7 +69,10 @@ def main():
                     "until the localizer requests a FAST-LIO restart; then the recording, re-based)")
     ap.add_argument("--params", default=os.path.join(HERE, "..", "config", "localization.yaml"))
     ap.add_argument("--set", action="append", default=[], help="param=value overrides (YAML values)")
-    ap.add_argument("--est-offset", type=float, default=-0.035, help="estimate stamp -> true time (FAST-LIO -0.035 s)")
+    ap.add_argument("--est-offset", type=float, default=0.0, help="estimate stamp -> ground truth's time (a trajectory "
+                    "of a map made before v0008: -0.035 s; with the wrong one the yaw error grows with the turning rate)")
+    ap.add_argument("--T-base-body", type=float, nargs=7, metavar="V", help="os_imu in base_link, x y z qx qy qz qw (default: the URDF's)")
+    ap.add_argument("--antenna", type=float, nargs=3, default=ANTENNA_IN_BASE, help="GNSS antenna in base_link (default: the URDF's)")
     ap.add_argument("--no-plot", action="store_true")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
@@ -97,7 +95,8 @@ def main():
     rec = Recording(a.rec, a.small)
     t_from = rec.t0 + a.start
     t_to = t_from + a.duration if a.duration else None
-    loc = Localizer(mapv, db, params, T_base_body=T_BASE_BODY, antenna_base=ANTENNA_BASE,
+    loc = Localizer(mapv, db, params, antenna_base=a.antenna, T_base_body=T_BASE_IMU if a.T_base_body is None
+                    else pose_matrix(np.array(a.T_base_body[:3]), np.array(a.T_base_body[3:])),
                     lookup_odom_base=rec.ekf_lookup, log=log)
     priors = []
     for s in a.prior:

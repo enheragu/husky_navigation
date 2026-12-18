@@ -21,7 +21,7 @@ ROWS, COLS = 64, 79
 T0 = 1796054000.0                      # unix stamp of frame 0
 BASE_Z = 0.132                         # base_link above the ground
 T_BASE_SCAN = g.pose_matrix(np.array([0.0062, 0.0, 0.825]), np.array([0.0, 0.0, 0.0, 1.0]))
-ANT = np.array([0.52487, 0.0, 0.49639])
+ANT = np.array([0.36487, 0.0, 0.49639])
 GYRO_BIAS = -0.008
 N_STILL, N_FRAMES, SPEED, YAW_RATE = 8, 42, 0.8, 0.03
 ODOM_SCALE = 0.95                      # the odometry distance is 5 % short
@@ -174,7 +174,7 @@ def write_capture(root, layout="raw48", clock="unix", imu=True, tf=True, gap_aft
         with open(os.path.join(p, "tf_static.yaml"), "w") as f:
             yaml.safe_dump({"transforms": [tr("base_link", "top_plate_link", 0.0812, 0.0, 0.245),
                                            tr("top_plate_link", "os_sensor", -0.075, 0.0, 0.58),
-                                           tr("base_link", "gps_link", 0.52487, 0.0, 0.49639)]}, f)
+                                           tr("base_link", "gps_link", 0.36487, 0.0, 0.49639)]}, f)
     return p
 
 

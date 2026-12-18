@@ -15,9 +15,9 @@ base_frame: base_link
 body_frame: os_imu               # FAST-LIO body frame (= its IMU) in tf
 sensor_frame: os_sensor
 gnss_frame: gps_link
-# fallbacks when tf is not available (URDF 2026-11-30 values)
-T_base_scan: [0.0124530, -0.011775, 0.8326450, 0, 0, 0, 1]      # base_link -> os_imu (os_sensor + metadata imu offset)
-gnss_antenna_in_base: [0.52487, 0.0, 0.49639]
+# fallbacks when tf is not available (URDF 2026-12-16 values)
+T_base_scan: [0.0123, -0.0119, 0.7777, 0.0026, -0.005506, -0.003302, 0.999976] # base_link -> os_imu (os_sensor + metadata imu offset)
+gnss_antenna_in_base: [0.36487, 0.0, 0.29639]
 T_body_sensor: [-0.006253, 0.011775, -0.007645, 0, 0, 0, 1]   # os_sensor in os_imu (FAST-LIO extrinsic_T/R)
 min_free_gb: 2.0
 recorder:

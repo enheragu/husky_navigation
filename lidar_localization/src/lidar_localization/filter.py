@@ -110,6 +110,25 @@ class CorrectionFilter(object):
         self.T = apply_about(self.T, x, self.c)
         return True, d2, x
 
+    def update_position(self, p_est, p_meas_xy, sigma, gate_chi2=13.8):
+        """Fuse a horizontal position (a GNSS fix of the antenna): p_est = where the estimate puts that point (map frame),
+        p_meas_xy = where it was measured, sigma (m). Only the correlation the motion builds between position and
+        heading corrects the heading. Gate: chi2(2) at 99.9 %. Returns (accepted, mahalanobis^2, applied delta)."""
+        H = np.hstack([-skew(np.asarray(p_est, dtype=float) - self.c), np.eye(3)])[:2]
+        y = np.asarray(p_meas_xy, dtype=float)[:2] - np.asarray(p_est, dtype=float)[:2]
+        R = np.eye(2) * float(sigma) ** 2
+        Si = np.linalg.inv(H @ self.P @ H.T + R)
+        d2 = float(y @ Si @ y)
+        if d2 > gate_chi2:
+            return False, d2, np.zeros(6)
+        K = self.P @ H.T @ Si
+        x = K @ y
+        IK = np.eye(6) - K @ H
+        self.P = IK @ self.P @ IK.T + K @ R @ K.T
+        self.P = 0.5 * (self.P + self.P.T)
+        self.T = apply_about(self.T, x, self.c)
+        return True, d2, x
+
     def pose(self, T_ci_body):
         return self.T @ T_ci_body
 

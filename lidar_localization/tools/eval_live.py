@@ -3,7 +3,7 @@
 <run>/cpu.json (rosbags, no ROS; Python 3.8 venv or 3.12).
 
   eval_live.py <run dir> --map-root <maps/umh> --version v0001 --gt <trajectory.tum> [--gt-version v0002]
-               [--est-offset -0.035]
+               [--est-offset 0]
 
 Reports: status time fractions, events, errors of /localization/pose vs the ground truth (like eval_offline.py),
 the TF check (publishers of map -> odom; map -> odom composed with the EKF's odom -> base_link at the same stamp vs
@@ -20,11 +20,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 for p in ("../src", "../../map_session_logger/src", "../../umh_map_builder/src"):
     sys.path.insert(0, os.path.join(HERE, p))
 
+from map_session_logger.extrinsics import T_BASE_SENSOR  # noqa: E402
 from map_session_logger.geometry import Trajectory, pose_matrix  # noqa: E402
 from lidar_localization import evaluation as E  # noqa: E402
 from lidar_localization.maps import MapVersion  # noqa: E402
-
-T_BASE_SENSOR = pose_matrix(np.array([0.0062, 0.0, 0.825]), np.array([0, 0, 0, 1.0]))
 
 
 def read_bag(path):
@@ -67,7 +66,7 @@ def main():
     ap.add_argument("--gt", required=True)
     ap.add_argument("--gt-version", default=None)
     ap.add_argument("--gt-radius", type=float, default=20.0)
-    ap.add_argument("--est-offset", type=float, default=-0.035)
+    ap.add_argument("--est-offset", type=float, default=0.0, help="see eval_offline.py")
     ap.add_argument("--tolerance", type=float, default=0.1, help="the node's ~transform_tolerance")
     a = ap.parse_args()
     d, callers = read_bag(os.path.join(a.run, "localization_out.bag"))

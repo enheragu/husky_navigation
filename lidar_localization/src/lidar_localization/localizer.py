@@ -12,8 +12,11 @@ consecutive tracking registrations pass and agree, over `confirm_dist_m` of moti
 or contradicting registration while tentative drops the lock. Status (for the planner):
   OK          locked, tracking registrations good, small covariance
   DEGRADED    tentative lock, or tracking failing / odometry warnings / covariance large (slow down)
-  OUT_OF_MAP  locked, but farther than out_of_map_m from where the map was recorded: odometry only (careful)
+  OUT_OF_MAP  farther than out_of_map_m from where the map was recorded AND too uncertain (outside_max_sigma_*): stop
   LOST        no trustworthy map pose (not localized yet, odometry failure, lock lost): stop
+Outside the map (> out_of_map_m from its keyframes) the pose goes on with the odometry, the RTK fixes (gnss_outside_*) and
+the registrations against the map's edge; the status is OK / DEGRADED by the same rules as inside while the uncertainty
+stays below outside_max_sigma_*, so that missions can explore.
 """
 import math
 import time
@@ -53,7 +56,12 @@ LOC_DEFAULTS = {
     "ok_sigma_xy_m": 0.5, "ok_sigma_yaw_deg": 2.0, "lost_sigma_xy_m": 15.0,
     "max_registration_age_s": 15.0,      # in the map and moving, without a good registration -> DEGRADED
     "out_of_map_m": 15.0, "in_map_m": 10.0,
-    "register_out_of_map": True,         # keep registering against the map edge while OUT_OF_MAP (false: odometry only)
+    "register_out_of_map": True,         # keep registering against the map edge outside the map (false: do not)
+    # outside the map: fixes with a 1-sigma up to gnss_outside_sigma_m and an RTK status (>= 2) correct the pose, as
+    # measurements of gnss_outside_floor_m at best (offset map - RTK, correlated errors); above outside_max_sigma_*: OUT_OF_MAP
+    "gnss_outside_sigma_m": 0.5, "gnss_outside_floor_m": 0.3, "gnss_outside_max_age_s": 1.5,
+    "outside_wide_period_s": 5.0,        # between verified searches out there (seconds of CPU each, seldom a match)
+    "outside_max_sigma_xy_m": 1.0, "outside_max_sigma_yaw_deg": 4.0,     # 0 = always OUT_OF_MAP outside
     "lock_sigma_xy_m": 0.3, "lock_sigma_yaw_deg": 1.5,
     "confirm_registrations": 3, "confirm_dist_m": 5.0, "confirm_time_s": 8.0,   # time alone only for a unique lock
     # relocalization attempts while not locked
@@ -94,13 +102,14 @@ class Localizer(object):
         self.odom = PoseBuffer()
         self.T_base_body = np.eye(4) if T_base_body is None else np.array(T_base_body, dtype=float)
         self.T_body_base = inv(self.T_base_body)
-        ant = np.array([0.525, 0.0, 0.496]) if antenna_base is None else np.asarray(antenna_base, dtype=float)
+        ant = np.array([0.365, 0.0, 0.296]) if antenna_base is None else np.asarray(antenna_base, dtype=float)
         self.antenna_body = transform(self.T_body_base, ant[None])[0]
         self.lookup_odom_base = lookup_odom_base or (lambda t: None)
         self.restart_cb = restart_cb
         self.events = []
         self.registrations = []
         self.gnss = None                       # (t, antenna xy (2,), sigma)
+        self.rtk = None                        # (t, antenna xy (2,), sigma without the floor): last RTK fix
         self.prior = None                      # (t_given, T_map_body at t_given, sigma_xy, sigma_yaw, T_ci_body at t_given)
         self.frozen = None                     # (T_map_odom, t, path at freeze) after an odometry failure
         self.last_restart = -1e18
@@ -125,6 +134,9 @@ class Localizer(object):
         enu = self.map.enu.to_enu(lat, lon, self.map.enu.h0)
         sig = max(math.sqrt(max(var_e, var_n if var_n > 0 else var_e)), self.p["gnss_sigma_floor_m"])
         self.gnss = (float(t), np.asarray(enu, dtype=float)[:2], sig)
+        raw = math.sqrt(max(var_e, var_n if var_n > 0 else var_e))
+        if status >= 2 and raw <= self.p["gnss_outside_sigma_m"]:
+            self.rtk = (self.gnss[0], self.gnss[1], raw)
 
     def set_prior(self, t, T_map_base, sigma_xy, sigma_yaw):
         """Operator pose prior (e.g. /initialpose) of base_link at time t: forces a relocalization constrained to it."""
@@ -138,11 +150,13 @@ class Localizer(object):
         self.request_relocalization(t, "operator prior")
 
     def request_relocalization(self, t, why="requested"):
-        """Drop the lock (if any) and relocalize as soon as possible."""
+        """Drop the lock (if any) and relocalize as soon as possible: the next step tries at once, even with the robot
+        still since the last attempt (the operator asked), and the retry back-off starts again."""
         if self.lock is not None:
             self._drop_lock(t, why, keep_bridge=False)
         self.next_reloc = -1e18
         self.reloc_backoff = self.p["reloc_period_s"]
+        self.reloc_requested = True
 
     def on_odometry(self, t, T_ci_body):
         t = float(t)
@@ -270,7 +284,11 @@ class Localizer(object):
         self.last_reloc_t = -1e18
         self.last_reloc_gnss = False
         self.last_reloc_reason = None
+        self.reloc_requested = False           # operator request: next attempt even without motion / retry time
         self.gnss_conflict_since = None
+        self.rtk_used = -1e18                  # stamp of the last RTK fix tried / accepted outside the map
+        self.rtk_ok = -1e18
+        self.last_wide = -1e18
         self.next_track = -1e18
         self.last_track_path = -1e18
         self.consec_fail = 0
@@ -368,12 +386,14 @@ class Localizer(object):
         pri = self._priors(now, T_ci)
         fresh = (self.prior is not None and self.prior[0] > self.last_reloc_t) or \
             (self._gnss_ok(now) is not None and not self.last_reloc_gnss)
-        if moved < p["reloc_min_motion_m"] and not fresh and now - self.last_reloc_t < p["reloc_retry_still_s"]:
+        if moved < p["reloc_min_motion_m"] and not fresh and not self.reloc_requested and \
+                now - self.last_reloc_t < p["reloc_retry_still_s"]:
             return
         q = self._query(t, T_ci)
         if q is None or len(q.src) < p["reloc_min_submap_points"]:
             self.next_reloc = now + 1.0
             return
+        self.reloc_requested = False
         # an operator prior overrides the GNSS gate (the operator may know the receiver is off); its own risk is
         # covered by the whole-map alternatives check
         g = None if any(pr.source == "operator" for pr in pri) else self._gnss_ok(now)
@@ -446,6 +466,7 @@ class Localizer(object):
         self.map_dist = self.map.coverage_distance(xy)
         if self.in_map and self.map_dist > p["out_of_map_m"]:
             self.in_map = False
+            self.consec_fail = 0                          # failures against the map say nothing out here
             self._event(now, "out_of_map", "%.0f m from the map keyframes" % self.map_dist)
         elif not self.in_map and self.map_dist < p["in_map_m"]:
             self.in_map = True
@@ -457,15 +478,25 @@ class Localizer(object):
             period = p["track_idle_period_s"]
         self.next_track = now + period
         self.last_track_path = self.path
+        self.filter.predict(T_pred[:3, 3], 0.0, 0.0)      # re-centre on the body at the scan stamp
+        if not self.in_map and self._rtk_update(now):
+            T_pred = self.filter.pose(T_ci)
+            xy = T_pred[:2, 3]
+            self.filter.predict(T_pred[:3, 3], 0.0, 0.0)
         sxy, _, syaw = self.filter.sigmas()
         if not self.in_map and not p["register_out_of_map"]:
             self.registrations.append({"t": t, "now": now, "lock": self.lock, "in_map": False, "mode": "skipped"})
             return
-        self.filter.predict(T_pred[:3, 3], 0.0, 0.0)      # re-centre on the body at the scan stamp
         src = self.scans.submap(T_ci, voxel=p["track_src_voxel_m"], max_points=p["track_src_max_points"])
         rec = {"t": t, "now": now, "lock": self.lock, "in_map": self.in_map, "n_src": len(src)}
         meas = None
-        if sxy > p["track_wide_sigma_xy_m"] or math.degrees(syaw) > p["track_wide_sigma_yaw_deg"]:
+        if not self.in_map and self._track_target(xy)[0] is None:
+            rec.update({"mode": "none", "reason": "no_map"})      # nothing of the map in sight: no search either
+        elif (sxy > p["track_wide_sigma_xy_m"] or math.degrees(syaw) > p["track_wide_sigma_yaw_deg"]) and \
+                not self.in_map and now - self.last_wide < p["outside_wide_period_s"]:
+            rec.update({"mode": "none", "reason": "wide_wait"})
+        elif sxy > p["track_wide_sigma_xy_m"] or math.degrees(syaw) > p["track_wide_sigma_yaw_deg"]:
+            self.last_wide = now
             # uncertain (outside the map for a while, conflicts): verified search around the prediction
             q = self._query(t, T_ci)
             if q is not None:
@@ -541,6 +572,23 @@ class Localizer(object):
                 self._drop_lock(now, "tentative lock not confirmed (%s)" % rec.get("reason"), keep_bridge=False)
         self.registrations.append(rec)
 
+    def _rtk_update(self, now):
+        """Outside the map: correct the pose with the last RTK fix (antenna position), once. True when it was accepted."""
+        g = self.rtk
+        if g is None or g[0] <= self.rtk_used or now - g[0] > self.p["gnss_outside_max_age_s"]:
+            return False
+        T_ci = self.odom.at(g[0], max_extrap=0.15)
+        if T_ci is None:
+            return False
+        self.rtk_used = g[0]
+        ok, d2, x = self.filter.update_position(transform(self.filter.pose(T_ci), self.antenna_body[None])[0], g[1],
+                                                max(g[2], self.p["gnss_outside_floor_m"]))
+        self.registrations.append({"t": g[0], "now": now, "lock": self.lock, "in_map": False, "mode": "rtk", "ok": ok, "d2": d2,
+                                   "corr_m": float(np.linalg.norm(x[3:])), "corr_deg": math.degrees(abs(x[2]))})
+        if ok:
+            self.rtk_ok = g[0]
+        return ok
+
     # ------------------------------------------------------------------ status
     def _update_status(self, now, clock=True):
         p = self.p
@@ -560,8 +608,9 @@ class Localizer(object):
                 st, why = LOST, "covariance too large"
             elif self.lock == "tentative":
                 st, why = DEGRADED, "lock not confirmed yet"
-            elif not self.in_map:
-                st, why = OUT_OF_MAP, "%.0f m from the map" % self.map_dist
+            elif not self.in_map and (sxy > p["outside_max_sigma_xy_m"] or
+                                      math.degrees(syaw) > p["outside_max_sigma_yaw_deg"]):
+                st, why = OUT_OF_MAP, "%.0f m from the map, sigma %.2f m, %.1f deg" % (self.map_dist, sxy, math.degrees(syaw))
             elif health == "warn":
                 st, why = DEGRADED, "odometry: " + "; ".join(reasons)
             elif self.consec_fail >= p["fail_to_degraded"]:
@@ -572,6 +621,8 @@ class Localizer(object):
                 st, why = DEGRADED, "no good registration for %.0f s" % (now - self.last_reg_ok)
             elif self._gnss_conflict(now):
                 st, why = DEGRADED, "GNSS disagrees with the LiDAR pose for %.0f s" % (now - self.gnss_conflict_since)
+            elif not self.in_map:
+                st, why = OK, "outside the map: " + ("RTK" if now - self.rtk_ok <= 5.0 else "odometry")
             else:
                 st, why = OK, "tracking"
         if st != self.status:

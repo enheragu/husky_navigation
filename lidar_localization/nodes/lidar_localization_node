@@ -10,7 +10,7 @@ Out: TF map -> odom (the only publisher of it), computed from the map pose of ba
      at the same stamp; ~pose (PoseWithCovarianceStamped, base_link in map), ~odometry (nav_msgs/Odometry map ->
      base_link, same content), ~status (diagnostic_msgs/DiagnosticStatus: message OK / DEGRADED / OUT_OF_MAP / LOST,
      level 0 / 1 / 1 / 2, values with the reason, sigmas, lock state), /diagnostics, ~events (std_msgs/String, JSON).
-Services: ~relocalize (std_srvs/Trigger): drop the lock and relocalize (GNSS / Scan Context).
+Services: ~relocalize (std_srvs/Trigger): drop the lock and relocalize at once (GNSS / Scan Context).
 FAST-LIO restart: on a divergence the node kills ~fastlio_node (its launch respawns it) when ~restart_fastlio is true.
 """
 import collections
@@ -92,10 +92,10 @@ class LocalizationNode(object):
         self.tf_buf = tf2_ros.Buffer(cache_time=rospy.Duration(60.0))
         self.tf_listener = tf2_ros.TransformListener(self.tf_buf)
         self.tf_pub = tf2_ros.TransformBroadcaster()
-        # URDF values (2026-11-30) until tf provides the static transforms (looked up by the worker: blocking here
+        # URDF values (2026-12-16) until tf provides the static transforms (looked up by the worker: blocking here
         # would deadlock a replay that waits for our subscribers before publishing the clock)
-        self.fallback = {self.body_frame: gp("~T_base_body", [0.012453, -0.011775, 0.832645, 0, 0, 0, 1]),
-                         self.gnss_frame: gp("~antenna_in_base", [0.5249, 0.0, 0.4964, 0, 0, 0, 1])}
+        self.fallback = {self.body_frame: gp("~T_base_body", [0.0123, -0.0119, 0.7777, 0.0026, -0.005506, -0.003302, 0.999976]),
+                         self.gnss_frame: gp("~antenna_in_base", [0.3649, 0.0, 0.2964, 0, 0, 0, 1])}
         T_base_body = pose_matrix(np.array(self.fallback[self.body_frame][:3], float), np.array(self.fallback[self.body_frame][3:], float))
         T_base_gnss = pose_matrix(np.array(self.fallback[self.gnss_frame][:3], float), np.array(self.fallback[self.gnss_frame][3:], float))
         self.statics_pending = {self.body_frame, self.gnss_frame}

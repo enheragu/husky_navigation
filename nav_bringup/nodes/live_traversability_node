@@ -6,10 +6,12 @@ In:  /ouster/points (ouster_ros 0.5.2 organized cloud, os_sensor, per-point t), 
      body = os_imu; used to deskew and accumulate the scans), /imu/data (UM7 roll / pitch: levels the FAST-LIO frame,
      which is the IMU attitude at FAST-LIO's start), static TF base_link -> os_sensor / os_imu (URDF fallbacks),
      TF odom -> base_link (only for the debug / route-manager grid).
-Out: ~obstacles (PointCloud2, base_link, stamp = scan end): lethal cells, 4 points per 0.2 m cell -> costmap_2d
-     ObstacleLayer marking source; ~clearing (PointCloud2, base_link): known traversable cells -> the same layer's
-     clearing (ray-trace) source (sensor_frame base_link); ~grid (nav_msgs/OccupancyGrid in odom: 0 free, 100 lethal,
-     -1 unknown; the route manager's blockage / detour input); ~stats (std_msgs/String JSON, timings).
+Out: ~obstacles (PointCloud2, base_link, stamp = scan end): lethal cells, 4 points per 0.2 m cell (with
+     ~near_costmap, near the robot the fine points instead of the cells they explain) -> costmap_2d ObstacleLayer
+     marking source; ~clearing (PointCloud2, base_link): known traversable cells -> the same layer's clearing
+     (ray-trace) source (sensor_frame base_link); ~grid (nav_msgs/OccupancyGrid in odom: 0 free, 100 lethal, -1
+     unknown; the route manager's blockage / detour input); ~near (PointCloud2, odom: the fine near zone, x y and the
+     height over the floor as z; nav_bringup.near_cloud); ~stats (std_msgs/String JSON, timings).
 A FAST-LIO restart (new camera_init: jump / gap in /odometry/fastlio) resets the layer.
 """
 import json
@@ -68,9 +70,10 @@ class LiveNode(object):
         self.level_with_imu = bool(gp("~level_with_imu", True))
         self.publish_grid = bool(gp("~publish_grid", True))
         self.max_lag = float(gp("~max_lag_s", 0.6))
+        self.near_costmap = bool(gp("~near_costmap", False))
         # os_sensor in os_imu (FAST-LIO extrinsic) and base_link -> os_imu (URDF) fallbacks
         T_bs = gp("~T_body_sensor", [-0.006253, 0.011775, -0.007645, 0, 0, 0, 1])
-        T_bb = gp("~T_base_body", [0.012453, -0.011775, 0.832645, 0, 0, 0, 1])
+        T_bb = gp("~T_base_body", [0.0123, -0.0119, 0.7777, 0.0026, -0.005506, -0.003302, 0.999976])
         self.T_body_sensor = pose_matrix(np.array(T_bs[:3], float), np.array(T_bs[3:], float))
         self.T_base_body = pose_matrix(np.array(T_bb[:3], float), np.array(T_bb[3:], float))
         params = gp("~layer", {}) or {}
@@ -96,6 +99,7 @@ class LiveNode(object):
         self.pub_clear = rospy.Publisher("~clearing", PointCloud2, queue_size=2)
         self.pub_grid = rospy.Publisher("~grid", OccupancyGrid, queue_size=2)
         self.pub_stats = rospy.Publisher("~stats", String, queue_size=2)
+        self.pub_near = rospy.Publisher("~near", PointCloud2, queue_size=2) if self.layer.near is not None else None
         rospy.Subscriber(gp("~odometry_topic", "/odometry/fastlio"), Odometry, self.on_odom, queue_size=50)
         rospy.Subscriber(gp("~imu_topic", "/imu/data"), Imu, self.on_imu, queue_size=50)
         rospy.Subscriber(gp("~cloud_topic", "/ouster/points"), PointCloud2, self.on_cloud, queue_size=2,
@@ -245,11 +249,11 @@ class LiveNode(object):
         P = xyz.reshape(-1, 3).astype(np.float64)
         ring = np.repeat(np.arange(h), w)
         col = np.tile(np.arange(w), h)
-        keep = self.layer.filter_scan(P)
+        keep, coarse = self.layer.scan_masks(P)
         Pw = LL.deskew_scan(P[keep], col[keep], tcol, W0, W1, st, t_end)
         Ps = transform(inv(Wm), Pw)
         T_wb = L @ Ts[1] @ inv(self.T_base_body)
-        self.layer.add_scan(Pw, Wm, P_sensor=Ps, ring=ring[keep], n_rings=h, t=t_end)
+        self.layer.add_scan(Pw, Wm, P_sensor=Ps, ring=ring[keep], n_rings=h, t=t_end, coarse=coarse)
         self.layer.add_pose(t_end, T_wb)
         self.timing["scan"].append(time.time() - tic)
         if surf is not None:
@@ -286,7 +290,8 @@ class LiveNode(object):
         T_bw = inv(T_wb)
         G = res["elev"]["ground_z"]
         zr = T_wb[2, 3] - self.layer.p["base_height_m"]
-        Pl = self.layer.cell_points(g, res["lethal"], sub=int(self.layer.p["lethal_subsample"]))
+        near = res.get("near")
+        Pl = self.layer.obstacle_points(res, near if self.near_costmap else None)
         Pf = self.layer.cell_points(g, res["free"], sub=1)
         if len(Pl):
             Pl[:, 2] = zr + 0.3
@@ -296,14 +301,20 @@ class LiveNode(object):
             Pf[:, 2] = np.where(np.isfinite(gz), gz, zr)
         self.pub_obs.publish(make_cloud(transform(T_bw, Pl) if len(Pl) else np.zeros((0, 3)), self.base_frame, stamp))
         self.pub_clear.publish(make_cloud(transform(T_bw, Pf) if len(Pf) else np.zeros((0, 3)), self.base_frame, stamp))
-        if self.publish_grid and self.pub_grid.get_num_connections() > 0:
+        want_grid = self.publish_grid and self.pub_grid.get_num_connections() > 0
+        want_near = near is not None and self.pub_near is not None and self.pub_near.get_num_connections() > 0
+        if not (want_grid or want_near):
+            return
+        try:
+            T_ob = tf_matrix(self.tf_buf.lookup_transform(self.odom_frame, self.base_frame, stamp))
+        except (tf2_ros.LookupException, tf2_ros.ExtrapolationException, tf2_ros.ConnectivityException):
             try:
-                T_ob = tf_matrix(self.tf_buf.lookup_transform(self.odom_frame, self.base_frame, stamp))
+                T_ob = tf_matrix(self.tf_buf.lookup_transform(self.odom_frame, self.base_frame, rospy.Time(0)))
             except (tf2_ros.LookupException, tf2_ros.ExtrapolationException, tf2_ros.ConnectivityException):
-                try:
-                    T_ob = tf_matrix(self.tf_buf.lookup_transform(self.odom_frame, self.base_frame, rospy.Time(0)))
-                except (tf2_ros.LookupException, tf2_ros.ExtrapolationException, tf2_ros.ConnectivityException):
-                    return
+                return
+        if want_near:
+            self.pub_near.publish(make_cloud(LL.planar_move(near, T_wb, T_ob), self.odom_frame, stamp))
+        if want_grid:
             self.pub_grid.publish(self.grid_msg(res, T_ob @ T_bw, stamp))
 
     def grid_msg(self, res, T_ow, stamp):

@@ -19,6 +19,7 @@ from lidar_localization.buffers import GravityEstimator, PoseBuffer, ScanBuffer 
 from lidar_localization.filter import (CorrectionFilter, apply_about, delta_about, recentre_jacobian,  # noqa: E402
                                        registration_covariance)
 from lidar_localization.guard import OdomGuard  # noqa: E402
+from lidar_localization.localizer import Localizer  # noqa: E402
 
 
 def pose(x, y, yaw, z=0.0):
@@ -203,6 +204,76 @@ class TestEvaluation(unittest.TestCase):
         self.assertAlmostEqual(float(np.nanmax(e["xy"])), 0.1, places=6)
         fr = E.time_fractions(t, np.array(["OK"] * 50 + ["LOST"] * 50))
         self.assertAlmostEqual(fr["OK"], 0.5, delta=0.01)
+
+
+class EmptyMap(object):
+    """A map recorded at the origin only: everything else is outside, with nothing to register against."""
+    class enu(object):
+        h0 = 0.0
+
+        @staticmethod
+        def to_enu(lat, lon, h):
+            return np.array([lon, lat, h], dtype=float)
+
+    def coverage_distance(self, xy):
+        return float(np.hypot(*np.asarray(xy, float)[:2]))
+
+    def points_near(self, xy, radius, **kw):
+        return np.zeros((0, 3))
+
+
+class TestOutsideTheMap(unittest.TestCase):
+    """2026-12-17: the robot may leave the map (explore): the pose goes on with odometry + RTK, and what stops it is the
+    uncertainty, not the distance."""
+
+    def drive(self, length, fix=None, **params):
+        """length m along x, with a FAST-LIO that drifts 2 % sideways. fix: (status, variance) of the 1 Hz GNSS."""
+        loc = Localizer(EmptyMap(), None, params, antenna_base=[0.36, 0.0, 0.3], log=lambda s: None)
+        loc.lookup_odom_base = lambda t: np.eye(4)
+        out, v, dt = [], 0.5, 0.1
+        for k in range(int(length / v / dt)):
+            t, x = k * dt, k * dt * v
+            true, odo = np.eye(4), np.eye(4)
+            true[0, 3], odo[:2, 3] = x, (x, 0.02 * x)
+            loc.on_imu(t, np.array([0.0, 0.0, 9.81]))
+            loc.on_wheel(t, v)
+            loc.on_odometry(t, odo)
+            if loc.lock is None:
+                loc.filter.reset(np.eye(4), np.eye(6) * 1e-4, np.zeros(3))
+                loc.lock, loc.last_reg_ok = "confirmed", t
+            loc.on_scan(t, np.random.default_rng(k).uniform(-5, 5, (400, 3)))
+            if fix is not None and k % 10 == 0:
+                loc.on_gnss(t, 0.0, x + 0.36, fix[0], fix[1], fix[1])
+            loc.step(t)
+            out.append((x, loc.status, abs(loc.T_map_body(t)[1, 3])))
+        return loc, out
+
+    def test_rtk_keeps_the_pose(self):
+        loc, out = self.drive(200.0, fix=(2, 0.02 ** 2))
+        self.assertEqual(set(s for x, s, _ in out if x > 20.0), {"OK"})
+        self.assertIn("RTK", loc.reason)
+        self.assertFalse(loc.in_map)
+        self.assertLess(max(e for _, _, e in out), 0.4)          # 4 m without the fixes
+
+    def test_odometry_alone_stops_by_uncertainty(self):
+        for fix in (None, (2, 3.6 ** 2), (0, 0.02 ** 2)):        # nothing, RTK float, a receiver that is not RTK
+            _, out = self.drive(200.0, fix=fix)
+            first = min(x for x, s, _ in out if s == "OUT_OF_MAP")
+            self.assertGreater(first, 40.0)
+            self.assertLess(first, 150.0)
+            self.assertIn("DEGRADED", set(s for x, s, _ in out if 20.0 < x < first))
+            self.assertEqual(set(s for x, s, _ in out if x > first), {"OUT_OF_MAP"})
+
+    def test_old_rule(self):
+        _, out = self.drive(30.0, fix=(2, 0.02 ** 2), outside_max_sigma_xy_m=0.0)
+        self.assertEqual(set(s for x, s, _ in out if x > 17.0), {"OUT_OF_MAP"})
+
+    def test_a_wrong_fix_is_refused(self):
+        loc, _ = self.drive(30.0, fix=(2, 0.02 ** 2))
+        before = loc.T_map_body()[:2, 3]
+        loc.on_gnss(loc.now, 25.0, before[0], 2, 0.02 ** 2, 0.02 ** 2)
+        self.assertFalse(loc._rtk_update(loc.now))
+        np.testing.assert_allclose(loc.T_map_body()[:2, 3], before)
 
 
 if __name__ == "__main__":

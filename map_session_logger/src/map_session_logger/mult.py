@@ -23,6 +23,7 @@ try:
 except AttributeError:  # pragma: no cover
     _Loader = yaml.SafeLoader
 
+from .extrinsics import ANTENNA_IN_BASE, BASE_SENSOR
 from .geometry import pose_matrix
 
 CLOUD_FIELDS9 = ("x", "y", "z", "intensity", "t", "reflectivity", "ring", "ambient", "range")
@@ -298,9 +299,6 @@ def dump_json(d):
 # every second frame of a forward-looking wedge).
 MULT_RECORDER_CFG = {"kf_min_dist_m": 0.5, "kf_min_angle_deg": 5.0, "kf_max_interval_s": 10.0,
                      "kf_still_dist_m": 0.1, "kf_still_angle_deg": 2.0}
-# Extrinsics of the Husky A200 (URDF of the 2026-11-30 bags; tf_static.yaml of the sessions that have it agrees)
-DEFAULT_T_BASE_SCAN = [0.0062, 0.0, 0.825, 0.0, 0.0, 0.0, 1.0]
-DEFAULT_ANTENNA_IN_BASE = [0.52487, 0.0, 0.49639]
 
 
 def cloud_fov_deg(xyz):
@@ -414,8 +412,8 @@ def generate_session(ms, out_root, name=None, interval=None, robot="husky_a200",
         Tbs = tf[0]
         src.append("tf_static.yaml base_link->os_sensor")
     else:
-        Tbs = tq_matrix(DEFAULT_T_BASE_SCAN)
-        src.append("default T_base_scan (2026-11-30 URDF)")
+        Tbs = tq_matrix(BASE_SENSOR)
+        src.append("default T_base_scan (2026-12-16 URDF)")
     if antenna_in_base is not None:
         ant = list(antenna_in_base)
         src.append("antenna_in_base given")
@@ -423,8 +421,8 @@ def generate_session(ms, out_root, name=None, interval=None, robot="husky_a200",
         ant = [float(v) for v in tf[1]]
         src.append("tf_static.yaml base_link->gps_link")
     else:
-        ant = list(DEFAULT_ANTENNA_IN_BASE)
-        src.append("default antenna (2026-11-30 URDF)")
+        ant = list(ANTENNA_IN_BASE)
+        src.append("default antenna (2026-12-16 URDF)")
     Tsb = inv(Tbs)
     extr = {"T_base_scan": tq_list(Tbs), "gnss_antenna_in_base": [round(float(v), 6) for v in ant],
             "source": ", ".join(src)}

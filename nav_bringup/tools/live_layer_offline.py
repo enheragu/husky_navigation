@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """DEV tool: the live traversability layer (nav_bringup.live_layer) offline on decoded scan segments
 (tools/extract_scans.py) with a FAST-LIO trajectory (lidar_localization tools/record_fastlio.py odom_*.npz).
-No ROS. Timing per stage, false positives on the path the robot actually drove next, renders.
+No ROS. CPU time per stage (process time: not inflated by other jobs on the core), false positives on the path the robot actually drove next, renders.
 
   live_layer_offline.py --scans <seg.npz> --odom <fastlio_rec dir> --out <dir> [--update-every 2] [--render-every 5]
-      [--params live.yaml] [--max-scans N]
+      [--params live.yaml] [--max-scans N] [--every 2] [--near-out near.npz]
 
 False positives: at every update, the robot footprint (shrunk by --fp-margin) swept along the NEXT --ahead metres of
 the FAST-LIO trajectory; lethal cells there are cells the robot drove through moments later (unless a person / object
@@ -22,14 +22,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 for p in ("../src", "../../umh_map_builder/src", "../../map_session_logger/src"):
     sys.path.insert(0, os.path.join(HERE, p))
 
+from map_session_logger.extrinsics import T_BASE_IMU, T_BASE_SENSOR, T_IMU_SENSOR  # noqa: E402
 from map_session_logger.geometry import Trajectory, inv, pose_matrix, transform  # noqa: E402
 from nav_bringup import live_layer as LL  # noqa: E402
 from umh_map_builder import products as PRD  # noqa: E402
 from umh_map_builder import traversability as T  # noqa: E402
-
-T_IMU_SENSOR = pose_matrix(np.array([-0.006253, 0.011775, -0.007645]), np.array([0, 0, 0, 1.0]))
-T_BASE_IMU = pose_matrix(np.array([0.012453, -0.011775, 0.832645]), np.array([0, 0, 0, 1.0]))
-T_BASE_SENSOR = T_BASE_IMU @ T_IMU_SENSOR
 
 
 def load_odom(d):
@@ -137,12 +134,19 @@ def main():
     ap.add_argument("--render-every", type=float, default=5.0, help="seconds (0 = never)")
     ap.add_argument("--params")
     ap.add_argument("--max-scans", type=int, default=0)
+    ap.add_argument("--every", type=int, default=1, help="use every n-th scan (the node's process_every)")
+    ap.add_argument("--near-out", help="npz with the near-zone points of every update (world frame) and the poses")
     ap.add_argument("--ahead", type=float, default=4.0)
     ap.add_argument("--fp-margin", type=float, default=0.05)
     ap.add_argument("--map-root", default=os.environ.get("NAV_MAP_ROOT"), help="default $NAV_MAP_ROOT")
     ap.add_argument("--version", default="v0002")
     ap.add_argument("--session", default="husky_a200_2026-11-30_18h44m_fastlio")
+    ap.add_argument("--T-base-body", type=float, nargs=7, metavar="V", help="os_imu in base_link, x y z qx qy qz qw (default: the URDF's of 2026-12-16)")
     a = ap.parse_args()
+    if a.T_base_body:
+        global T_BASE_IMU, T_BASE_SENSOR
+        T_BASE_IMU = pose_matrix(np.array(a.T_base_body[:3]), np.array(a.T_base_body[3:]))
+        T_BASE_SENSOR = T_BASE_IMU @ T_IMU_SENSOR
     if not a.map_root:
         ap.error("--map-root not given and NAV_MAP_ROOT not set (source dev/dev_env.sh)")
     os.makedirs(a.out, exist_ok=True)
@@ -156,6 +160,17 @@ def main():
     XYZ, TC = z["xyz"], z["t_ns"]
     n_rings, n_cols = XYZ.shape[1], XYZ.shape[2]
     layer = LL.LiveLayer(params, T_base_sensor=T_BASE_SENSOR)
+    near_t = {"near_scan": [], "near_points": []}            # the near zone's own share of add_scan / update
+    for name in near_t:
+        def timed(fn, acc):
+            def w(*a, **k):
+                tic = time.process_time()
+                out = fn(*a, **k)
+                acc.append(time.process_time() - tic)
+                return out
+            return w
+        setattr(layer, "_" + name if name == "near_scan" else name, timed(getattr(layer, "_" + name if name == "near_scan"
+                                                                             else name), near_t[name]))
     static = None
     if a.session:
         static = StaticMap(a.map_root, a.version, a.session, traj, stamps[0], stamps[-1])
@@ -165,11 +180,12 @@ def main():
     fp_static = {}
     timing = {"filter_deskew": [], "add_scan": [], "update": []}
     rows = []
+    near_rec = {"t": [], "T_wb": [], "points": []}
     last_render = -1e9
     n = len(stamps) if a.max_scans <= 0 else min(a.max_scans, len(stamps))
     ring_idx = np.repeat(np.arange(n_rings), n_cols)
     col_idx = np.tile(np.arange(n_cols), n_rings)
-    for k in range(n):
+    for k in range(0, n, a.every):
         s = stamps[k]
         tcol = TC[k].astype(np.int64)
         tcol = np.where(tcol > 2e8, 0, tcol) / 1e9 + s
@@ -177,23 +193,27 @@ def main():
         Ts, ok = traj.interpolate(np.array([s, t_end, s + 0.05]), max_gap=0.25)
         if not ok.all():
             continue
-        tic = time.time()
+        tic = time.process_time()
         P = XYZ[k].reshape(-1, 3).astype(np.float64)
-        keep = layer.filter_scan(P)
+        keep, coarse = layer.scan_masks(P)
         Ws0, Ws1, Wmid = Ts[0] @ T_IMU_SENSOR, Ts[1] @ T_IMU_SENSOR, Ts[2] @ T_IMU_SENSOR
         Pw = LL.deskew_scan(P[keep], col_idx[keep], tcol, Ws0, Ws1, s, t_end)
         Ps = transform(inv(Wmid), Pw)
-        timing["filter_deskew"].append(time.time() - tic)
-        tic = time.time()
-        st = layer.add_scan(Pw, Wmid, P_sensor=Ps, ring=ring_idx[keep], n_rings=n_rings, t=s)
+        timing["filter_deskew"].append(time.process_time() - tic)
+        tic = time.process_time()
+        st = layer.add_scan(Pw, Wmid, P_sensor=Ps, ring=ring_idx[keep], n_rings=n_rings, t=s, coarse=coarse)
         T_wb = Ts[1] @ inv(T_BASE_IMU)
         layer.add_pose(t_end, T_wb)
-        timing["add_scan"].append(time.time() - tic)
-        if k % a.update_every:
+        timing["add_scan"].append(time.process_time() - tic)
+        if (k // a.every) % a.update_every:
             continue
-        tic = time.time()
+        tic = time.process_time()
         res = layer.update(T_wb)
-        timing["update"].append(time.time() - tic)
+        timing["update"].append(time.process_time() - tic)
+        if a.near_out and res.get("near") is not None:
+            near_rec["t"].append(s)
+            near_rec["T_wb"].append(T_wb)
+            near_rec["points"].append(res["near"].astype(np.float32))
         # future path of the robot (next a.ahead metres)
         tf = np.arange(t_end, t_end + 30.0, 0.1)
         Tf, okf = traj.interpolate(tf, max_gap=0.25)
@@ -252,8 +272,19 @@ def main():
     summ["fp_cells_static_class"] = fp_static
     summ["static_alignment_rms_m"] = static.rms if static is not None else None
     summ["fp_times"] = [(r["t"], r["fp_cells"], r["fp_min_dist_m"]) for r in fpu][:200]
-    summ["cpu_cores_at_10hz"] = round(10 * (np.median(timing["filter_deskew"]) + np.median(timing["add_scan"])) +
-                                      10.0 / a.update_every * np.median(timing["update"]), 3) if timing["update"] else None
+    for k, v in near_t.items():
+        if v:
+            summ[k] = {"mean_ms": round(1e3 * float(np.mean(v)), 1), "n": len(v)}
+    hz = 10.0 / a.every
+    if near_t["near_scan"]:
+        summ["near_cores"] = round(hz * float(np.mean(near_t["near_scan"])) +
+                                   hz / a.update_every * float(np.mean(near_t["near_points"] or [0.0])), 3)
+    summ["cpu_cores"] = round(hz * (np.mean(timing["filter_deskew"]) + np.mean(timing["add_scan"])) +
+                              hz / a.update_every * np.mean(timing["update"]), 3) if timing["update"] else None
+    if a.near_out and near_rec["t"]:
+        np.savez_compressed(a.near_out, t=np.array(near_rec["t"]), T_wb=np.array(near_rec["T_wb"]),
+                            n=np.array([len(p) for p in near_rec["points"]]),
+                            points=np.concatenate(near_rec["points"]) if near_rec["points"] else np.zeros((0, 3)))
     with open(os.path.join(a.out, "summary.json"), "w") as f:
         json.dump({"summary": summ, "rows": rows}, f, indent=1)
     print(json.dumps({k: v for k, v in summ.items() if k != "fp_times"}, indent=1))
