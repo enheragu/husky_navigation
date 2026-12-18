@@ -11,10 +11,11 @@ when the robot has not).
 
     python3 -m nav_gui.basemap fetch --map-root "$NAV_MAP_ROOT" [--version v0005]
         [--zmin 16] [--zmax 20] [--pad-m 60] [--rate-s 1.2]
-fetches the tiles of the map version's web bounds (+ pad) once, sequentially and slowly (one request every rate_s),
-skipping the ones already there; a generic client name, nothing else is sent.
+fetches the tiles of the map version's bounds and the limits of the campus (+ pad) once, slowly (one request every rate_s, each for
+a block of up to 8 x 8 tiles), skipping the ones already there; a generic client name, nothing else is sent. Needs Pillow.
 """
 import argparse
+import io
 import json
 import math
 import os
@@ -28,6 +29,7 @@ ATTRIBUTION = "PNOA cedido por © Instituto Geográfico Nacional de España"
 LICENSE = "CC BY 4.0"
 USER_AGENT = "nav-gui-basemap/1.0 (offline tile cache)"
 R_EARTH = 6378137.0
+BLOCK = 8                                # tiles per side of a request
 HALF = math.pi * R_EARTH                 # EPSG:3857 half extent (m)
 
 
@@ -63,10 +65,13 @@ def padded(bounds, pad_m):
     return [[s - dlat, w - dlon], [n + dlat, e + dlon]]
 
 
-def wms_url(z, x, y, size=256):
+def wms_url(z, x, y, size=256, nx=1, ny=1):
+    """GetMap of the nx x ny tiles whose north-west one is (x, y)."""
     b = tile_bbox_3857(z, x, y)
+    e = tile_bbox_3857(z, x + nx - 1, y + ny - 1)
+    b = (b[0], e[1], e[2], b[3])
     return ("%s?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=%s&STYLES=&CRS=EPSG:3857&BBOX=%.3f,%.3f,%.3f,%.3f"
-            "&WIDTH=%d&HEIGHT=%d&FORMAT=image/jpeg" % (WMS, LAYER, b[0], b[1], b[2], b[3], size, size))
+            "&WIDTH=%d&HEIGHT=%d&FORMAT=image/jpeg" % (WMS, LAYER, b[0], b[1], b[2], b[3], size * nx, size * ny))
 
 
 def cache_dir(map_root):
@@ -93,8 +98,9 @@ def online_info():
 
 
 def fetch(map_root, bounds, zmin=16, zmax=20, rate_s=1.2, log=print, opener=None):
-    """Fetch the missing tiles of bounds (already padded) for zooms zmin..zmax into the cache; one request at a time,
-    at most one every rate_s seconds. Writes meta.json at the end. Returns the meta dict."""
+    """Fetch the missing tiles of bounds (already padded) for zooms zmin..zmax into the cache; one request (a block of
+    tiles) at a time, at most one every rate_s seconds. Writes meta.json at the end. Returns the meta dict."""
+    from PIL import Image
     d = cache_dir(map_root)
     os.makedirs(d, exist_ok=True)
     op = opener or urllib.request.build_opener()
@@ -102,34 +108,40 @@ def fetch(map_root, bounds, zmin=16, zmax=20, rate_s=1.2, log=print, opener=None
     t_last = 0.0
     t0 = time.time()
     for z in range(zmin, zmax + 1):
+        blocks = {}
         for x, y in tiles_in(bounds, z):
             path = os.path.join(d, str(z), str(x), "%d.jpg" % y)
             if os.path.exists(path) and os.path.getsize(path) > 0:
                 skipped += 1
-                continue
+            else:
+                blocks.setdefault((x // BLOCK, y // BLOCK), []).append((x, y, path))
+        for todo in blocks.values():
+            x0, y0 = min(t[0] for t in todo), min(t[1] for t in todo)
+            nx, ny = max(t[0] for t in todo) - x0 + 1, max(t[1] for t in todo) - y0 + 1
             wait = rate_s - (time.monotonic() - t_last)
             if wait > 0:
                 time.sleep(wait)
             t_last = time.monotonic()
-            req = urllib.request.Request(wms_url(z, x, y), headers={"User-Agent": USER_AGENT})
+            req = urllib.request.Request(wms_url(z, x0, y0, nx=nx, ny=ny), headers={"User-Agent": USER_AGENT})
             try:
-                with op.open(req, timeout=30) as r:
+                with op.open(req, timeout=60) as r:
                     data = r.read()
                     ctype = r.headers.get("Content-Type", "")
+                if not ctype.startswith("image/"):
+                    raise ValueError("not an image (%s)" % ctype)
+                im = Image.open(io.BytesIO(data)).convert("RGB")
+                if im.size != (256 * nx, 256 * ny):
+                    raise ValueError("image of %d x %d px" % im.size)
             except Exception as e:                       # noqa: BLE001 (network errors: counted, retried next run)
-                failed += 1
-                log("tile %d/%d/%d failed: %s" % (z, x, y, e))
+                failed += len(todo)
+                log("%d tiles from %d/%d/%d failed: %s" % (len(todo), z, x0, y0, e))
                 continue
-            if not ctype.startswith("image/"):
-                failed += 1
-                log("tile %d/%d/%d: not an image (%s)" % (z, x, y, ctype))
-                continue
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            tmp = path + ".tmp"
-            with open(tmp, "wb") as f:
-                f.write(data)
-            os.replace(tmp, path)
-            got += 1
+            for x, y, path in todo:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                u, v = 256 * (x - x0), 256 * (y - y0)
+                im.crop((u, v, u + 256, v + 256)).save(path + ".tmp", "JPEG", quality=90)
+                os.replace(path + ".tmp", path)
+                got += 1
         log("z%d done (%d fetched, %d already there, %d failed so far)" % (z, got, skipped, failed))
     n = nbytes = 0
     for root, _, files in os.walk(d):
@@ -149,11 +161,24 @@ def fetch(map_root, bounds, zmin=16, zmax=20, rate_s=1.2, log=print, opener=None
 
 
 def version_bounds(map_root, version):
+    """Bounds of everything the page draws of a map version: what is mapped, its layers and the limits of the campus."""
     if version in (None, "", "LATEST"):
         with open(os.path.join(map_root, "LATEST")) as f:
             version = f.read().strip()
-    with open(os.path.join(map_root, version, "products", "web", "meta.json")) as f:
-        return json.load(f)["bounds"], version
+    web = os.path.join(map_root, version, "products", "web")
+    with open(os.path.join(web, "meta.json")) as f:
+        meta = json.load(f)
+    boxes = [meta["bounds"]] + [v["bounds"] for v in meta.get("layers", {}).values() if v.get("bounds")]
+    if meta.get("perimeter"):
+        with open(os.path.join(web, meta["perimeter"])) as f:
+            pts = _points([g["geometry"]["coordinates"] for g in json.load(f)["features"]])
+        boxes.append([[min(p[1] for p in pts), min(p[0] for p in pts)], [max(p[1] for p in pts), max(p[0] for p in pts)]])
+    return [[min(b[0][k] for b in boxes) for k in (0, 1)], [max(b[1][k] for b in boxes) for k in (0, 1)]], version
+
+
+def _points(c):
+    """The [lon, lat] points of nested GeoJSON coordinates."""
+    return [c] if c and isinstance(c[0], (int, float)) else [p for q in c for p in _points(q)]
 
 
 def main(argv=None):
@@ -161,7 +186,7 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd")
     f = sub.add_parser("fetch", help="fetch the campus tiles once into <map_root>/cache/pnoa")
     f.add_argument("--map-root", required=True)
-    f.add_argument("--version", default="LATEST", help="map version whose web bounds are fetched")
+    f.add_argument("--version", default="LATEST", help="map version whose bounds (and campus limits) are fetched")
     f.add_argument("--bounds", default="", help="south,west,north,east instead of the version's bounds")
     f.add_argument("--zmin", type=int, default=16)
     f.add_argument("--zmax", type=int, default=20)

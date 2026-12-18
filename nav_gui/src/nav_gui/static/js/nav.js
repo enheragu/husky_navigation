@@ -18,22 +18,28 @@
  *
  * v4 (2026-12-03, UX review): two views, remembered per browser — «Operación» (driving and watching; the default on a
  * phone / touch screen) and «Avanzado» (developer: analysis layers, modes, details, debugging, route and point
- * management); one «Capas» control (ONE background: robot map / PNOA aerial photo / OSM / none; «Caminos del robot»;
+ * management); one «Capas» control (ONE background: robot map / PNOA aerial photo / OSM / none; «Por dónde puede ir»;
  * «Puntos»; analysis layers only in Avanzado; a legend of what is on the map); essentials always drawn (robot, routes,
  * obstacles near the robot); a tap in idle chooses the destination and a single-destination preview leaves the
  * picking mode («Cambiar destino»); «Volver al lab», «Marcar» (a door by two taps A / B, an obstacle, a point), «Seguir
  * robot» (on by default in Operación, back after 8 s) and «⚑ Incidencia» always on screen; a stale-data watchdog (grey
  * after 3 s without data); the last route sent, marked points and routes synchronised between browsers.
+ *
+ * v5 (2026-12-17): one box for every explanation (never a native title) and one rule to close whatever is open over the
+ * page (its ✕, its button, a click outside, Esc; only with nothing open is Esc the STOP); a strip over the card with the
+ * speed, its limit and why, what is left, GNSS and the map session, in both views; two dead-men (slow / fast).
  */
 (function () {
     'use strict';
     var CFG = window.NAV_CONFIG || {};
     var WEB = CFG.web || null;
     var VER = CFG.map_version || '';
-    var DL = CFG.deadman_label || 'L2';
-    var ES = window.NAV_ES || { help: {}, act: {}, off: {}, ask: {}, info: {}, modes: {}, kinds: {} };
+    var DL = CFG.deadman_label || 'L2', DLF = CFG.deadman_fast_label || 'R2';      // the slow (or only) dead-man, the fast one
+    var ES = window.NAV_ES || { help: {}, act: {}, off: {}, ask: {}, info: {}, state: { loc: {}, bat: {} }, modes: {}, kinds: {} };
     var ROBOT_W = CFG.robot_width_m || 0.67;
     var $ = function (id) { return document.getElementById(id); };
+    function twoSpeeds() { var g = S.live && S.live.gate; return !!(g && g.deadman && g.deadman.two_speeds); }
+    function dl() { return twoSpeeds() ? DL + ' o ' + DLF : DL; }      // the trigger(s) to hold
     function T(tpl, o) { return String(tpl || '').replace(/\{(\w+)\}/g, function (m, k) { return o && o[k] !== undefined ? o[k] : m; }); }
     var TOKEN = (function () {
         var t = null;
@@ -51,8 +57,12 @@
         if (/Android|iPhone|Mobile/.test(ua)) return 'móvil';
         return 'ordenador';
     })();
+    // the phone layout (nav.css): a phone, or a touch tablet held upright; sideways a touch screen keeps the desktop one, 44 px
+    var NARROW_Q = '(max-width: 760px), (pointer: coarse) and (orientation: portrait) and (max-width: 1100px)';
+    var NARROW = window.matchMedia ? window.matchMedia(NARROW_Q) : { matches: window.innerWidth <= 760 };
+    var COARSE = window.matchMedia ? window.matchMedia('(pointer: coarse)') : { matches: false };       // a finger
     var PHONE = (function () {      // a phone or touch screen: «Operación» by default, the phone layout
-        try { return window.matchMedia('(max-width: 760px)').matches || window.matchMedia('(pointer: coarse)').matches; } catch (e) { return window.innerWidth <= 760; }
+        try { return NARROW.matches || COARSE.matches; } catch (e) { return window.innerWidth <= 760; }
     })();
 
     var S = {
@@ -61,7 +71,7 @@
         buildings: [], entrances: [], pois: [], routes: [], card: null, cardSig: '', actSig: '', lastLiveKey: null,
         clientErrors: [], hoverT: null, hoverBusy: false,
         hist: [], choose: null, selStop: null, ctl: { owner: null, mine: false, free: true }, husky: null, pingT: 0,
-        pressT: null, pressFired: false,
+        pressT: null, pressFired: false, tip: null, boxClick: null,
         view: null, lay: null, lastRx: Date.now(), hb: false, stale: false, followWanted: false, followT: null, lastGo: null,
         mstate: undefined, prevRes: null, popT: 0, clickSkipT: 0, comp: null, occRaw: null, locHist: [], cardKey: null
     };
@@ -88,11 +98,11 @@
         c.appendChild(t);
         setTimeout(function () { t.style.opacity = '0'; setTimeout(function () { t.remove(); }, 300); }, ms || 4000);
     }
-    function setLevel(el, level, text, title) {
+    function setLevel(el, level, text, tip) {      // tip: what it means now (data-tip: its explanation, instead of a fixed one)
         if (!el) return;
         el.setAttribute('data-level', level || 'unknown');
         if (text !== undefined && el.textContent !== text) el.textContent = text;
-        if (title !== undefined) el.title = title;
+        if (tip !== undefined) el.setAttribute('data-tip', tip);
     }
     function fmt(v, n, unit) { return (v === null || v === undefined || isNaN(v)) ? '—' : Number(v).toFixed(n) + (unit || ''); }
     function esc(s) { return String(s === undefined || s === null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
@@ -147,6 +157,7 @@
         return r;
     }
     function command(path, body) { S.cmdT = Date.now(); return api(path, body || {}).then(say); }
+    function stopNow() { command('/api/stop', {}); }
     // «⚑ Incidencia» (always on screen; any browser may save one): saved at once, a note can be added afterwards
     function saveIncident() {
         S.cmdT = Date.now();
@@ -164,20 +175,17 @@
     }
 
     // ── Self-explanatory controls (strings_es.js) ─────────────────────
-    function actHelp(a) { var x = ES.act[a]; return x ? x[1] : ''; }
+    // ONE box (#help-bubble) for every explanation, never a native title (it cannot be placed, styled or closed):
+    // - passive: the mouse rests on a control, or Tab reaches it. It goes with the pointer, a click, a key or a scroll, and
+    //   does not count as open: Esc is still the STOP;
+    // - pinned (with a ✕): the text of an ⓘ, or a long press with a finger. Closed as any other box (closeBoxes).
+    var HELP_SEL = '[data-help], [data-tip], [data-action], [data-info]';
+    function helpHost(t) { return t && t.closest ? t.closest(HELP_SEL) : null; }
     function helpOf(el) {
         if (!el || !el.getAttribute) return '';
-        var k = el.getAttribute('data-help'), t = k ? ES.help[k] : '';
-        if (!t && el.getAttribute('data-action')) t = actHelp(el.getAttribute('data-action'));
-        if (!t && el.getAttribute('data-info')) t = ES.help.info;
+        var t = el.getAttribute('data-tip') || ES.help[el.getAttribute('data-help')] || (ES.act[el.getAttribute('data-action')] || [])[1] || '';
         var why = el.getAttribute('aria-disabled') === 'true' ? el.getAttribute('data-why') : '';
-        return (t || '') + (why ? '\nAhora no: ' + why : '');
-    }
-    function applyHelp(root) {
-        (root || document).querySelectorAll('[data-help], [data-action], [data-info]').forEach(function (el) {
-            var t = helpOf(el);
-            if (t && el.title !== t) el.title = t;
-        });
+        return T(t, { dl: dl() }) + (why ? '\nAhora no: ' + why : '');
     }
     // An unavailable control stays tappable: it says why instead of acting (a disabled button would be silent)
     function setAvail(el, ok, why) {
@@ -185,50 +193,199 @@
         el.classList.toggle('is-off', !ok);
         if (ok) { el.removeAttribute('aria-disabled'); el.removeAttribute('data-why'); }
         else { el.setAttribute('aria-disabled', 'true'); el.setAttribute('data-why', why || ''); }
-        var t = helpOf(el);
-        if (t) el.title = t;
     }
-    function bubble(el, text) {
+    function showTip(el, text, pinned) {
+        hideTip();
+        if (!text || !el.getClientRects().length) return;
         var b = $('help-bubble');
-        if (!text) { b.hidden = true; return; }
-        b.textContent = text;
+        $('bubble-text').textContent = text;
+        b.classList.toggle('pinned', !!pinned);
         b.hidden = false;
-        var r = el.getBoundingClientRect(), w = Math.min(320, window.innerWidth - 16);
-        b.style.maxWidth = w + 'px';
-        var left = Math.max(8, Math.min(window.innerWidth - w - 8, r.left + r.width / 2 - w / 2));
-        b.style.left = left + 'px';
-        var below = r.bottom + 8, h = b.offsetHeight;
-        b.style.top = (below + h < window.innerHeight - 8 ? below : Math.max(8, r.top - h - 8)) + 'px';
-        clearTimeout(S.bubbleT);
-        S.bubbleT = setTimeout(function () { b.hidden = true; }, Math.max(5000, text.length * 70));
+        placeTip(b, el);
+        S.tip = { el: el, pinned: !!pinned };
+        S.tipGone = setInterval(function () { if (!el.getClientRects().length) hideTip(); }, 200);      // its control went away (a card repainted)
+    }
+    function hideTip() {
+        clearTimeout(S.tipWait);
+        clearInterval(S.tipGone);
+        S.tip = null;
+        $('help-bubble').hidden = true;
+    }
+    function pinned() { return !!(S.tip && S.tip.pinned); }
+    function followTip() {               // something scrolled or changed size: a pinned text stays beside its control while that is in view
+        if (!S.tip) return;
+        var box = S.tip.el.closest('.lay-panel, .side'), q = box && box.getBoundingClientRect(), r = S.tip.el.getBoundingClientRect();
+        if (!S.tip.pinned || (q && (r.bottom < q.top || r.top > q.bottom))) hideTip(); else placeTip($('help-bubble'), S.tip.el);
+    }
+    // Beside the control and inside the window: next to the whole menu or panel it is in (never over its neighbours), else
+    // below or above it; never over STOP
+    function placeTip(b, el) {
+        var m = 8, W = window.innerWidth, H = window.innerHeight, r = el.getBoundingClientRect(), st = $('stop-btn').getBoundingClientRect();
+        b.style.left = b.style.top = '0px';
+        b.style.maxWidth = Math.min(b.classList.contains('pinned') ? 380 : 300, W - 2 * m) + 'px';
+        var w = b.offsetWidth, h = b.offsetHeight, box = el.closest('.goto-menu, .lay-panel, .side'), q = box && box.getBoundingClientRect();
+        var cx = Math.max(m, Math.min(W - w - m, r.left + r.width / 2 - w / 2)), cy = Math.max(m, Math.min(H - h - m, r.top + r.height / 2 - h / 2));
+        var P = [[cx, r.bottom + m], [cx, r.top - m - h], [r.right + m, cy], [r.left - m - w, cy]];
+        if (q) P = [[q.left - m - w, cy], [q.right + m, Math.max(cy, Math.min(q.top, H - h - m))]].concat(P);
+        var ok = P.filter(function (p) {
+            var R = p[0] + w, B = p[1] + h;
+            return p[0] >= m && p[1] >= m && R <= W - m + 1 && B <= H - m + 1 && !(p[0] < st.right + 4 && R > st.left - 4 && p[1] < st.bottom + 4 && B > st.top - 4);
+        })[0] || [cx, m];
+        b.style.left = ok[0] + 'px';
+        b.style.top = ok[1] + 'px';
     }
     function initHelp() {
-        applyHelp(document);
+        var on = function (ev, fn) { document.addEventListener(ev, fn, true); }, over = null, down = null, tab = false;
+        function passiveOff() { clearTimeout(S.tipWait); if (S.tip && !S.tip.pinned) hideTip(); }
+        function wait(el) { S.tipWait = setTimeout(function () { if (!pinned()) showTip(el, helpOf(el)); }, 600); }
+        on('pointerover', function (e) {
+            if (e.pointerType !== 'mouse') return;
+            var el = helpHost(e.target);
+            if (el === over || (down && Math.hypot(e.clientX - down[0], e.clientY - down[1]) < 6)) return;     // just clicked: no text over it
+            over = el; down = null;
+            passiveOff();
+            if (el && !e.buttons) wait(el);
+        });
+        on('pointerout', function (e) { if (!e.relatedTarget) { over = null; passiveOff(); } });
+        on('focusin', function (e) { passiveOff(); if (tab && helpHost(e.target)) wait(helpHost(e.target)); });
+        on('keydown', function (e) { tab = e.key === 'Tab'; passiveOff(); });
+        on('scroll', function (e) { clearTimeout(S.tipWait); if (S.tip && e.target.contains && e.target.contains(S.tip.el)) followTip(); });
+        window.addEventListener('resize', followTip);
         // long press (touch / pen) on any control with help: show it, and swallow the click that follows
-        document.addEventListener('pointerdown', function (e) {
-            if (e.pointerType === 'mouse') return;
-            var el = e.target.closest ? e.target.closest('[data-help], [data-action], [data-info], .leaflet-control a') : null;
-            if (!el) return;
+        on('pointerdown', function (e) {
+            tab = false;
             S.pressFired = false;
             clearTimeout(S.pressT);
-            S.pressT = setTimeout(function () { S.pressFired = true; bubble(el, helpOf(el) || el.title); }, 550);
-        }, true);
-        ['pointerup', 'pointercancel', 'pointermove'].forEach(function (ev) {
-            document.addEventListener(ev, function (e) { if (ev !== 'pointermove' || Math.abs(e.movementX || 0) + Math.abs(e.movementY || 0) > 6) clearTimeout(S.pressT); }, true);
+            passiveOff();
+            if (e.pointerType === 'mouse') { down = [e.clientX, e.clientY]; return; }
+            var el = helpHost(e.target);
+            if (el) S.pressT = setTimeout(function () {
+                S.pressFired = true;
+                if (el.id === 'stop-btn') stopNow(); else showTip(el, helpOf(el), true);     // STOP held down is a STOP, never its help
+            }, 550);
         });
-        document.addEventListener('click', function (e) {
+        ['pointerup', 'pointercancel', 'pointermove'].forEach(function (ev) {
+            on(ev, function (e) { if (ev !== 'pointermove' || Math.abs(e.movementX || 0) + Math.abs(e.movementY || 0) > 6) clearTimeout(S.pressT); });
+        });
+        on('click', function (e) {
             if (S.pressFired) { S.pressFired = false; e.preventDefault(); e.stopPropagation(); return; }
-            var off = e.target.closest ? e.target.closest('[aria-disabled="true"]') : null;
+            if (!e.target.closest) return;
+            var inf = e.target.closest('[data-info]'), again = inf && S.tip && S.tip.el === inf;
+            if (closeBoxes(e.target)) S.boxClick = e;
+            var off = e.target.closest('[aria-disabled="true"]');
             if (off) { e.preventDefault(); e.stopPropagation(); toast(off.getAttribute('data-why') || 'No disponible ahora', 'info', 5000); return; }
-            var inf = e.target.closest ? e.target.closest('[data-info]') : null;
             if (inf) {
                 e.preventDefault(); e.stopPropagation();
-                bubble(inf, T(ES.info[inf.getAttribute('data-info')], { min: Math.round((CFG.control_timeout_s || 600) / 60) }));
+                if (again) hideTip(); else showTip(inf, T(ES.info[inf.getAttribute('data-info')], { dl: dl(), min: Math.round((CFG.control_timeout_s || 600) / 60) }), true);
             }
-        }, true);
-        document.addEventListener('contextmenu', function (e) {      // no browser menu after a long press on a control
-            if (e.target.closest && e.target.closest('button, [data-help], [data-action]')) e.preventDefault();
         });
+        document.addEventListener('contextmenu', function (e) {      // no browser menu after a long press on a control
+            if (e.target.closest && e.target.closest('button, ' + HELP_SEL)) e.preventDefault();
+        });
+        $('bubble-close').addEventListener('click', hideTip);
+    }
+
+    // ── What can be open over the page ────────────────────────────────
+    // Each box and the button that opens it. All close in the same ways: their button again, their ✕, a click anywhere else
+    // (which still does what it does, except on the map: there it only closes) and Esc, which is the STOP only with nothing open
+    var BOXES = { 'help-pop': 'help-btn', 'goto-menu': 't-goto-menu', 'mark-menu': 't-mark', 'lay-panel': 'lay-btn' };
+    function setBox(id, open) {
+        var b = $(id), o = $(BOXES[id]);
+        if (!b || !o || b.hidden === !open) return;
+        if (!open && b.contains(document.activeElement)) o.focus();
+        b.hidden = !open;
+        o.setAttribute('aria-expanded', String(!!open));
+        o.classList.toggle('open', !!open);
+        if (id === 'lay-panel' && open) renderLayerPanel();
+        if (id === 'goto-menu' && !open) savedMenu(false);
+        placeBoxes();
+    }
+    function closeBoxes(clicked) {       // clicked: what was clicked (its own box stays); none: every one. How many closed
+        var n = 0, has = function (el) { return !!(clicked && el && el.contains(clicked)); };
+        Object.keys(BOXES).forEach(function (id) {
+            if (!$(id) || $(id).hidden || has($(id)) || has($(BOXES[id]))) return;
+            setBox(id, false);
+            n++;
+        });
+        if (pinned() && !has($('help-bubble')) && !has(S.tip.el)) { hideTip(); n++; }
+        return n;
+    }
+    // What floats over the map keeps clear of the rest (18-dic audit: the «?» box covered the toolbar and «⚑ Incidencia», the
+    // menus «⚑ Incidencia», the line under the toolbar its second row): the «?» box, the «Capas» panel and the menus end
+    // above STOP and «⚑ Incidencia» when they reach that column, and scroll; the «?» box, the map hint and the edit banner
+    // start below the toolbar, however many rows it takes; a menu never leaves the map on the right
+    function placeBoxes() {
+        var h = $('help-pop'), p = $('lay-panel'), mc = $('map-card'), m = mc.getBoundingClientRect(), st = $('stop-btn').getBoundingClientRect();
+        var inc = $('incident-btn').getBoundingClientRect(), colR = Math.max(st.right, inc.right) + 8, colT = Math.min(st.top, inc.top) - 8;
+        var keep = Array.prototype.map.call(mc.querySelectorAll('#t-center, .leaflet-control-scale, .leaflet-control-attribution'),
+            function (e) { return e.getBoundingClientRect(); }).filter(function (r) { return r.width > 0; });
+        var low = function (left, right) {      // right given (a menu): nor over «Seguir robot», the scale or the credits (18-dic: a phone sideways)
+            var y = left < colR ? colT : m.bottom - 8;
+            if (right != null) keep.forEach(function (r) { if (right > r.left - 8 && left < r.right + 8) y = Math.min(y, r.top - 8); });
+            return y;
+        };
+        var tb = $('map-tools').getBoundingClientRect().bottom, lb = $('lay-btn') ? $('lay-btn').getBoundingClientRect().bottom : tb;
+        // a touch screen: a popup of the map opens clear of the toolbar (Leaflet pans the map for it)
+        if (COARSE.matches) L.Popup.prototype.options.autoPanPaddingTopLeft = L.point(8, Math.max(8, Math.round(tb - m.top + 8)));
+        var under = Math.max(tb, lb) + 6;
+        var w = Math.min(430, m.width - 16), left = m.right - w - 8;
+        if (left < colR && colT - under < 200 && m.right - colR - 8 >= 260) { left = colR; w = m.right - colR - 8; }     // a short map: beside STOP
+        h.style.width = w + 'px';
+        h.style.left = left + 'px';
+        h.style.top = under + 'px';
+        h.style.maxHeight = Math.max(120, low(left) - under) + 'px';
+        ['map-hint', 'edit-banner'].forEach(function (id) { $(id).style.top = Math.round(tb - m.top + 6) + 'px'; });
+        if (p && !p.hidden) {
+            p.style.top = '';
+            var r = p.getBoundingClientRect(), dy = 0;
+            Array.prototype.forEach.call($('map-tools').children, function (c) {      // the toolbar's second row (search) under it
+                var q = c.getBoundingClientRect();
+                if (q.width && q.right > r.left - 4 && q.bottom + 6 > r.top) dy = Math.max(dy, q.bottom + 6 - r.top);
+            });
+            if (dy) { p.style.top = Math.round(p.offsetTop + dy) + 'px'; r = p.getBoundingClientRect(); }
+            p.style.maxHeight = Math.max(120, Math.round(low(r.left) - r.top)) + 'px';
+        }
+        ['goto-menu', 'mark-menu'].forEach(function (id) {         // the menus of the toolbar: they scroll before covering STOP or ⚑
+            var g = $(id);
+            if (!g || g.hidden) return;
+            g.style.maxHeight = ''; g.style.left = '';
+            var q = g.getBoundingClientRect(), lr = $('lay-btn') && $('lay-btn').getBoundingClientRect();
+            var lim = lr && q.top < lr.bottom + 4 ? Math.min(m.right, lr.left) - 4 : m.right - 4, dx = 0;
+            if (q.right > lim) dx = lim - q.right;                                      // not off the map, not over «Capas»
+            if (q.left + dx < colR && colT - q.top < 160 && lim - colR >= q.width) dx = colR - q.left;     // a short map: beside STOP
+            if (dx) { g.style.left = Math.round(dx) + 'px'; q = g.getBoundingClientRect(); }
+            g.style.maxHeight = Math.max(120, Math.round(low(q.left, q.right) - q.top)) + 'px';
+        });
+    }
+    // Esc (and the card's way out under an urgent card) leaves the step the operator is in, never losing work silently: a
+    // point with unsaved changes asks; a destination or a drawing already made stays as a preview («Descartar ruta» removes
+    // it). Whether there was something to leave
+    function leaveMode() {
+        if (S.ui === 'poi' && S.poi) {
+            if (!poiDirtyOk()) return true;                             // «Cancelar»: still editing it, and no STOP
+            S.poi.dirty = false; uiBack({ force: true }); toast('Punto sin guardar: cancelado', 'info', 2000); return true;
+        }
+        if (S.ui === 'reloc') { uiBack(); return true; }
+        if (S.choose) { S.choose = null; renderCard(); return true; }
+        if (S.ui === 'pick' || S.ui === 'draw') { if (S.plan) setUi(null); else clearPlan(); return true; }
+        return false;
+    }
+    function textField(a) { return !!a && (a.tagName === 'TEXTAREA' || (a.tagName === 'INPUT' && !/^(checkbox|radio|button|file|submit)$/.test(a.type))); }
+    function listOpen(a) {               // a <select> whose list may be open (a browser that cannot tell: yes)
+        if (!a || a.tagName !== 'SELECT') return false;
+        try { return a.matches(':open'); } catch (e) { return true; }
+    }
+    function onEsc(e) {
+        var a = document.activeElement, n;
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.repeat) return;                                          // the key held down: once
+        n = closeBoxes();
+        if (map._popup && map.hasLayer(map._popup)) { map.closePopup(); n++; }
+        if (!n && leaveMode()) n = 1;                                  // a step on the map (point, destination, drawing, relocalizing): out
+        if (!n && (textField(a) || listOpen(a))) { a.blur(); $('map-tools').classList.remove('search-open'); n = 1; }
+        if (!n) stopNow();
+        else if (routeActive()) toast('Cerrado. Pulsa Esc otra vez para el STOP', 'info', 2500);
     }
 
     // ── Map ───────────────────────────────────────────────────────────
@@ -236,15 +393,17 @@
     var SNAP_COLOR = { ok: '#3fb950', adjusted: '#d29922', far: '#f85149' };
     var LOC_LEVEL = { OK: 'ok', DEGRADED: 'warn', OUT_OF_MAP: 'bad', LOST: 'bad' };
     var LOC_TEXT = { OK: 'Localizado', DEGRADED: 'Localización degradada', OUT_OF_MAP: 'Fuera del mapa', LOST: 'Localización perdida' };
+    function locText(loc) { return loc.status === 'OK' && loc.in_map === false ? 'Explorando' : LOC_TEXT[loc.status]; }
     var MISSION_ES = { IDLE: 'sin ruta', WAIT_LOCALIZATION: 'esperando localización', FOLLOWING: 'siguiendo la ruta', DETOUR: 'rodeando un obstáculo',
-        BLOCKED: 'bloqueada', PAUSED: 'en pausa', OVERRIDE: 'mando en uso', STOPPED_LOCALIZATION: 'parada por la localización', HELD: 'retenida',
+        BLOCKED: 'bloqueada', PAUSED: 'en pausa', OVERRIDE: 'mando en uso', STOPPED_LOCALIZATION: 'parada por la localización', HELD: 'retenida', ALIGNING: 'girando al rumbo final', DOOR_WAIT: 'esperando una puerta', DOOR_CROSSING: 'cruzando una puerta', PARKING: 'aparcando', LEAVING: 'saliendo del aparcamiento',
         SUCCEEDED: 'completada', FAILED: 'fallida', CANCELED: 'cancelada', REFUSED: 'rechazada' };
-    var GATE_ES = { ok: 'libre', route_limit: 'límite de ruta', degraded: 'loc. degradada', stop_latched: 'STOP',
-        e_stop: 'e_stop', joystick: 'mando', deadman_released: 'dead-man suelto', localization_stale: 'loc. sin datos',
+    var LOCK_ES = { none: 'ninguno', tentative: 'sin confirmar', confirmed: 'confirmado' };
+    var GATE_ES = { ok: 'libre', slow_trigger: 'despacio (' + DL + ')', route_limit: 'límite de ruta', degraded: 'loc. degradada', stop_latched: 'STOP',
+        e_stop: 'bloqueo e_stop', joystick: 'mando', deadman_released: 'gatillo suelto', localization_stale: 'loc. sin datos',
         obstacle_layer_stale: 'capa obst. sin datos', route_manager_stale: 'gestor sin datos', cmd_timeout: 'sin órdenes',
         route_manager_inactive: 'sin ruta activa', localization_lost: 'loc. perdida', localization_out_of_map: 'fuera del mapa', init: 'arrancando' };
     var KIND_ES = ES.kinds;
-    var KIND_ICON = { entrada: '🚪', puerta: '🚪', punto: '📍', home: '🏠', estrecho: '↔', obstaculo: '⚠' };      // text contexts (search list)
+    var KIND_ICON = { entrada: '🚪', puerta: '🚪', punto: '📍', home: '🏠', obstaculo: '⚠' };      // text contexts (search list)
     // map icons (small SVG, stroke = currentColor): one per kind; doors automatic (sliding) / manual (hinged)
     var SVG = {
         auto: '<rect x="3" y="5" width="7.5" height="14" rx="1"/><rect x="13.5" y="5" width="7.5" height="14" rx="1"/><path d="M8 12H4.5m1.5-2-2 2 2 2M16 12h3.5m-1.5-2 2 2-2 2"/>',
@@ -252,7 +411,6 @@
         entrada: '<path d="M11 4h9v16h-9"/><path d="M3 12h11m-3.5-3.5L14 12l-3.5 3.5"/>',
         home: '<path d="M4 11.5 12 4.5l8 7"/><path d="M6 10v10h12V10"/><path d="M10 20v-5h4v5"/>',
         punto: '<path d="M12 21s-6.5-6.6-6.5-11.2a6.5 6.5 0 0 1 13 0C18.5 14.4 12 21 12 21z"/><circle cx="12" cy="9.8" r="2.3"/>',
-        estrecho: '<path d="M4 4v16M20 4v16"/><path d="M7 12h10m-7.5-2.5L7 12l2.5 2.5m5-5L17 12l-2.5 2.5"/>',
         obstaculo: '<path d="M12 3.5 21.5 20h-19z"/><path d="M12 9.5v5"/><circle cx="12" cy="17.2" r=".9" fill="currentColor"/>'
     };
     function kindSvg(p) {
@@ -261,10 +419,10 @@
     }
     // the group (layer filter in «Capas» → Avanzado) a marked point belongs to, and the zoom it shows from: what people
     // marked never disappears when zooming out (it is grouped, renderMarks); only the OSM entrances do
-    var POI_GROUPS = [['lab', 0], ['entrada', 0], ['puerta', 0], ['obstaculo', 0], ['estrecho', 0], ['punto', 0], ['osm', 18]];
+    var POI_GROUPS = [['lab', 0], ['entrada', 0], ['puerta', 0], ['obstaculo', 0], ['punto', 0], ['osm', 18]];
     function poiGroup(p) {
-        if (p.kind === 'home') return 'lab';
-        return ['entrada', 'puerta', 'obstaculo', 'estrecho'].indexOf(p.kind) >= 0 ? p.kind : 'punto';
+        if (p.kind === 'home' || p.kind === 'aparcamiento') return 'lab';
+        return ['entrada', 'puerta', 'obstaculo'].indexOf(p.kind) >= 0 ? p.kind : 'punto';
     }
     function groupOn(g) {         // «Puntos» on, and (Avanzado) that kind's filter; OSM entrances: an Avanzado layer
         if (g === 'osm') return adv() && !!S.lay.adv.osment;
@@ -277,26 +435,44 @@
                   '" stroke="#fff" stroke-width="2" stroke-linejoin="round"/></svg>' });
     }
 
+    var ZMAX = 24, ZROBOT = 20.5;             // ~0.7 cm a pixel; «Seguir robot» comes at least this close (~30 m across a phone)
     function initMap() {
-        map = L.map('map', { zoomControl: false, maxZoom: 22, minZoom: 14, zoomSnap: 0.5 });
-        L.control.zoom({ zoomInTitle: ES.help.zoom_in, zoomOutTitle: ES.help.zoom_out }).addTo(map);
-        [['osm', 150], ['pnoa', 160], ['umh', 200], ['trav', 250], ['cover', 370], ['osmv', 380], ['cov', 390], ['graph', 400], ['occ', 420],
-         ['refs', 430], ['route', 450], ['marks', 590], ['robot', 650]].forEach(function (p) { map.createPane(p[0]).style.zIndex = p[1]; });
+        map = L.map('map', { zoomControl: false, maxZoom: ZMAX, minZoom: 14, zoomSnap: 0.5 });
+        L.control.zoom({ zoomInTitle: 'Acercar', zoomOutTitle: 'Alejar' }).addTo(map);
+        ['in', 'out'].forEach(function (k) {
+            var z = document.querySelector('.leaflet-control-zoom-' + k);
+            z.removeAttribute('title');
+            z.setAttribute('data-help', 'zoom_' + k);
+        });
+        map.attributionControl.setPrefix(false);
+        [['osm', 150], ['pnoa', 160], ['around', 165], ['umh', 200], ['conf', 230], ['air', 235], ['trav', 250], ['cover', 370], ['osmv', 380], ['cov', 390], ['graph', 400], ['occ', 420], ['lidar', 425],
+         ['refs', 430], ['route', 450], ['near', 470], ['marks', 590], ['robot', 650]].forEach(function (p) { map.createPane(p[0]).style.zIndex = p[1]; });
         map.getPane('occ').style.pointerEvents = 'none';
+        map.getPane('lidar').style.pointerEvents = 'none';
         var bounds = WEB ? L.latLngBounds(WEB.bounds) : null;
         L_.poiG = {};                          // the holders of the marked points, one per group (POI_GROUPS)
         if (WEB) {
             var q = '?v=' + encodeURIComponent(WEB.created_utc || '');
             var opt = function (pane) { return { pane: pane, maxNativeZoom: WEB.zoom_max, minNativeZoom: WEB.zoom_min,
-                                                 maxZoom: 22, bounds: bounds.pad(0.05), keepBuffer: 2 }; };
+                                                 maxZoom: ZMAX, bounds: bounds.pad(0.05), keepBuffer: 2 }; };
             L_.base = L.tileLayer('/map/' + VER + '/' + WEB.layers.base.url + q, L.extend(opt('umh'), { attribution: 'Mapa UMH (ARVC)' }));
             L_.trav = L.tileLayer('/map/' + VER + '/' + WEB.layers.trav.url + q, L.extend(opt('trav'), { opacity: 0.9 }));
-            L_.graphCase = L.geoJSON(null, { pane: 'graph', interactive: false, filter: function (f) { return f.properties.driven; }, style: caseStyle });
-            L_.graphLine = L.geoJSON(null, { pane: 'graph', style: graphStyle, onEachFeature: graphFeature });
-            L_.graph = L.layerGroup([L_.graphCase, L_.graphLine]);                    // «Caminos del robot» (applyLayers)
-            fetch('/map/' + VER + '/' + WEB.path_graph + q).then(function (r) { return r.json(); })
-                .then(function (d) { S.graphData = d; components(); L_.graphCase.addData(d); L_.graphLine.addData(d); })
-                .catch(function (e) { reportClient('fetch', 'path graph: ' + e); toast('No se pudieron cargar los caminos del mapa', 'error'); });
+            // «Por dónde puede ir»: the confidence map the routes are planned on; a map without it shows its path graph
+            if (WEB.layers.conf) L_.conf = L.tileLayer('/map/' + VER + '/' + WEB.layers.conf.url + q, L.extend(opt('conf'), { opacity: 0.6 }));
+            // paths supposed from the aerial photo, the aerial LiDAR and OSM, over the whole campus
+            // (on its own, all of them, to compare; over the confirmed map, only where that one has no way: air_only)
+            if (WEB.layers.air) ['air', 'air_only'].forEach(function (k) {
+                if (WEB.layers[k]) L_[k] = L.tileLayer('/map/' + VER + '/' + WEB.layers[k].url + q, L.extend(opt('air'), {
+                    opacity: 0.65, bounds: L.latLngBounds(WEB.layers.air.bounds || WEB.bounds) }));
+            });
+            if (!WEB.layers.conf) {
+                L_.graphCase = L.geoJSON(null, { pane: 'graph', interactive: false, filter: function (f) { return f.properties.driven; }, style: caseStyle });
+                L_.graphLine = L.geoJSON(null, { pane: 'graph', style: graphStyle, onEachFeature: graphFeature });
+                L_.graph = L.layerGroup([L_.graphCase, L_.graphLine]);                    // «Por dónde puede ir» (applyLayers)
+                fetch('/map/' + VER + '/' + WEB.path_graph + q).then(function (r) { return r.json(); })
+                    .then(function (d) { S.graphData = d; components(); L_.graphCase.addData(d); L_.graphLine.addData(d); })
+                    .catch(function (e) { reportClient('fetch', 'path graph: ' + e); toast('No se pudieron cargar los caminos del mapa', 'error'); });
+            }
             if (WEB.osm) {
                 L_.osm = L.geoJSON(null, { pane: 'osmv', style: osmStyle, onEachFeature: osmFeature,
                                            filter: function (f) { return f.geometry.type !== 'Point'; },
@@ -307,6 +483,16 @@
                     .then(function (d) { L_.osm.addData(d); L_.cov.addData(d); buildingIndex(d); })
                     .catch(function (e) { reportClient('fetch', 'osm: ' + e); toast('No se pudo cargar la capa OSM', 'error'); });
             }
+            if (WEB.perimeter) {            // the limits of the campus: always drawn
+                fetch('/map/' + VER + '/' + WEB.perimeter + q).then(function (r) { return r.json(); })
+                    .then(function (d) {
+                        L_.perim = L.geoJSON(d, { pane: 'osmv', interactive: false, attribution: esc(d.attribution || ''),
+                                                  style: { color: '#ff2d2d', weight: 3.5, opacity: 0.95, fill: false } }).addTo(map);
+                        aroundCampus(d, q);
+                        renderLayerPanel();
+                    })
+                    .catch(function (e) { reportClient('fetch', 'perimeter: ' + e); });
+            }
             if (WEB.cover || CFG.cover) L_.cover = L.geoJSON(null, { pane: 'cover', interactive: false, style: coverStyle });
         } else {
             toast('El mapa ' + VER + ' no tiene products/web (umh_map_build.py products --web-only): sin fondo', 'warning', 8000);
@@ -314,11 +500,12 @@
         L_.pnoa = pnoaLayer();
         POI_GROUPS.forEach(function (g) { L_.poiG[g[0]] = L.layerGroup().addTo(map); });
         if (CFG.osm_online) {
-            L_.osmOnline = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { pane: 'osm', maxZoom: 22,
+            L_.osmOnline = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { pane: 'osm', maxZoom: ZMAX,
                 maxNativeZoom: 19, attribution: '© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>' });
         }
         // live occupancy: always drawn as «obstacles near the robot»; the whole grid (free cells too) is an Avanzado layer
         L_.occ = L.imageOverlay('data:image/gif;base64,R0lGODlhAQABAAAAACw=', [[0, 0], [0, 0]], { pane: 'occ', opacity: 0.95 }).addTo(map);
+        L_.lidar = L.imageOverlay('data:image/gif;base64,R0lGODlhAQABAAAAACw=', [[0, 0], [0, 0]], { pane: 'lidar', opacity: 1.0 });
         L_.trail = L.polyline([], { color: '#ffa657', weight: 2.5, opacity: 0.9, interactive: false, pane: 'route' });
         var rp = { pane: 'route', interactive: false };
         L_.routeDone = L.polyline([], L.extend({ color: '#6e7681', weight: 7, opacity: 0.85 }, rp)).addTo(map);
@@ -328,11 +515,14 @@
         L_.detour = L.polyline([], L.extend({ color: '#f0883e', weight: 6, dashArray: '12 8', opacity: 0.95 }, rp)).addTo(map);
         L_.routeMarks = L.layerGroup().addTo(map);       // narrow-passage stretches and doors of the active route
         L_.previewMarks = L.layerGroup().addTo(map);     // ... and of the route preview
+        L_.localPlan = L.polyline([], { pane: 'near', interactive: false, color: '#ffffff', weight: 4, opacity: 0.95 }).addTo(map);
+        L_.drawn = L.layerGroup().addTo(map);            // the line the operator draws
         L_.wps = L.layerGroup().addTo(map);
         L_.reloc = L.layerGroup().addTo(map);
         L_.poiEdit = L.layerGroup().addTo(map);
         L_.ghost = L.layerGroup().addTo(map);
         robot.circle = L.circle([0, 0], { radius: 0.5, pane: 'robot', color: '#3fb950', weight: 1, fillOpacity: 0.15, interactive: false });
+        robot.body = L.polygon([], { pane: 'near', interactive: false, color: '#ffffff', weight: 2, fillColor: '#3fb950', fillOpacity: 0.35 });
         robot.marker = L.marker([0, 0], { icon: robotIcon('#3fb950'), pane: 'robot', interactive: false, keyboard: false });
 
         S.lay = layerPrefs();
@@ -342,7 +532,8 @@
         applyLayers();
         if (bounds) map.fitBounds(bounds); else map.setView([38.2767, -0.6902], 17);
         map.on('click', onMapClick);
-        map.on('contextmenu', function (e) { startPoi(null, [e.latlng.lat, e.latlng.lng], 'punto'); });
+        initDraw();
+        initRightPan();
         map.on('mousemove', onMouseMove);
         map.on('mouseout', function () { L_.ghost.clearLayers(); });
         map.on('dragstart', function () { followPause(); });
@@ -354,11 +545,11 @@
     }
 
     // ── Layers: one background, the robot's paths, «Puntos», analysis layers (Avanzado), a legend of what is on the map ──
-    var LAY_DEFAULT = { base: 'umh', paths: true, points: true, kinds: {}, adv: { trail: true, refs: true } };
+    var LAY_DEFAULT = { base: 'umh', paths: true, air: true, points: true, lidar: false, kinds: {}, adv: { trail: true, refs: true } };
     function layerPrefs() {
         var p = lsGet('navLayers3', null) || {};
-        var o = { base: p.base || LAY_DEFAULT.base, paths: p.paths !== undefined ? !!p.paths : true, points: p.points !== undefined ? !!p.points : true,
-                  kinds: p.kinds || {}, adv: p.adv || clone(LAY_DEFAULT.adv) };
+        var o = { base: p.base || LAY_DEFAULT.base, paths: p.paths !== undefined ? !!p.paths : true, air: p.air !== undefined ? !!p.air : true, points: p.points !== undefined ? !!p.points : true,
+                  lidar: !!p.lidar, kinds: p.kinds || {}, adv: p.adv || clone(LAY_DEFAULT.adv) };
         if (['umh', 'pnoa', 'osm', 'none'].indexOf(o.base) < 0 || (o.base === 'umh' && !WEB) || (o.base === 'osm' && !CFG.osm_online)) o.base = WEB ? 'umh' : 'pnoa';
         return o;
     }
@@ -371,28 +562,50 @@
         var b = S.lay.base, A = adv() ? S.lay.adv : {};
         want(L_.base, b === 'umh');
         want(L_.pnoa, b === 'pnoa');
+        want(L_.around, b === 'pnoa');
         want(L_.osmOnline, b === 'osm');
         want(L_.osm, b !== 'none');
         if (L_.osm) L_.osm.setStyle(osmStyle);
-        want(L_.graph, S.lay.paths);       // only the drawing: taps and routes use the paths all the same
+        want(L_.conf, S.lay.paths);        // only the drawing: taps and routes use it all the same
+        want(L_.air, S.lay.air && !(S.lay.paths && L_.air_only));
+        want(L_.air_only, S.lay.air && S.lay.paths);
+        want(L_.graph, S.lay.paths);
         want(L_.trav, !!A.trav);
         want(L_.cov, !!A.cov);
         want(L_.trail, !!A.trail);
         if (A.cover) loadCover();
         want(L_.cover, !!A.cover);
         map.getPane('refs').style.display = A.refs ? '' : 'none';
+        lidarWant();
         map.getContainer().setAttribute('data-base', b);
         paintOcc();
         buildingLabels();
         renderMarks();
         renderLayerPanel();
     }
+    // Round the campus the aerial photo is covered and only the outlines of the cadastre are drawn (as in the campus figure)
+    function aroundCampus(d, q) {
+        var holes = [];
+        (d.features || []).forEach(function (f) {
+            var g = f.geometry || {};
+            (g.type === 'Polygon' ? [g.coordinates] : g.type === 'MultiPolygon' ? g.coordinates : []).forEach(function (P) {
+                holes.push(P[0].map(function (c) { return [c[1], c[0]]; }));
+            });
+        });
+        if (!holes.length) return;
+        L_.around = L.layerGroup([L.polygon([[[37, -2], [37, 1], [40, 1], [40, -2]]].concat(holes), { pane: 'around', interactive: false, stroke: false, className: 'around-mask', fillOpacity: 1 })]);
+        applyLayers();
+        if (!WEB.parcels) return;
+        fetch('/map/' + VER + '/' + WEB.parcels + q).then(function (r) { return r.json(); })
+            .then(function (p) { L_.around.addLayer(L.geoJSON(p, { pane: 'around', interactive: false, style: { className: 'around-line', weight: 0.8, fill: false } })); })
+            .catch(function (e) { reportClient('fetch', 'parcels: ' + e); });
+    }
     function pnoaLayer() {        // the PNOA aerial photo: the robot's offline cache, else the IGN's WMS (needs internet)
         var p = CFG.pnoa || {}, att = esc(p.attribution || 'PNOA cedido por © Instituto Geográfico Nacional de España') + ' (CC BY 4.0)';
-        if (p.url) return L.tileLayer(p.url, { pane: 'pnoa', minNativeZoom: p.zmin || 16, maxNativeZoom: p.zmax || 19, maxZoom: 22,
+        if (p.url) return L.tileLayer(p.url, { pane: 'pnoa', minNativeZoom: p.zmin || 16, maxNativeZoom: p.zmax || 19, maxZoom: ZMAX,
                                                bounds: p.bounds ? L.latLngBounds(p.bounds) : undefined, attribution: att, keepBuffer: 2 });
         return L.tileLayer.wms(p.wms || 'https://www.ign.es/wms-inspire/pnoa-ma', { pane: 'pnoa', layers: p.layer || 'OI.OrthoimageCoverage',
-            format: 'image/jpeg', version: '1.3.0', maxZoom: 22, maxNativeZoom: 20, attribution: att });
+            format: 'image/jpeg', version: '1.3.0', maxZoom: ZMAX, maxNativeZoom: 20, attribution: att });
     }
     function loadCover() {
         if (!L_.cover || S.coverLoaded) return;
@@ -412,11 +625,11 @@
                           '<div class="lay-panel" id="lay-panel" hidden></div>';
             L.DomEvent.disableClickPropagation(d);
             L.DomEvent.disableScrollPropagation(d);
-            d.querySelector('#lay-btn').addEventListener('click', function () { layerPanel(!!$('lay-panel').hidden); });
+            d.querySelector('#lay-btn').addEventListener('click', function () { setBox('lay-panel', $('lay-panel').hidden); });
             d.addEventListener('change', function (e) {
                 var t = e.target, k = t.getAttribute('data-lay');
                 if (t.name === 'lay-base') S.lay.base = t.value;
-                else if (k === 'paths' || k === 'points') S.lay[k] = t.checked;
+                else if (k === 'paths' || k === 'air' || k === 'points' || k === 'lidar') S.lay[k] = t.checked;
                 else if (k && k.indexOf('kind:') === 0) S.lay.kinds[k.slice(5)] = t.checked;
                 else if (k && k.indexOf('adv:') === 0) S.lay.adv[k.slice(4)] = t.checked;
                 lsSet('navLayers3', S.lay);
@@ -426,21 +639,10 @@
         };
         return c;
     }
-    function layerPanel(open) {
-        var p = $('lay-panel');
-        if (!p) return;
-        p.hidden = !open;
-        $('lay-btn').setAttribute('aria-expanded', String(open));
-        $('lay-btn').classList.toggle('active', open);
-        renderLayerPanel();
-        if (open) {                    // inside the map (it clips): scroll the panel instead of losing its end
-            var mr = map.getContainer().getBoundingClientRect(), pr = p.getBoundingClientRect();
-            p.style.maxHeight = Math.max(160, Math.round(mr.bottom - pr.top - 8)) + 'px';
-        }
-    }
     function renderLayerPanel() {
         var p = $('lay-panel');
         if (!p || p.hidden) return;
+        var f = p.contains(document.activeElement) ? document.activeElement : null, focus = f && (f.getAttribute('data-lay') ? '[data-lay="' + f.getAttribute('data-lay') + '"]' : f.value ? '[value="' + f.value + '"]' : null);
         var LY = ES.layers || { base: {}, kinds: {}, adv: {}, legend: {} };
         var h = '<div class="lay-sec" data-help="lay_base"><h4>Fondo</h4>';
         ['umh', 'pnoa', 'osm', 'none'].forEach(function (k) {
@@ -448,11 +650,13 @@
             h += '<label class="lay-row"><input type="radio" name="lay-base" value="' + k + '"' + (S.lay.base === k ? ' checked' : '') + '> ' + esc(LY.base[k] || k) + '</label>';
         });
         h += '</div><div class="lay-sec">';
-        if (L_.graph) h += '<label class="lay-row" data-help="lay_paths"><input type="checkbox" data-lay="paths"' + (S.lay.paths ? ' checked' : '') + '> ' + esc(LY.paths || 'Caminos del robot') + '</label>';
+        if (L_.conf || L_.graph) h += '<label class="lay-row" data-help="lay_paths"><input type="checkbox" data-lay="paths"' + (S.lay.paths ? ' checked' : '') + '> ' + esc(LY.paths || 'Caminos del robot') + '</label>';
+        if (L_.air) h += '<label class="lay-row" data-help="lay_air"><input type="checkbox" data-lay="air"' + (S.lay.air ? ' checked' : '') + '> ' + esc(LY.air || 'Caminos supuestos desde el aire') + '</label>';
         h += '<label class="lay-row" data-help="lay_points"><input type="checkbox" data-lay="points"' + (S.lay.points ? ' checked' : '') + '> ' + esc(LY.points || 'Puntos') + '</label>';
+        h += '<label class="lay-row" data-help="lay_lidar"><input type="checkbox" data-lay="lidar"' + (S.lay.lidar ? ' checked' : '') + '> ' + esc(LY.lidar || 'LiDAR') + '</label>';
         if (adv()) {
             h += '<div class="lay-sub">';
-            ['lab', 'entrada', 'puerta', 'obstaculo', 'estrecho', 'punto'].forEach(function (k) {
+            ['lab', 'entrada', 'puerta', 'obstaculo', 'punto'].forEach(function (k) {
                 h += '<label class="lay-row lay-s"><input type="checkbox" data-lay="kind:' + k + '"' + (S.lay.kinds[k] !== false ? ' checked' : '') +
                      (S.lay.points ? '' : ' disabled') + '> ' + esc(LY.kinds[k] || k) + '</label>';
             });
@@ -466,24 +670,28 @@
         if (S.lay.base === 'pnoa') h += '<p class="small muted">Foto aérea: PNOA cedido por © Instituto Geográfico Nacional de España (CC BY 4.0)' +
                                         (CFG.pnoa && CFG.pnoa.url ? '; copia guardada en el robot' : '; necesita internet') + '.</p>';
         p.innerHTML = h;
-        applyHelp(p);
+        if (focus && p.querySelector(focus)) p.querySelector(focus).focus();
     }
     function legendHtml() {
         var LG = (ES.layers || {}).legend || {}, A = adv() ? S.lay.adv : {}, h = '';
         function line(sw, t) { h += '<div class="lg-row">' + sw + '<span>' + esc(t) + '</span></div>'; }
         function sq(css) { return '<i class="lg-sq" style="' + css + '"></i>'; }
         function rgba(c) { return 'rgba(' + c[0] + ',' + c[1] + ',' + c[2] + ',' + Math.max(c[3], 90) / 255 + ')'; }
+        if (L_.conf && S.lay.paths) (LG.conf || []).forEach(function (x) { line('<i class="lg-sq lg-conf-' + x[1] + '"></i>', x[0]); });
+        if (L_.air && S.lay.air) (LG.air || []).forEach(function (x) { line('<i class="lg-sq lg-' + x[1] + '"></i>', x[0]); });
         if (L_.graph && S.lay.paths) {
             line('<i class="lg lg-driven"></i>', LG.driven);
-            if (S.comp && S.comp.n) line('<i class="lg lg-cut"></i>', 'recorrido pero sin conexión con el resto (no se puede ir)');
+            if (S.comp && S.comp.n) line('<i class="lg lg-cut"></i>', 'recorrido, en otro trozo del grafo de este mapa');
             line('<i class="lg lg-inferred"></i>', LG.inferred);
         }
+        if (L_.perim) line('<i class="lg lg-perim"></i>', LG.perimeter);
         line('<i class="lg lg-route"></i>', LG.route);
         line('<i class="lg lg-preview"></i>', LG.preview);
         if (S.detour) line('<i class="lg" style="border-top: 4px ' + (S.detour === 'driving' ? 'solid' : 'dashed') + ' #f0883e"></i>', LG.detour[S.detour]);
         line('<i class="lg lg-narrow"></i>', LG.narrow);
         line('<i class="lg lg-door"></i>', LG.door);
         line(sq('background:rgba(255,40,200,.9)'), LG.obstacle);
+        if (S.lay.lidar) (LG.lidar || []).forEach(function (x) { line(sq('background:' + LIDAR_COLOR[x[1]]), x[0]); });
         if (A.trav && WEB) (LG.trav || []).forEach(function (x) { line(sq('background:' + rgba(WEB.layers.trav.legend[x[1]])), x[0]); });
         if (A.cov) (LG.cov || []).forEach(function (x) { line('<i class="lg" style="border-top-color:' + LEVEL_COLOR[x[1]] + '"></i>', x[0]); });
         if (A.occ) (LG.occ || []).forEach(function (x) { line(sq('background:' + ['', 'rgba(80,200,120,.5)', 'rgba(120,20,20,.85)', 'rgba(255,40,200,.92)'][x[1]]), x[0]); });
@@ -499,7 +707,9 @@
         var c = L.control({ position: 'bottomright' });
         c.onAdd = function () {
             var d = L.DomUtil.create('div', 'follow-ctl');
-            d.innerHTML = '<button type="button" class="tool" id="t-center" data-help="follow" aria-pressed="false">⌖<span class="tool-t"> Seguir robot</span></button>';
+            d.innerHTML = '<button type="button" class="tool" id="t-center" data-help="follow" aria-pressed="false">' +
+                '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="6"/><circle class="dot" cx="12" cy="12" r="2"/><path d="M12 1.5v4.5M12 18v4.5M1.5 12h4.5M18 12h4.5"/></svg>' +
+                '<span class="tool-t">Seguir robot</span></button>';
             L.DomEvent.disableClickPropagation(d);
             return d;
         };
@@ -515,7 +725,7 @@
         S.followWanted = !S.follow;
         lsSet('navFollow', S.followWanted);
         setFollow(S.followWanted);
-        if (S.follow && S.live && S.live.pose) map.setView([S.live.pose.lat, S.live.pose.lon], Math.max(map.getZoom(), 19));
+        if (S.follow && S.live && S.live.pose) map.setView([S.live.pose.lat, S.live.pose.lon], Math.max(map.getZoom(), ZROBOT));
     }
     function followPause() {           // the operator looks elsewhere (pan, a preview, a guide route, a search)
         if (S.follow) setFollow(false);
@@ -544,7 +754,7 @@
     // ── Path graph, OSM, coverage, entrances ──────────────────────────
     function inferredOn() { return $('allow-inferred').checked; }
     // Connected parts of the usable paths (driven; with the option, also inferred): the router only uses the largest
-    // one, so the others are drawn as «recorrido pero sin conexión» (a tap there would be refused far away)
+    // one, so the others are drawn apart. Only for a map without the confidence layer
     function components() {
         var d = S.graphData;
         if (!d) return;
@@ -584,7 +794,7 @@
     function edgeText(p) {
         var cut = S.comp && S.comp.off[p.id];
         return '<b>Camino ' + p.id + '</b><br>' + (cut ? 'Sin conexión con el resto de caminos: no se puede ir (no está unido a donde está el robot)'
-            : p.driven ? 'Recorrido por el robot: se puede ir' : 'No recorrido (deducido del mapa): solo con «permitir tramos no recorridos»') +
+            : p.driven ? 'Recorrido por el robot: se puede ir' : 'No recorrido (deducido del mapa): solo con «permitir caminos no recorridos»') +
             '<br>' + fmt(p.length_m, 0) + ' m, ancho p10 ' + fmt(p.width_p10_m, 1) + ' m' + (p.surface ? ', ' + esc(p.surface) : '');
     }
     function graphFeature(f, layer) {     // Avanzado (desktop): what a path is, on hover; a tap is a destination
@@ -617,8 +827,8 @@
         return OSM_STYLE[p.kind] || { color: '#888', weight: 1 };
     }
     function wayCoverage(p) {
-        if ((p.driven_cover || 0) >= 0.6) return ['ok', 'Recorrido por el robot (' + Math.round(p.driven_cover * 100) + ' % en el grafo)'];
-        if ((p.graph_cover || 0) >= 0.6) return ['warn', 'En el grafo pero no recorrido (inferido): solo con «permitir tramos no recorridos»'];
+        if ((p.driven_cover || 0) >= 0.6) return ['ok', 'Recorrido por el robot (' + Math.round(p.driven_cover * 100) + ' %)'];
+        if ((p.graph_cover || 0) >= 0.6) return ['warn', 'Visto pero no recorrido: solo con «permitir caminos no recorridos»'];
         return ['bad', 'Camino de OSM no recorrido ni mapeado por el robot todavía'];
     }
     function covStyle(f) { return { color: LEVEL_COLOR[wayCoverage(f.properties)[0]], weight: 3, opacity: 0.85 }; }
@@ -728,7 +938,6 @@
                 return;
             }
             var p = it.p;
-            if (p.kind === 'estrecho') L.circle(it.ll, { pane: 'marks', radius: p.radius_m || 5, color: '#d29922', weight: 2, dashArray: '6 5', fillOpacity: 0.06, interactive: false }).addTo(L_.poiG[it.g]);
             if (p.kind === 'puerta' && p.ends) L.polyline(p.ends, { pane: 'marks', color: p.warn ? '#f0883e' : '#39c5cf', weight: 5, opacity: 0.9, dashArray: p.glass ? '6 4' : null, interactive: false }).addTo(L_.poiG.puerta);
             if (p.kind === 'obstaculo') L.circle(it.ll, { pane: 'marks', radius: 1.5, color: '#f85149', weight: 2, dashArray: '3 4', fillOpacity: 0.12, interactive: false }).addTo(L_.poiG.obstaculo);
             L.marker(it.ll, { pane: 'marks', icon: poiIcon(p), zIndexOffset: it.g === 'lab' ? 1000 : 0 }).bindTooltip(p.name, { direction: 'top', offset: [0, -12] })
@@ -740,15 +949,14 @@
         if (p.kind === 'puerta') h += ' ' + (p.door === 'manual' ? 'manual' : 'automática') + (p.glass ? ', acristalada' : '');
         if (p.building && p.building.name) h += '<br>Edificio: ' + esc(p.building.name);
         if (p.kind === 'puerta' && p.width_m) h += '<br>Ancho ' + fmt(p.width_m, 2, ' m');
-        if (p.kind === 'estrecho') h += '<br>Zona de paso estrecho: radio ' + fmt(p.radius_m || 5, 1, ' m') + ' (despacio, por el centro, sin rodeos)';
         if (p.warn) h += '<br><span class="small warn-t">' + esc(p.warn) + '</span>';
         if (p.note) h += '<br><span class="small">' + esc(p.note) + '</span>';
         if (adv() && p.placed === 'keyframes') h += '<br><span class="small warn-t">Marcado en el mapa ' + esc(p.map_version) + '; colocado en ' + esc(VER) + ' por sus keyframes (se movió ' + fmt(p.shift_m, 1, ' m') + ')</span>';
         if (adv() && p.placed === 'latlon') h += '<br><span class="small warn-t">Marcado en el mapa ' + esc(p.map_version) + '; colocado por lat/lon (sin keyframes comunes)</span>';
         if (adv()) h += '<br><span class="small muted">' + esc((p.edited || '').replace('T', ' ')) + ' · ' + esc(p.edited_by || '') + '</span>';
-        h += '<br>' + (p.kind === 'obstaculo' ? '' : '<button class="btn btn-go" data-help="poi_go" title="' + esc(ES.help.poi_go) + '" onclick="NAV.goPoi(\'' + esc(p.id) + '\')">Ir aquí</button> ') +
-             '<button class="btn" data-help="poi_edit" title="' + esc(ES.help.poi_edit) + '" onclick="NAV.editPoi(\'' + esc(p.id) + '\')">Editar</button> ' +
-             (adv() || p.kind === 'obstaculo' ? '<button class="btn btn-danger" data-help="poi_del" title="' + esc(ES.help.poi_del) + '" onclick="NAV.deletePoi(\'' + esc(p.id) + '\')">Borrar</button>' : '');
+        h += '<br>' + (p.kind === 'obstaculo' ? '' : '<button class="btn btn-go" data-help="poi_go" onclick="NAV.goPoi(\'' + esc(p.id) + '\')">Ir aquí</button> ') +
+             '<button class="btn" data-help="poi_edit" onclick="NAV.editPoi(\'' + esc(p.id) + '\')">Editar</button> ' +
+             (adv() || p.kind === 'obstaculo' ? '<button class="btn btn-danger" data-help="poi_del" onclick="NAV.deletePoi(\'' + esc(p.id) + '\')">Borrar</button>' : '');
         return h;
     }
     function loadPois() {
@@ -767,8 +975,7 @@
                     '<button type="button" class="btn btn-s btn-danger" data-help="poi_del" onclick="NAV.deletePoi(\'' + esc(p.id) + '\')">🗑</button>';
                 ul.appendChild(li);
             });
-            if (!S.pois.length) ul.innerHTML = '<li class="muted small">Ninguno todavía</li>';
-            applyHelp(ul);
+            if (!S.pois.length) ul.innerHTML = '<li class="muted small">Ninguno todavía: «✚ Marcar», o mantén pulsado el mapa</li>';
         });
     }
     function poiById(id) { return S.pois.filter(function (p) { return p.id === id; })[0] || null; }
@@ -798,7 +1005,7 @@
     }
 
     // ── Destinations: picking, preview, sending ───────────────────────
-    function newPlan(target) { return { pts: [], target: target || null, loaded: null, res: null, busy: false, fit: true, finalYaw: null }; }
+    function newPlan(target) { return { pts: [], line: null, target: target || null, loaded: null, saved: null, res: null, busy: false, fit: true, finalYaw: null }; }
     function labelPoints() {
         var P = S.plan;
         P.pts.forEach(function (p, i) { if (p.kind === 'click') p.label = P.pts.length === 1 ? 'Destino' : 'Parada ' + (i + 1); });
@@ -806,36 +1013,193 @@
     // Undo of route edits (Ctrl+Z, «Deshacer»): a snapshot before every change
     function snap() {
         if (!S.plan && !S.hist.length) return;          // nothing to go back to (the first destination: «Quitar»)
-        S.hist.push({ plan: S.plan ? { pts: clone(S.plan.pts), target: S.plan.target, loaded: S.plan.loaded, finalYaw: S.plan.finalYaw } : null,
-                      multi: !!(S.pick && S.pick.multi) });
+        S.hist.push({ plan: S.plan ? { pts: clone(S.plan.pts), line: S.plan.line ? clone(S.plan.line) : null, joins: S.plan.joins ? S.plan.joins.slice() : null,
+                                       target: S.plan.target, loaded: S.plan.loaded, saved: S.plan.saved, finalYaw: S.plan.finalYaw } : null,
+                      multi: !!(S.pick && S.pick.multi), draw: S.ui === 'draw' });
         if (S.hist.length > 50) S.hist.shift();
     }
     function undo() {
         var h = S.hist.pop();
         if (!h) { toast('Nada que deshacer', 'info', 2500); return; }
         S.choose = null;
-        if (!h.plan) { S.plan = null; S.planSeq++; drawPlan(); setUi(null); return; }
+        if (!h.plan) { S.plan = null; S.planSeq++; drawPlan(); setUi(h.draw ? 'draw' : null); return; }
         S.plan = newPlan(h.plan.target);
-        S.plan.pts = h.plan.pts; S.plan.loaded = h.plan.loaded; S.plan.finalYaw = h.plan.finalYaw; S.plan.fit = false;
+        S.plan.line = h.plan.line; S.plan.joins = h.plan.joins || null; S.plan.pts = h.plan.pts; S.plan.loaded = h.plan.loaded; S.plan.saved = h.plan.saved; S.plan.finalYaw = h.plan.finalYaw; S.plan.fit = false;
         if (h.multi) { if (S.ui !== 'pick' || !(S.pick && S.pick.multi)) setUi('pick', { multi: true }); }
-        else if (S.ui === 'pick') setUi(null);
+        else if (h.draw) { if (S.ui !== 'draw') setUi('draw'); }
+        else if (S.ui === 'pick' || S.ui === 'draw') setUi(null);
         plan();
         toast('Deshecho', 'info', 1500);
+    }
+    // Where along a line (and its cumulative length) each stop is, in order: the stops of a route out and back included
+    function stopsAlong(line, pts) {
+        var k = 0, kx = Math.cos(line[0][0] * Math.PI / 180), d2 = function (a, b) { var x = (a[1] - b[1]) * kx, y = a[0] - b[0]; return x * x + y * y; };
+        return pts.map(function (p, n) {
+            var best = k, m = Infinity, i, end = n === pts.length - 1;
+            for (i = k; i < line.length; i++) {
+                var d = d2(line[i], p);
+                if (d < m * 0.999 || (end && d <= m * 1.001)) { m = d; best = i; } else if (!end && m < 4e-10 && d > 1.6e-9) break;      // reached (2 m) and left
+            }
+            k = best;
+            return best;
+        });
+    }
+    // The place in the list of a stop tapped on the drawn route: between the two it falls between; elsewhere, at the end
+    function insertAt(ll) {
+        var P = S.plan, r = P.res, n = P.pts.length;
+        if (!n || !r || !r.success || !r.route || (r.points || []).length !== n) return n;
+        var line = r.route.features[0].geometry.coordinates.map(function (c) { return [c[1], c[0]]; }), q = map.latLngToLayerPoint(ll), best = -1, m = PHONE ? 22 : 14;
+        for (var i = 1; i < line.length; i++) {
+            var d = L.LineUtil.pointToSegmentDistance(q, map.latLngToLayerPoint(line[i - 1]), map.latLngToLayerPoint(line[i]));
+            if (d < m) { m = d; best = i; }
+        }
+        if (best < 0) return n;
+        var at = stopsAlong(line, r.points.map(function (p) { return [p.lat, p.lon]; })), j = 0;
+        while (j < n && at[j] < best) j++;
+        return j;
     }
     function addPoint(ll) {
         S.choose = null;
         snap();
         if (!S.plan) S.plan = newPlan();
         var P = S.plan;
-        if (P.loaded) { P.loaded = null; P.pts = []; }
-        if (!S.pick || !S.pick.multi) { P.pts = [{ ll: ll, kind: 'click' }]; P.target = null; }
-        else { P.pts.push({ ll: ll, kind: 'click' }); if (P.pts.length > 1 && P.target && !P.target.keep) P.target = null; }
+        if (P.loaded || P.line) { P.loaded = P.line = P.saved = null; P.pts = []; }
+        var at = P.pts.length;
+        if (!S.pick || !S.pick.multi) { P.pts = [{ ll: ll, kind: 'click' }]; P.target = P.saved = null; at = 0; }
+        else { at = insertAt(ll); P.pts.splice(at, 0, { ll: ll, kind: 'click' }); if (P.pts.length > 1 && P.target && !P.target.keep) P.target = null; }
         P.fit = false;
-        S.selStop = P.pts.length - 1;
+        S.selStop = at;
         S.prevRes = null;
         labelPoints();
         if (S.ui === 'pick' && !(S.pick && S.pick.multi)) setUi(null);     // a preview: taps no longer move it («Cambiar destino»)
         plan();
+    }
+    // ── Drawing a route: the mouse or a finger draws the line, stroke after stroke; a tap goes straight to it. The server
+    // fits it to the ground (planner's plan_line) and answers which pieces are not on usable ground (red)
+    // joins: indices i of the line where the segment i -> i + 1 joins a stroke that began away from the end (dashed)
+    function drawLine(line, off, joins) {
+        var J = joins || [], k = 0;
+        L.polyline(line, { color: '#000000', weight: 7, opacity: 0.35, interactive: false, pane: 'route' }).addTo(L_.drawn);
+        J.concat([line.length - 1]).forEach(function (j) {          // the strokes solid, the joins between them dashed
+            if (j > k) L.polyline(line.slice(k, j + 1), { color: '#ffe600', weight: 3, opacity: 0.95, interactive: false, pane: 'route' }).addTo(L_.drawn);
+            if (j < line.length - 1) L.polyline([line[j], line[j + 1]], { color: '#ffe600', weight: 3, opacity: 0.95, dashArray: '4 7', interactive: false, pane: 'route' }).addTo(L_.drawn);
+            k = j + 1;
+        });
+        off.forEach(function (q) { L.polyline(q, { color: '#ff3b30', weight: 5, opacity: 0.95, interactive: false, pane: 'route' }).addTo(L_.drawn); });
+        L.circleMarker(line[line.length - 1], { radius: 6, color: '#000000', weight: 1, fillColor: '#ffe600', fillOpacity: 1, interactive: false }).addTo(L_.drawn);
+    }
+    // A stroke that begins this close to the end of the line (screen pixels) simply continues it; farther, it is joined to the
+    // end by a straight dashed segment (the planner still takes the joined line as one guide)
+    var JOIN_PX = 40;
+    function initDraw() {
+        var box = map.getContainer(), st = null, fingers = {};
+        function at(e) { var q = map.mouseEventToLatLng(e); return [q.lat, q.lng]; }
+        function drop() { if (st) { map.removeLayer(st.l); if (st.j) map.removeLayer(st.j); st = null; } }
+        box.addEventListener('pointerdown', function (e) {
+            if (S.ui !== 'draw' || (e.pointerType === 'mouse' && e.button !== 0) || e.target.closest('.leaflet-control, button, a, input, select')) return;
+            fingers[e.pointerId] = 1;
+            if (Object.keys(fingers).length > 1) { drop(); return; }             // two fingers: move and zoom the map
+            // no text selection: a later stroke that began on selected text became the browser's drag of that text, and the
+            // stroke was cancelled and vanished (18-dic, with the mouse)
+            e.preventDefault();
+            if (window.getSelection) window.getSelection().removeAllRanges();
+            var last = S.plan && S.plan.line ? S.plan.line[S.plan.line.length - 1] : null, q = at(e);
+            var far = !!last && map.latLngToContainerPoint(last).distanceTo(map.mouseEventToContainerPoint(e)) > JOIN_PX * (e.pointerType === 'mouse' ? 1 : 1.5);
+            st = { id: e.pointerId, x: e.clientX, y: e.clientY, pts: [q], far: far,
+                   l: L.polyline(last && !far ? [last, q] : [q], { color: '#ffe600', weight: 4, interactive: false, pane: 'route' }).addTo(map),
+                   j: far ? L.polyline([last, q], { color: '#ffe600', weight: 3, dashArray: '4 7', interactive: false, pane: 'route' }).addTo(map) : null };
+        });
+        box.addEventListener('pointermove', function (e) {
+            if (!st || e.pointerId !== st.id || Math.hypot(e.clientX - st.x, e.clientY - st.y) < 5) return;
+            st.x = e.clientX; st.y = e.clientY;
+            var q = at(e);
+            st.pts.push(q); st.l.addLatLng(q);
+        });
+        function end(e) {
+            delete fingers[e.pointerId];
+            if (!st || e.pointerId !== st.id) return;
+            var pts = st.pts, far = st.far, cancelled = e.type === 'pointercancel';
+            drop();
+            if (cancelled && S.ui === 'draw') toast('Trazo cortado: vuelve a dibujarlo', 'info', 2500);       // never silently
+            if (!cancelled && S.ui === 'draw') addStroke(pts, far);
+        }
+        window.addEventListener('pointerup', end);
+        window.addEventListener('pointercancel', end);
+    }
+    // The right mouse button moves the map, in every mode (drawing too, where the left one draws); no browser menu over the
+    // map, and no point marked by a right click or a long press (18-dic: points only from «Marcar ▾»)
+    function initRightPan() {
+        var box = map.getContainer(), rp = null;
+        box.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+        box.addEventListener('pointerdown', function (e) {
+            if (e.pointerType !== 'mouse' || e.button !== 2 || e.target.closest('.leaflet-control')) return;
+            rp = { x: e.clientX, y: e.clientY, moved: false };
+            e.preventDefault();
+        });
+        window.addEventListener('pointermove', function (e) {
+            if (!rp) return;
+            if (!(e.buttons & 2)) { rp = null; return; }
+            var dx = rp.x - e.clientX, dy = rp.y - e.clientY;
+            if (!rp.moved && Math.abs(dx) + Math.abs(dy) < 3) return;
+            if (!rp.moved) followPause();
+            rp.moved = true;
+            map.panBy([dx, dy], { animate: false });
+            rp.x = e.clientX; rp.y = e.clientY;
+        });
+        window.addEventListener('pointerup', function (e) { if (rp && e.button === 2) rp = null; });
+    }
+    function addStroke(pts, far) {
+        var old = S.plan && S.plan.line;
+        snap();
+        if (!S.plan || !old) { S.plan = newPlan(); S.plan.line = []; }
+        else if (far) S.plan.joins = (S.plan.joins || []).concat([S.plan.line.length - 1]);
+        S.plan.line = S.plan.line.concat(pts);
+        S.plan.fit = false; S.plan.fitted = true;
+        S.prevRes = null;
+        hint();
+        plan();
+    }
+    function startDraw() {
+        closeBoxes();
+        map.closePopup();
+        if (S.plan && !S.plan.line) clearPlan(true);
+        setUi('draw');
+    }
+    // «Editar como paradas»: the route fitted to a drawing (not the raw strokes) as a few stops, then edited as any route
+    // with stops. The stops are the corners of the fitted route (Douglas-Peucker, DRAW_TOL_M; at most DRAW_MAX_STOPS:
+    // the tolerance grows) and its end; re-planned through them it stays on the same ground (0.8-3.6 m on five drawings, 2026-12-18)
+    var DRAW_TOL_M = 3.0, DRAW_MAX_STOPS = 15;
+    function corners(ll, tol) {
+        var k = Math.cos(ll[0][0] * Math.PI / 180), xy = ll.map(function (p) { return [p[1] * 111320 * k, p[0] * 110540]; }), keep = [0, ll.length - 1], todo = [[0, ll.length - 1]];
+        while (todo.length) {
+            var s = todo.pop(), a = xy[s[0]], b = xy[s[1]], dx = b[0] - a[0], dy = b[1] - a[1], n = Math.hypot(dx, dy) || 1e-9, best = -1, m = tol;
+            for (var i = s[0] + 1; i < s[1]; i++) {
+                var d = Math.abs(dy * (xy[i][0] - a[0]) - dx * (xy[i][1] - a[1])) / n;
+                if (d > m) { m = d; best = i; }
+            }
+            if (best > 0) { keep.push(best); todo.push([s[0], best], [best, s[1]]); }
+        }
+        return keep.sort(function (x, y) { return x - y; });
+    }
+    function drawToStops() {
+        var P = S.plan, r = P && P.res;
+        if (!P || !P.line || !r || !r.success || !r.route) { toast('Espera a que la ruta esté calculada', 'info', 2500); return; }
+        var ll = r.route.features[0].geometry.coordinates.map(function (c) { return [c[1], c[0]]; }), tol = DRAW_TOL_M, idx;
+        for (;;) {
+            idx = corners(ll, tol).slice(1);                     // not the first point: where the robot is
+            idx = idx.filter(function (i, n) { return n === idx.length - 1 || distM(ll[i], ll[idx[n + 1]]) > 4; });     // no two stops within 4 m
+            if (idx.length <= DRAW_MAX_STOPS) break;
+            tol *= 1.5;
+        }
+        snap();
+        S.choose = null;
+        S.plan = newPlan({ how: 'Paradas sacadas de tu dibujo: arrástralas, quita o añade.' });
+        S.plan.pts = idx.map(function (i) { return { ll: ll[i], kind: 'click' }; });
+        S.plan.fit = false; S.plan.fitted = true;
+        labelPoints();
+        setUi('pick', { multi: true });
+        plan();
+        toast('Dibujo convertido en ' + idx.length + ' paradas («Deshacer» vuelve al dibujo)', 'success', 3500);
     }
     function buildingRoute() { var P = S.plan; return !!P && !P.loaded && (P.pts.length >= 2 || (S.pick && S.pick.multi && P.pts.length >= 1)); }
     // A place (marked point, building, the lab) chosen while a multi-stop route is being built: ask before replacing
@@ -904,8 +1268,8 @@
     function undoPoint() { undo(); }
     function plan() {
         var P = S.plan;
-        if (!P || (!P.pts.length && !P.loaded)) { drawPlan(); renderCard(); return; }
-        var req = P.loaded ? clone(P.loaded.req) : { waypoints: P.pts.map(function (p) { return p.ll; }),
+        if (!P || (!P.pts.length && !P.loaded && !P.line)) { drawPlan(); renderCard(); return; }
+        var req = P.line ? { line: P.line } : P.loaded ? clone(P.loaded.req) : { waypoints: P.pts.map(function (p) { return p.ll; }),
             labels: P.pts.map(function (p) { return p.label; }), kinds: P.pts.map(function (p) { return p.kind; }) };
         req.allow_inferred = inferredOn();
         var seq = ++S.planSeq;
@@ -926,15 +1290,17 @@
             renderCard();
         });
     }
-    function planKey() { var P = S.plan; return P ? JSON.stringify([P.pts.map(function (p) { return p.ll; }), P.loaded ? P.loaded.name : null]) : ''; }
+    function planKey() { var P = S.plan; return P ? JSON.stringify([P.line || P.pts.map(function (p) { return p.ll; }), P.loaded ? P.loaded.name : null]) : ''; }
     function drawPlan() {
         L_.wps.clearLayers();
         if (L_.heading) L_.heading.clearLayers();
         L_.preview.setLatLngs([]);
         L_.previewMarks.clearLayers();
         L_.prevPreview.setLatLngs([]);
+        L_.drawn.clearLayers();
         var P = S.plan;
         if (!P) return;
+        if (P.line) drawLine(P.line, (P.res && P.res.line_off) || [], P.joins);
         var r = P.res || {}, pts = (r.points && r.points.length === P.pts.length) ? r.points : [];
         if (r.success && r.route) {
             var ll = r.route.features[0].geometry.coordinates.map(function (c) { return [c[1], c[0]]; });
@@ -984,7 +1350,7 @@
     function drawHeading() {
         var P = S.plan;
         if (L_.heading) { L_.heading.clearLayers(); } else { L_.heading = L.layerGroup().addTo(map); }
-        if (!P || P.loaded || !P.pts.length || !(P.res && P.res.success) || PHONE) return;      // the final heading: desktop only
+        if (!P || P.loaded || P.line || !P.pts.length || !(P.res && P.res.success) || PHONE) return;      // the final heading: desktop only
         var r = P.res, last = P.pts.length - 1, sp = r.points && r.points[last];
         var dest = sp ? [sp.lat, sp.lon] : P.pts[last].ll, fy = P.finalYaw;
         if (fy !== null && fy !== undefined) {
@@ -1007,14 +1373,19 @@
         S.saveOpen = false;
         S.planSeq++;
         drawPlan();
-        if (!keepUi && S.ui === 'pick') setUi(null); else renderCard();
+        if (!keepUi && (S.ui === 'pick' || S.ui === 'draw')) setUi(null); else renderCard();
     }
     // Light confirmation only for long routes or routes with not-yet-driven edges (item 9)
     function routeCheck(r) {
         var t = '';
-        if ((r.length_m || 0) > 500) t += T(ES.ask.long, { m: Math.round(r.length_m), min: Math.round((r.eta_s || 0) / 60) });
+        if ((r.length_m || 0) > 500) t += T(ES.ask.long, { m: Math.round(r.length_m), eta: etaText(r) });
         if ((r.inferred_length_m || 0) > 0.5) t += T(ES.ask.inferred, { m: Math.round(r.inferred_length_m) });
         return t;
+    }
+    function etaText(r) {       // with two triggers, the time with each one
+        var g = (S.live && S.live.gate) || {};
+        return twoSpeeds() && g.slow_speed > 0 && g.max_speed > g.slow_speed ?
+            mmss(r.eta_s) + ' con ' + DLF + ', ' + mmss(r.eta_s * g.max_speed / g.slow_speed) + ' con ' + DL : mmss(r.eta_s);
     }
     function goRequest(P) {
         var req = clone(P.res.request);
@@ -1029,10 +1400,11 @@
         if (!r || !r.success || P.sending) return;
         var extra = routeCheck(r);
         if (arm) {
-            if (!window.confirm(T(ES.ask.arm_go, { dl: DL, extra: extra, replace: routeActive() ? ' La ruta en marcha se pausa y se sustituye.' : '' }))) return;
+            if (!window.confirm(T(ES.ask.arm_go, { dl: dl(), extra: extra, replace: routeActive() ? ' La ruta en marcha se pausa y se sustituye.' : '' }))) return;
         } else if (extra && !window.confirm(T(ES.ask.go_check, { extra: extra.trim() }))) return;
         var req = goRequest(P);
-        req.ui = { pts: P.pts, target: P.target, finalYaw: P.finalYaw, multi: P.pts.length > 1, title: routeTitle(P),    // for «Reintentar» (any browser)
+        req.ui = { pts: P.pts, line: P.line, target: P.target, finalYaw: P.finalYaw, multi: P.pts.length > 1, title: routeTitle(P),    // for «Reintentar» (any browser)
+                   saved: P.saved,
                    loaded: P.loaded ? { name: P.loaded.name, req: P.loaded.req, how: P.loaded.how, waypoints: P.loaded.waypoints } : null };
         P.sending = true;
         renderCard();
@@ -1042,8 +1414,10 @@
             if (res.success && S.plan === P) { S.hist = []; clearPlan(true); S.hist = []; setUi(null); followResume(); } else renderCard();
         });
     }
+    function edited(P) { return !!P.saved && JSON.stringify(P.pts.map(function (p) { return p.ll; })) !== P.saved.was; }
     function routeTitle(P) {
-        if (P.loaded) return 'Ruta guardada «' + P.loaded.name + '»';
+        if (P.line) return 'Ruta dibujada';
+        if (P.loaded || P.saved) return 'Ruta guardada «' + (P.saved || P.loaded).name + '»' + (edited(P) ? ', cambiada' : '');
         if (P.target && P.target.title) return P.target.title;
         if (P.target && P.target.name) return /^el /.test(P.target.name) ? 'Ruta al ' + P.target.name.slice(3) : 'Ruta a ' + P.target.name;
         return P.pts.length > 1 ? 'Ruta con ' + P.pts.length + ' paradas' : 'Ruta al destino';
@@ -1067,28 +1441,28 @@
     function buildingTargetText(p) {
         var f = buildingById(p.osm_id), e = f ? entranceTarget(f) : null;
         if (e) return e.how;
-        if (!p.goal) return 'Sin camino recorrido cerca';
-        if (p.goal.dist_m > (CFG.snap_max_m || 100)) return 'El camino recorrido más cercano queda a ' + fmt(p.goal.dist_m, 0) + ' m: el robot no puede llegar';
-        return p.goal.dist_m > BLD_NEAR_M ? 'Lo más cerca posible: a ' + fmt(p.goal.dist_m, 0) + ' m del edificio' : 'Destino: el camino recorrido junto al edificio';
+        if (!p.goal) return 'Sin zona conocida cerca';
+        if (p.goal.dist_m > (CFG.snap_max_m || 100)) return 'La zona conocida más cercana queda a ' + fmt(p.goal.dist_m, 0) + ' m: el robot no puede llegar';
+        return p.goal.dist_m > BLD_NEAR_M ? 'Lo más cerca posible: a ' + fmt(p.goal.dist_m, 0) + ' m del edificio' : 'Destino: junto al edificio';
     }
     function goBuilding(f) {
         if (typeof f === 'number') f = buildingById(f);
         if (!f) return;
         map.closePopup();
-        closeMenu();
+        closeBoxes();
         var p = f.properties, e = entranceTarget(f);
         if (e) { startPlan([{ ll: e.ll, kind: 'entrance', label: e.label }], { name: p.name, how: e.how }); return; }
-        if (!p.goal) { toast(p.name + ': no hay ningún camino recorrido cerca todavía', 'warning', 7000); return; }
+        if (!p.goal) { toast(p.name + ': todavía no hay zona conocida cerca', 'warning', 7000); return; }
         var d = p.goal.dist_m || 0;
         if (d > (CFG.snap_max_m || 100)) {
-            toast(p.name + ': el camino recorrido más cercano queda a ' + fmt(d, 0) + ' m del edificio: el robot no puede llegar', 'warning', 8000);
+            toast(p.name + ': la zona conocida más cercana queda a ' + fmt(d, 0) + ' m del edificio: el robot no puede llegar', 'warning', 8000);
             return;
         }
         var near = d > BLD_NEAR_M;
         startPlan([{ ll: [p.goal.lat, p.goal.lon], kind: 'building', label: p.name }], { name: p.name,
             title: near ? 'Lo más cerca posible: a ' + fmt(d, 0) + ' m de ' + p.name : null,
-            how: near ? 'Destino: el punto del camino recorrido más cercano al edificio (no hay camino recorrido más cerca).' :
-                        'Destino: el camino recorrido junto al edificio (a ' + fmt(d, 0) + ' m).' });
+            how: near ? 'Destino: el punto de la zona conocida más cercano al edificio.' :
+                        'Destino: junto al edificio (a ' + fmt(d, 0) + ' m).' });
     }
     function goEntrance(id) {
         var e = S.entrances.filter(function (x) { return x.properties.osm_id === id; })[0];
@@ -1101,7 +1475,7 @@
         var p = typeof id === 'string' ? poiById(id) : id;
         if (!p) return;
         map.closePopup();
-        closeMenu();
+        closeBoxes();
         var how = { home: 'Destino: aparcamiento del laboratorio',
                     entrada: 'Destino: entrada marcada', puerta: 'Destino: puerta marcada' }[p.kind] || 'Destino: punto marcado';
         var warn = warn2 || (p.kind === 'home' ? p.note : null);
@@ -1109,7 +1483,7 @@
         startPlan([{ ll: [p.lat, p.lon], kind: 'poi', label: p.name }], { name: name || p.name, how: how, warn: warn });
     }
     function goLab() {
-        closeMenu();
+        closeBoxes();
         var home = S.pois.filter(function (p) { return p.kind === 'home'; })[0];
         if (home) {
             goPoi(home, 'el laboratorio', 'El último tramo es un pasillo estrecho: irá despacio y se parará si hay algo en medio.');
@@ -1134,7 +1508,7 @@
                 var sp = res.points[0], col = SNAP_COLOR[sp.level];
                 L.polyline([ll, [sp.lat, sp.lon]], { color: col, weight: 1.5, dashArray: '2 4', opacity: 0.8, interactive: false }).addTo(L_.ghost);
                 L.circleMarker([sp.lat, sp.lon], { radius: 5, color: col, weight: 2, fillOpacity: 0.3, interactive: false })
-                    .bindTooltip(sp.level === 'far' ? 'demasiado lejos (' + fmt(sp.dist_m, 0, ' m') + ')' : fmt(sp.dist_m, 0, ' m'), { direction: 'right', className: 'snap-tip lvl-' + sp.level })
+                    .bindTooltip(sp.level === 'outside' ? 'fuera del límite de la universidad' : sp.level === 'far' ? 'demasiado lejos (' + fmt(sp.dist_m, 0, ' m') + ')' : fmt(sp.dist_m, 0, ' m'), { direction: 'right', className: 'snap-tip lvl-' + sp.level })
                     .addTo(L_.ghost).openTooltip();
             });
         }, 140);
@@ -1143,7 +1517,7 @@
     // ── Modes of the map (picking, relocalizing, marking) ─────────────
     function poiDirtyOk() {      // leaving the point being edited / created: ask when it has unsaved changes
         if (S.ui !== 'poi' || !S.poi || !S.poi.dirty) return true;
-        return window.confirm(T(ES.ask.poi_discard, { name: (S.poi.edit && S.poi.edit.name) || $('poi-name').value || 'nuevo punto' }));
+        return window.confirm(T(ES.ask.poi_discard, { name: (S.poi.edit && S.poi.edit.name) || $('poi-name').value || 'Nuevo punto' }));
     }
     function editBanner() {
         var b = $('edit-banner'), P = S.poi;
@@ -1164,11 +1538,13 @@
         L_.ghost.clearLayers();
         S.ui = mode;
         S.pick = mode === 'pick' ? { multi: !!opt.multi } : null;
+        if (mode === 'draw') map.dragging.disable(); else map.dragging.enable();
+        map.getContainer().classList.toggle('drawing', mode === 'draw');
         if (mode === 'reloc') S.reloc = { step: 0, sim: !!opt.sim };
         map.getContainer().classList.toggle('picking', !!mode);       // marked points and the robot: not tappable then
         if (mode) followPause();
         var tg = $('t-goto'), tm = $('t-mark');
-        if (tg) tg.classList.toggle('active', mode === 'pick');
+        if (tg) tg.classList.toggle('active', mode === 'pick' || mode === 'draw');      // drawing is in its menu
         if (tm) tm.classList.toggle('active', mode === 'poi');
         hint();
         drawPlan();
@@ -1186,21 +1562,24 @@
         if (S.ui === 'reloc') h = r && r.step === 1 ? 'Ahora toca hacia dónde mira' : r && r.step === 2 ? 'Listo: «' + (r.sim ? 'Recolocar' : 'Enviar pose') + '» (otro toque: otra posición)' :
                                   (r && r.sim ? 'Toca dónde poner el robot (simulación)' : 'Toca dónde está el robot');
         else if (S.ui === 'pick') h = S.pick && S.pick.multi ? 'Toca las paradas en orden' : 'Toca el destino';
+        else if (S.ui === 'draw') h = S.plan && S.plan.line ? 'Sigue dibujando desde el final, o «Listo»' : 'Arrastra para dibujar la ruta';
         else if (S.ui === 'poi' && P) h = P.step === 'doorA' ? 'Toca un lado de la puerta (A)' : P.step === 'doorB' ? 'Ahora toca el otro lado (B)' : P.step === 'place' ? 'Toca el sitio' : '';
+        if (S.ui === 'poi' && !NARROW.matches) h = '';            // the edit banner says the step (it is hidden on a phone)
         $('map-hint').hidden = !h;
         $('map-hint').textContent = h;
+        placeBoxes();
     }
     function onMapClick(e) {
-        var open = ['goto-menu', 'mark-menu', 'lay-panel', 'help-pop'].some(function (id) { return $(id) && !$(id).hidden; });
-        closeMenu();
-        layerPanel(false);
-        if (open && e.originalEvent) return;
+        if (e.originalEvent && e.originalEvent === S.boxClick) return;        // this tap closed what was open over the map
+        closeBoxes();
         var ll = [e.latlng.lat, e.latlng.lng], now = Date.now();
+        if (S.ui === 'draw') return;                  // initDraw
         if (S.ui === 'pick') addPoint(ll);
         else if (S.ui === 'reloc') relocClick(ll);
         else if (S.ui === 'poi') poiClick(ll);
         else if (now - S.clickSkipT < 500 || now - S.popT < 500) return;      // a building's popup, or closing a popup
         else if (!S.plan && !S.choose) { setUi('pick'); addPoint(ll); }         // idle: a tap chooses the destination
+        else if (S.plan && S.plan.line) toast('Para cambiar la ruta dibujada: «Seguir dibujando» o «Editar como paradas»', 'info', 3000);
         else if (S.plan && !S.plan.loaded && !(S.pick && S.pick.multi)) toast('Para mover el destino: «Cambiar destino» o arrastra la marca', 'info', 3000);
     }
 
@@ -1231,22 +1610,14 @@
     // Marking (Marcar → Puerta / Obstáculo / Punto, or right click / long press: a point): a door is exactly two new taps,
     // one on each side of the doorway (A, B; centre = midpoint, the map zooms in first); other kinds: one tap, then the
     // form. A tap after a door's sides never moves it (drag A / B or «Rehacer lados»).
-    function ensureKinds() {
-        var sel = $('poi-kind');
-        if (sel && !sel.querySelector('option[value=obstaculo]')) {
-            var o = document.createElement('option'); o.value = 'obstaculo'; o.textContent = 'Obstáculo (solo se dibuja)';
-            sel.insertBefore(o, sel.querySelector('option[value=punto]') || null);
-        }
-    }
     function mid(a, b) { return [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]; }
     function startPoi(existing, ll, kind) {
-        closeMenu();
+        closeBoxes();
         map.closePopup();
         if (S.ui === 'poi' && !poiDirtyOk()) return;
         setUi('poi', { force: true });
         S.poi = { step: 'place', ll: null, ends: null, a: null, edit: existing || null, dirty: false };
         var P = S.poi;
-        ensureKinds();
         if (existing) {
             P.step = 'form';
             P.ll = [existing.lat, existing.lon];
@@ -1255,7 +1626,6 @@
             $('poi-kind').value = existing.kind || 'punto';
             $('poi-door').value = existing.door || 'auto';
             $('poi-glass').checked = !!existing.glass;
-            $('poi-radius').value = existing.radius_m || 5;
             drawPoi();
             if (P.ll) map.panTo(P.ll);
         } else {
@@ -1268,6 +1638,7 @@
                 map.setView(ll || map.getCenter(), Math.max(map.getZoom(), 20));
             } else if (ll) poiClick(ll);
         }
+        drawPoi();                      // (before 17-dic a point being marked stayed drawn when «Marcar» started another)
         followPause();
         hint();
         S.cardSig = '';
@@ -1358,7 +1729,6 @@
         var nb = nearestBuilding(P.ll, 30), body = { name: name, kind: $('poi-kind').value, lat: P.ll[0], lon: P.ll[1] };
         if (P.edit) { body.id = P.edit.id; if (P.edit.note) body.note = P.edit.note; }
         if (nb) body.building = { osm_id: nb.f.properties.osm_id, name: nb.f.properties.name };
-        if (body.kind === 'estrecho') body.radius_m = parseFloat($('poi-radius').value) || 5;
         if (body.kind === 'puerta') {
             body.door = $('poi-door').value;
             if ($('poi-glass').checked) body.glass = true;
@@ -1381,28 +1751,37 @@
     }
     function planCard() {
         var P = S.plan, r = P.res, title = routeTitle(P), multi = S.pick && S.pick.multi;
-        var clear = A('clear', 'Descartar ruta'), undo = S.hist.length ? [A('undo', 'Deshacer')] : [];
+        var drawing = !!P.line && S.ui === 'draw';
+        var clear = drawing ? A('draw_clear', 'Borrar el dibujo') : A('clear', 'Descartar ruta'), undo = S.hist.length ? [A(drawing ? 'undo_stroke' : 'undo', drawing ? 'Deshacer trazo' : 'Deshacer')] : [];
         var stops = !P.loaded && P.pts.length ? 'stops' : null;
         if (!r || (P.busy && !r.success)) return { key: 'planning', level: 'info', title: title + ': calculando…', secondary: undo.concat([clear]), stops: stops };
         var notes = (r.notes || []).map(function (n) { return { level: n.level || 'warn', text: n.text }; });
-        if (!r.success) return { key: 'plan_error', level: 'bad', title: 'No se puede ir ahí', text: r.message, lines: notes, secondary: undo.concat([clear]), stops: stops };
+        if (!r.success) return { key: 'plan_error', level: 'bad', title: P.line && r.code === 'line_short' ? 'Sigue dibujando' : 'No se puede ir ahí', text: r.message, lines: notes,
+                                       secondary: (r.offer && !inferredOn() ? [A('allow_on', 'Permitir caminos no recorridos')] : []).concat(undo, [clear]), stops: stops };
         var lines = [], sec = [], armed = liveArmed();
         var how = P.target && P.target.how ? P.target.how + (P.target.warn ? (/[.:!?]$/.test(P.target.how) ? ' ' : '. ') + P.target.warn : '') : (P.target && P.target.warn) || '';
         if (how) lines.push({ level: P.target.warn ? 'warn' : 'info', text: how });
         if (P.loaded) lines.push({ level: 'info', text: 'Ruta guardada: ' + P.loaded.how });
+        if (edited(P) && adv()) lines.push({ level: 'info', text: 'Cambios sin guardar: «Guardar» con el mismo nombre la sustituye.' });
         lines = lines.concat(notes).concat(alongLines(r.route && r.route.features[0] ? r.route.features[0].properties || {} : {}));
-        if (S.prevRes && adv() && S.prevRes.key === planKey()) lines.push({ level: 'info', text: (S.prevRes.ai ? 'Con' : 'Sin') + ' tramos no recorridos: ' + fmt(S.prevRes.length_m, 0) +
+        if (S.prevRes && adv() && S.prevRes.key === planKey()) lines.push({ level: 'info', text: (S.prevRes.ai ? 'Con' : 'Sin') + ' caminos no recorridos: ' + fmt(S.prevRes.length_m, 0) +
                                                     ' m (gris) · ahora ' + (inferredOn() ? 'con' : 'sin') + ' ellos: ' + fmt(r.length_m, 0) + ' m' });
         if (armed === false) lines.push({ level: 'warn', text: 'Desarmado: «ARMAR Y ENVIAR» para que se mueva, o «Enviar en seco» para probar sin moverlo.' });
         if (S.husky && S.husky.e_stop) lines.push({ level: 'warn', text: 'La seta de emergencia está pulsada: no se moverá hasta soltarla.' });
         if (routeActive()) lines.push({ level: 'info', text: 'Hay una ruta en marcha: enviar esta la sustituye.' });
         if (P.finalYaw !== null && P.finalYaw !== undefined && !P.loaded) lines.push({ level: 'info', text: 'Al llegar gira en el sitio hacia la flecha, si hay sitio.' });
-        if (multi) lines.push({ level: 'info', text: 'Toca el mapa para añadir paradas; arrastra los números para moverlas.' });
-        if (!P.loaded && !multi) sec.push(A('change_dest', 'Cambiar destino'));
-        if (!P.loaded && !multi && adv()) sec.push(A('add_stop', '+ parada'));
+        if (multi) lines.push({ level: 'info', text: 'Toca el mapa para añadir una parada al final, o sobre la línea para meterla en medio; arrastra los números para moverlas.' });
+        if (P.line) lines.push({ level: 'info', text: 'Tu línea (amarilla) es una guía: la ruta (morada) va por el suelo utilizable más cercano a ella.' +
+                                       (S.ui === 'draw' ? ' Cada trazo sigue desde el punto amarillo.' : '') });
+        if (P.line && P.joins && P.joins.length) lines.push({ level: 'warn', text: 'La parte a trazos une en línea recta un trazo que empezó lejos del final. Si no la querías: «Deshacer trazo».' });
+        if (P.line && S.ui === 'draw') sec.push(A('draw_done', 'Listo'));
+        if (P.line && S.ui !== 'draw') sec.push(A('draw_more', 'Seguir dibujando'), A('draw_stops', 'Editar como paradas'));
+        if (r.offer && !inferredOn()) sec.push(A('allow_on', 'Permitir caminos no recorridos'));
+        if (!P.loaded && !P.line && !multi && P.pts.length < 2) sec.push(A('change_dest', 'Cambiar destino'));
+        if (!P.loaded && !P.line && !multi && (adv() || P.pts.length > 1)) sec.push(A('add_stop', P.pts.length > 1 ? 'Editar paradas' : '+ parada'));
         sec = sec.concat(undo);
         if (adv()) sec.push(A('save_open', 'Guardar'));
-        if (P.loaded && adv()) sec.push(A('route_delete', '🗑 Borrar guardada'));
+        if ((P.loaded || P.saved) && adv()) sec.push(A('route_delete', '🗑 Borrar guardada'));
         sec.push(clear);
         var inf = r.inferred_length_m || 0, primary;
         if (P.sending) primary = null;
@@ -1410,7 +1789,7 @@
         else primary = A('go', 'ENVIAR RUTA');
         var bad = (r.route && r.route.features[0] && ((r.route.features[0].properties || {}).doors || []).some(doorTooNarrow));
         return { key: 'preview', level: bad ? 'warn' : 'ok', title: title,
-                 text: fmt(r.length_m, 0) + ' m · ' + mmss(r.eta_s) + ' · ' + (inf > 0.5 ? 'incluye ' + fmt(inf, 0) + ' m por tramos no recorridos' : 'todo por caminos recorridos'),
+                 text: fmt(r.length_m, 0) + ' m · ' + etaText(r) + ' · ' + (inf > 0.5 ? 'incluye ' + fmt(inf, 0) + ' m por caminos no recorridos' : 'todo por zona conocida'),
                  lines: lines, primary: primary, secondary: sec, extra: S.saveOpen ? 'save' : null, stops: stops };
     }
     function chooseCard() {
@@ -1419,12 +1798,16 @@
                  text: 'Estás preparando una ruta con ' + S.plan.pts.length + ' paradas.',
                  primary: A('choose_add', 'Añadir como parada'), secondary: [A('choose_replace', 'Ir solo aquí (sustituye la ruta)'), A('choose_cancel', 'Cancelar')], stops: 'stops' };
     }
+    function drawCard() {
+        return { key: 'draw', level: 'info', title: 'Dibuja la ruta sobre el mapa', text: 'Arrastra ' + (PHONE ? 'el dedo' : 'el ratón') + ' por donde quieres que vaya. ' +
+                 'Mover el mapa: ' + (PHONE ? 'dos dedos.' : 'botón derecho; la rueda acerca.'), secondary: (S.hist.length ? [A('undo', 'Deshacer')] : []).concat([A('draw_cancel', 'Cancelar')]) };
+    }
     function pickCard() {
         if (S.pick.multi) return { key: 'pick', level: 'info', title: 'Ruta con paradas: toca las paradas en orden',
-            text: 'La última es el destino. Mejor sobre los caminos verdes: un toque lejos se ajusta al camino más cercano y se avisa.',
+            text: 'La última es el destino. Mejor sobre la zona verde: un toque fuera se ajusta al punto más cercano y se avisa.',
             secondary: (S.hist.length ? [A('undo', 'Deshacer')] : []).concat([A('pick_cancel', 'Cancelar')]) };
         return { key: 'pick', level: 'info', title: 'Toca el destino en el mapa',
-                 text: 'Mejor sobre un camino verde (recorrido). Si tocas lejos, se ajusta al punto más cercano del camino y se avisa.',
+                 text: 'Mejor sobre la zona verde (conocida). Si tocas fuera, se ajusta al punto más cercano y se avisa.',
                  secondary: (S.plan ? [] : [A('pick_multi', 'Ruta con paradas')]).concat([A('pick_cancel', 'Cancelar')]) };
     }
     function relocCard() {
@@ -1464,29 +1847,44 @@
         if (S.ui === 'reloc') return relocCard();
         if (S.ui === 'poi' && S.poi) return poiCard();
         if (S.choose && S.plan) return chooseCard();
-        if (S.plan && (S.plan.pts.length || S.plan.loaded)) return planCard();
+        if (S.plan && (S.plan.pts.length || S.plan.loaded || S.plan.line)) return planCard();
+        if (S.ui === 'draw') return drawCard();
         if (S.ui === 'pick') return pickCard();
         return null;
     }
     function renderCard() {
         var live = S.live && S.live.card, loc = localCard(), c;
+        if (!live || live.key !== S.ackKey) S.ackKey = null;
         if (loc && loc.key === 'reloc') c = loc;
-        else if (live && live.urgent) c = live;
+        else if (live && live.urgent && !(loc && S.ackKey === live.key)) c = live;      // (ackKey: a step started from that very card)
         else c = loc || live || { key: 'wait', level: 'unknown', title: 'Esperando datos del robot…' };
         var isLive = c === live;
         if (isLive && ['idle', 'done', 'failed', 'canceled'].indexOf(c.key) >= 0 && S.routes.length) c = L.extend({ extra: 'routes' }, c);
         // a route that failed / has no way on: what to do next, as buttons (retry from here, a new destination, and in
         // simulation put the robot elsewhere)
-        if (isLive && ['failed', 'no_alt', 'blocked', 'stuck'].indexOf(c.key) >= 0) {
+        if (isLive && ['failed', 'no_alt', 'narrow_place', 'blocked', 'stuck'].indexOf(c.key) >= 0) {
             var nx = [];
             if (c.key === 'failed' && S.lastGo) nx.push(A('retry', 'Reintentar'));
-            if (c.key === 'failed' || c.key === 'no_alt') nx.push(A('pick_new', 'Nuevo destino'));
+            if (c.key === 'failed' || c.key === 'no_alt' || c.key === 'narrow_place') nx.push(A('pick_new', 'Nuevo destino'));
             if (CFG.sim_teleport && adv()) nx.push(A('sim_teleport', 'Recolocar robot aquí (simulación)'));
             c = L.extend({}, c, { primary: c.primary || (nx.length && nx[0].action === 'retry' ? nx.shift() : null), secondary: nx.concat(c.secondary || []) });
         }
         // a dry-run route running: «Armar» pauses, arms and resumes it (one confirmation)
         if (isLive && ARM_RUN_KEYS.indexOf(c.key) >= 0 && liveArmed() === false && !(S.husky && S.husky.e_stop))
             c = L.extend({}, c, { secondary: [A('arm_run', 'Armar (pausa y sigue)')].concat(c.secondary || []) });
+        if (isLive && routeActive() && !S.plan && stopsLeft().length) c = L.extend({}, c, { secondary: (c.secondary || []).concat([A('edit_active', 'Cambiar la ruta')]) });
+        // an urgent card of the robot hides the operator's own step: it says so, and that step's way out stays on screen
+        // (17-dic: a new point could not be removed while the simulated robot asked for L2; 18-dic: the same for a route
+        // being prepared or drawn, where the map did not even move)
+        if (isLive && loc) {
+            var out = [];
+            if (S.ui === 'poi' && S.poi) {
+                if (S.poi.ll && S.poi.step === 'form' && $('poi-name').value.trim()) out.push(A('poi_save', 'Guardar el punto'));
+                out.push(A('poi_cancel', 'Descartar el punto'));
+            } else out.push(S.plan ? A('clear', 'Descartar la ruta preparada') : S.ui === 'draw' ? A('draw_cancel', 'Dejar de dibujar') : A('pick_cancel', 'Dejar de elegir destino'));
+            c = L.extend({}, c, { lines: (c.lines || []).concat([{ level: 'info', text: 'Tenías a medias: «' + loc.title + '». Vuelve aquí cuando se resuelva esto.' }]),
+                                  secondary: (c.secondary || []).concat(out) });
+        }
         // «⚑ Incidencia» is always on screen: not repeated in the card
         if (c.secondary && c.secondary.some(function (a) { return a.action === 'incident'; }))
             c = L.extend({}, c, { secondary: c.secondary.filter(function (a) { return a.action !== 'incident'; }) });
@@ -1495,15 +1893,17 @@
         paintCard(c);
         liveStrip(!isLive && routeActive() && !!live);
     }
+    // the stops of the last route sent that the robot has not reached yet
+    function stopsLeft() {
+        var u = (S.lastGo && S.lastGo.ui) || {}, mi = (S.live && S.live.mission) || {}, line = S.routeLL, cum = S.routeCum;
+        if (!u.pts || !u.pts.length || u.line || !line || line.length < 2 || !cum) return [];
+        var at = stopsAlong(line, u.pts.map(function (p) { return p.ll; })), done = mi.progress_m || 0;
+        return u.pts.filter(function (p, i) { return i === u.pts.length - 1 || cum[at[i]] > done + 1; });
+    }
     var ARM_RUN_KEYS = ['following', 'narrow', 'door_wait', 'door_cross', 'door_ask', 'aligning'];
     // the route in progress while the operator prepares something else (a point, another route): state + «Pausa»
     function liveStrip(show) {
         var el = $('live-strip');
-        if (!el) {
-            el = document.createElement('div');
-            el.id = 'live-strip'; el.className = 'live-strip'; el.setAttribute('data-help', 'live_strip');
-            $('card').parentNode.insertBefore(el, $('card'));
-        }
         el.hidden = !show;
         if (!show) return;
         var live = S.live.card, st = (S.live.mission || {}).state, pr = live.progress;
@@ -1539,7 +1939,6 @@
                  '<button type="button" class="btn btn-s btn-danger" data-stop="heading" data-help="heading_del">✕</button></li>';
         ol.innerHTML = h;
         ol.hidden = !h;
-        applyHelp(ol);
     }
     function paintCard(c) {
         S.card = c;
@@ -1565,7 +1964,10 @@
             // a long card on a phone: title, one line and the buttons; the rest behind «Más…»
             var long = (c.text || '').length > 110 || (c.lines || []).length > 1;
             card.classList.toggle('clamped', long);
-            if (c.key !== S.cardKey) { card.classList.remove('expanded'); S.cardKey = c.key; }
+            if (c.key !== S.cardKey) {
+                card.classList.remove('expanded'); S.cardKey = c.key;
+                if (c.urgent) $('side').scrollTop = 0;          // never above what is scrolled into view (a phone)
+            }
             var more = $('card-more');
             if (!more) {
                 more = document.createElement('button');
@@ -1582,7 +1984,6 @@
             $('poi-warn').hidden = !c.warn;
             $('poi-warn').textContent = c.warn || '';
             $('poi-door-fields').hidden = c.extra !== 'poi' || $('poi-kind').value !== 'puerta';
-            $('poi-zone-fields').hidden = c.extra !== 'poi' || $('poi-kind').value !== 'estrecho';
             stopRows(c);
         }
         var vo = viewOnly();
@@ -1597,7 +1998,7 @@
             pb.setAttribute('data-action', c.primary.action);
             pb.className = 'btn-primary act-' + c.primary.action;
             setAvail(pb, !(vo && CONTROLLED.indexOf(c.primary.action) >= 0), why);
-        } else { pb.removeAttribute('data-action'); pb.removeAttribute('title'); }
+        } else pb.removeAttribute('data-action');
         var sd = $('card-secondary');
         sd.innerHTML = '';
         (c.secondary || []).forEach(function (a) {
@@ -1638,9 +2039,10 @@
         retry: function () {      // the last route sent (by any browser: the server keeps it), from where the robot is now
             var g = S.lastGo, u = (g && g.ui) || {};
             if (!g) return;
-            if (u.pts && u.pts.length) {
+            if (u.line) { S.plan = newPlan(); S.plan.line = u.line; }
+            else if (u.pts && u.pts.length) {
                 S.plan = newPlan(u.target);
-                S.plan.pts = clone(u.pts); S.plan.loaded = u.loaded || null; S.plan.finalYaw = u.finalYaw === undefined ? null : u.finalYaw;
+                S.plan.pts = clone(u.pts); S.plan.loaded = u.loaded || null; S.plan.saved = u.saved || null; S.plan.finalYaw = u.finalYaw === undefined ? null : u.finalYaw;
             } else if (u.loaded) { S.plan = newPlan(); S.plan.loaded = u.loaded; }
             else if (g.request && g.request.waypoints && g.request.waypoints.length) {
                 var n = g.request.waypoints.length;
@@ -1654,24 +2056,45 @@
         finish: function () { if (window.confirm(ES.ask.finish)) command('/api/finish'); },
         goto_lab: function () { goLab(); },
         change_dest: function () { setUi('pick'); },
+        edit_active: function () {      // the stops still ahead, to move, add or remove; sending them replaces the route in progress
+            var left = stopsLeft(), u = (S.lastGo && S.lastGo.ui) || {};
+            if (!left.length) { toast('A la ruta en marcha ya no le quedan paradas', 'info'); return; }
+            S.plan = newPlan();
+            S.plan.pts = clone(left);
+            if (u.finalYaw !== undefined) S.plan.finalYaw = u.finalYaw;
+            $('allow-inferred').checked = !!(S.lastGo.request || {}).allow_inferred;
+            labelPoints();
+            setUi('pick', { multi: true });
+            plan();
+        },
         poi_redo: function () { poiRedo(); },
-        pick_new: function () { clearPlan(true); setUi('pick'); },
+        pick_new: function () {        // from a card of the robot (even an urgent one: that card then gives way to the picking)
+            S.ackKey = S.live && S.live.card && S.live.card.urgent ? S.live.card.key : null;
+            clearPlan(true); setUi('pick');
+        },
         sim_teleport: function () { setUi('reloc', { sim: true }); },
         sim_send: function () { relocSend(true); },
         heading_clear: function () { if (S.plan) { snap(); S.plan.finalYaw = null; drawHeading(); S.cardSig = ''; renderCard(); } },
         add_stop: function () { setUi('pick', { multi: true }); },
         pick_multi: function () { setUi('pick', { multi: true }); },
+        draw_more: function () { setUi('draw'); },
+        draw_done: function () { setUi(null); },
+        draw_cancel: function () { clearPlan(); },
+        draw_clear: function () { clearPlan(true); toast('Dibujo borrado («Deshacer» lo recupera)', 'info', 2500); },
+        undo_stroke: undo,
+        draw_stops: drawToStops,
+        allow_on: function () { var c = $('allow-inferred'); c.checked = true; c.dispatchEvent(new Event('change')); },
         pick_cancel: function () { clearPlan(); },
         undo: undo,
         clear: function () { clearPlan(); },
         save_open: function () {
             S.saveOpen = !S.saveOpen;
-            if (S.saveOpen && S.plan && !$('route-name').value) $('route-name').value = S.plan.loaded ? S.plan.loaded.name : (S.plan.target && S.plan.target.name) || '';
+            if (S.saveOpen && S.plan && !$('route-name').value) $('route-name').value = S.plan.saved || S.plan.loaded ? (S.plan.saved || S.plan.loaded).name : (S.plan.target && S.plan.target.name) || '';
             renderCard();
             if (S.saveOpen) $('route-name').focus();
         },
         save: saveRoute,
-        route_delete: function () { if (S.plan && S.plan.loaded) deleteRoute(S.plan.loaded.name); },
+        route_delete: function () { if (S.plan && (S.plan.saved || S.plan.loaded)) deleteRoute((S.plan.saved || S.plan.loaded).name); },
         arm: armToggle,
         poi_new: function () { startPoi(null, null, 'punto'); },
         poi_save: poiSave,
@@ -1681,26 +2104,38 @@
     function doAction(name) { if (ACTIONS[name]) ACTIONS[name](); }
     function armToggle() {
         if (S.armed) { command('/api/arm', { armed: false }); return; }
-        if (routeActive() && ['FOLLOWING', 'DETOUR', 'ALIGNING', 'HELD', 'BLOCKED', 'DOOR_WAIT', 'DOOR_CROSSING'].indexOf((S.live.mission || {}).state) >= 0) { armRunning(); return; }
-        if (window.confirm(T(ES.ask.arm, { dl: DL }))) command('/api/arm', { armed: true });
+        if (routeActive() && ['FOLLOWING', 'DETOUR', 'ALIGNING', 'HELD', 'BLOCKED', 'DOOR_WAIT', 'DOOR_CROSSING', 'PARKING', 'LEAVING'].indexOf((S.live.mission || {}).state) >= 0) { armRunning(); return; }
+        if (window.confirm(T(ES.ask.arm, { dl: dl() }))) command('/api/arm', { armed: true });
     }
     function armRunning() {     // a dry-run route running: pause → arm → resume (the gate never arms while a route is driven)
-        if (window.confirm(T(ES.ask.arm_run, { dl: DL }))) command('/api/arm_and', { then: 'resume' });
+        if (window.confirm(T(ES.ask.arm_run, { dl: dl() }))) command('/api/arm_and', { then: 'resume' });
     }
+
+    // The robot's real size, once the map is close enough to see it (the arrow alone is as big as a car there)
+    function robotBody(pose, col) {
+        if (!pose || pose.yaw_deg === null || map.getZoom() < 20) { want(robot.body, false); return; }
+        var a = pose.yaw_deg * Math.PI / 180, kx = 111320 * Math.cos(pose.lat * Math.PI / 180), hl = 0.495, hw = ROBOT_W / 2;
+        robot.body.setLatLngs([[hl, hw], [hl + 0.12, 0], [hl, -hw], [-hl, -hw], [-hl, hw]].map(function (q) {
+            return [pose.lat + (q[0] * Math.sin(a) + q[1] * Math.cos(a)) / 110990, pose.lon + (q[0] * Math.cos(a) - q[1] * Math.sin(a)) / kx];
+        }));
+        robot.body.setStyle({ fillColor: col });
+        want(robot.body, true);
+    }
+    function applyNear(d) { L_.localPlan.setLatLngs((d && d.plan) || []); }
 
     // ── Live state ────────────────────────────────────────────────────
     function applyLive(d) {
         S.live = d;
         var loc = d.loc || {}, mi = d.mission || {}, g = d.gate || {}, why = d.why || [];
         var ll = loc.stale ? 'bad' : (LOC_LEVEL[loc.status] || 'unknown');
-        setLevel($('st-loc'), ll, loc.stale ? 'Sin localización' : (LOC_TEXT[loc.status] || 'Localización ?'),
-                 'Localización: ' + (loc.status || 'sin datos') + (loc.reason ? ' — ' + loc.reason : '') + (loc.lock ? '\nbloqueo: ' + loc.lock : ''));
+        var ST = ES.state, sxy = d.pose && d.pose.src !== 'gnss' ? d.pose.sxy : null;
+        setLevel($('st-loc'), ll, loc.stale ? 'Sin localización' : (locText(loc) || 'Localización ?'),
+                 T(ST.loc[loc.stale ? 'none' : loc.status === 'OK' && loc.in_map === false ? 'OUTSIDE' : loc.status] || ST.loc.none, { err: sxy ? ', con un error de unos ' + Math.max(1, Math.round(sxy * 100)) + ' cm' : '' }));
         var armed = g.armed;
-        setLevel($('st-armed'), armed ? 'armed' : armed === false ? 'info' : 'unknown',
-                 armed ? 'ARMADO' : armed === false ? 'EN SECO' : 'SIN AUTONOMÍA',
-                 armed ? 'ARMADO: los comandos de la autonomía van al robot (' + (g.cmd_out || '?') + ')' :
-                 armed === false ? 'EN SECO (desarmado): los comandos van a ' + (g.cmd_out || '?') + ' y no mueven el robot' :
-                 'El limitador de velocidad no está en marcha: la autonomía no puede mover el robot');
+        setLevel($('st-armed'), armed ? 'armed' : armed === false ? 'info' : 'unknown', armed ? 'ARMADO' : armed === false ? 'EN SECO' : 'SIN AUTONOMÍA',
+                 armed ? ST.armed : armed === false ? ST.dry : ST.no_gate);
+        applyTriggers(d);
+        applyVitals(d.vitals || {}, g);
         if (d.pose) {
             var p = [d.pose.lat, d.pose.lon], col = LEVEL_COLOR[loc.stale ? 'unknown' : ll];
             if (!map.hasLayer(robot.marker)) { robot.marker.addTo(map); robot.circle.addTo(map); }
@@ -1708,10 +2143,10 @@
             if (robot.color !== col) { robot.marker.setIcon(robotIcon(col)); robot.color = col; robot.circle.setStyle({ color: col }); }
             var svg = robot.marker.getElement() && robot.marker.getElement().querySelector('svg');
             if (svg) svg.style.transform = d.pose.yaw_deg === null ? 'scale(.6)' : 'rotate(' + (90 - d.pose.yaw_deg) + 'deg)';
+            robotBody(d.pose, col);
             robot.circle.setLatLng(p).setRadius(Math.max(0.3, 2 * (d.pose.sxy || 0.3)));
             if (S.follow) map.panTo(p, { animate: false });
             if (S.firstPose) { S.firstPose = false; if (!S.plan && !S.ui) map.setView(p, Math.max(map.getZoom(), 18.5)); }
-            $('v-sigma').textContent = d.pose.sxy !== null ? fmt(d.pose.sxy, 2, ' m') : '—';
         }
         var ul = $('why-list'); ul.innerHTML = '';
         why.forEach(function (w) { var li = document.createElement('li'); li.setAttribute('data-level', w.level); li.textContent = w.text; ul.appendChild(li); });
@@ -1725,26 +2160,24 @@
             S.routeEnded = ended;
             L_.route.setStyle(ended ? { color: '#8b949e', opacity: 0.55, dashArray: '2 8', weight: 5 } : { color: '#1f6feb', opacity: 0.95, dashArray: null, weight: 7 });
         }
-        $('v-cmd').textContent = g.out ? fmt(g.out[0], 2) : '—';
-        $('v-real').textContent = d.speed && d.speed.v !== undefined ? fmt(d.speed.v, 2) : '—';
-        $('v-limit').textContent = fmt((mi.state === 'FOLLOWING' || mi.state === 'DETOUR') ? mi.speed_limit : g.limit, 2);
         $('det-sum').textContent = d.speed && d.speed.v !== undefined ? fmt(d.speed.v, 2, ' m/s') : '';
-        var dm = g.deadman || {};
-        setLevel($('c-deadman'), !dm.configured ? 'info' : dm.held ? 'ok' : 'warn',
-                 !dm.configured ? 'sin dead-man' : dm.held ? 'dead-man pulsado' : 'dead-man suelto', 'Dead-man de la autonomía: ' + DL);
+        var dm = g.deadman || {}, held = dm.two_speeds ? (dm.fast ? DLF + ' pulsado (rápido)' : DL + ' pulsado (despacio)') : DL + ' pulsado';
+        setLevel($('c-deadman'), !dm.configured ? 'info' : dm.held ? 'ok' : 'warn', !dm.configured ? 'sin gatillo de seguridad' : dm.held ? held : dl() + ': suelto',
+                 'El robot solo va solo mientras mantienes {dl}.');
         var joy = d.joy || {};
-        setLevel($('c-joy'), joy.in_use ? 'warn' : joy.connected ? 'ok' : 'unknown', joy.in_use ? 'mando en uso' : joy.connected ? 'mando conectado' : 'mando sin datos');
+        setLevel($('c-joy'), joy.in_use ? 'warn' : joy.connected ? 'ok' : 'unknown', joy.in_use ? 'mando en uso' : joy.connected ? 'mando conectado' : 'mando sin datos',
+                 'El mando manda siempre sobre las rutas (L1 + stick).');
         var rmi = g.reason === 'route_manager_inactive' && mi.state;
         setLevel($('c-gate'), g.reason === 'ok' ? 'ok' : (g.reason === 'stop_latched' || g.reason === 'e_stop') ? 'bad' : rmi ? (mi.state === 'BLOCKED' ? 'warn' : 'info') : g.reason ? 'warn' : 'unknown',
-                 'limitador: ' + (rmi ? 'a cero (ruta ' + (MISSION_ES[mi.state] || mi.state) + ')' : (GATE_ES[g.reason] || g.reason || '?')), 'Motivo del limitador de velocidad: ' + (g.reason || 'sin datos'));
+                 'limitador: ' + (rmi ? 'a cero (ruta ' + (MISSION_ES[mi.state] || mi.state) + ')' : (GATE_ES[g.reason] || g.reason || '?')), 'Lo que limita o para ahora la velocidad de las rutas.');
         applyHusky(d.husky);
         var latched = !!(g.stop && g.stop.latched);
         S.stop = latched;
         var sb = $('stop-btn');
         sb.classList.toggle('latched', latched);
-        sb.innerHTML = latched ? 'STOP<br><small>ACTIVO</small>' : 'STOP';
+        if (latched !== S.latched) { S.latched = latched; sb.innerHTML = latched ? 'STOP<br><small>ACTIVO</small>' : 'STOP'; }
         S.armed = armed;
-        var ab = $('btn-arm'), running = routeActive() && ['FOLLOWING', 'DETOUR', 'ALIGNING', 'HELD', 'BLOCKED', 'DOOR_WAIT', 'DOOR_CROSSING'].indexOf(mi.state) >= 0;
+        var ab = $('btn-arm'), running = routeActive() && ['FOLLOWING', 'DETOUR', 'ALIGNING', 'HELD', 'BLOCKED', 'DOOR_WAIT', 'DOOR_CROSSING', 'PARKING', 'LEAVING'].indexOf(mi.state) >= 0;
         ab.textContent = armed ? 'Desarmar (pasar a en seco)' : running ? 'Armar (pausa, arma y sigue)' : 'Armar';
         ab.setAttribute('data-help', armed ? 'disarm' : 'arm');
         ab.classList.toggle('btn-armed', !!armed);
@@ -1752,9 +2185,7 @@
         setAvail(ab, armed !== undefined && (armed || (!latched && dmc !== false)) && !(viewOnly() && true),
                  armed === undefined ? ES.off.no_gate : viewOnly() ? T(ES.off.view_only, { owner: S.ctl.owner }) :
                  latched ? ES.off.stop_latched : ES.off.no_deadman);
-        $('arm-info').textContent = armed === undefined ? 'Limitador de velocidad sin datos (¿navegación arrancada?)' :
-            (armed ? 'ARMADA: sus órdenes van a los motores (' + (g.cmd_out || '?') + '). Solo se mueve con ' + DL + ' pulsado.'
-                   : 'EN SECO: sus órdenes van a ' + (g.cmd_out || '?') + ' (nadie las escucha): el robot no se mueve.') + ' Velocidad máx. ' + fmt(g.max_speed, 2) + ' m/s.';
+        $('arm-info').textContent = armed === undefined ? ST.no_gate : (armed ? 'ARMADO. ' : 'EN SECO. ') + T(armed ? ST.armed : ST.dry, { dl: dl() }) + ' Velocidad máx. ' + fmt(g.max_speed, 2) + ' m/s.';
         robotSummary();
         // a route that ended: said once, when the route manager's state changes (not when an urgent card clears), and
         // not right after this page's own command (its toast said it)
@@ -1763,32 +2194,52 @@
             Date.now() - (S.cmdT || 0) > 4000 && d.card)
             toast(ms === 'SUCCEEDED' ? 'Ruta completada' : d.card.title, ms === 'SUCCEEDED' ? 'success' : ms === 'FAILED' ? 'error' : 'info', 7000);
         S.mstate = ms;
-        locQuality(loc);
+        locQuality(loc, d);
         renderCard();
     }
-    // Avanzado → Detalles: localization quality (σ, lock and its score, registrations, last prior; σ xy over 60 s)
-    function locQuality(loc) {
-        var now = Date.now();
+    // The trigger(s) to hold, wherever the page names them outside the card (the «?» box, the connection banner)
+    function applyTriggers(d) {
+        var t = d.triggers || '', sig = t + dl();
+        if (sig === S.trigSig) return;
+        S.trigSig = sig;
+        document.querySelectorAll('.dl').forEach(function (e) { e.textContent = dl(); });
+        $('help-triggers').innerHTML = t ? '<b>' + esc(t) + '</b>: va solo mientras mantienes uno. Si lo sueltas, se para al momento. Con los dos, despacio.' :
+            'Mantén <b>' + esc(DL) + '</b>: va solo mientras lo mantienes. Si lo sueltas, se para al momento.';
+    }
+    // The strip over the card (model.vitals()), in both views
+    function applyVitals(v, g) {
+        function put(id, t) { if ($(id).textContent !== t) $(id).textContent = t; }
+        var gn = v.gnss, rec = v.rec, sp = v.v;
+        put('vt-speed', fmt(sp === null || sp === undefined ? null : Math.abs(sp), 2, ' m/s'));
+        put('vt-limit', [sp < 0 ? 'atrás' : '', v.trigger ? v.trigger + (v.limit ? '' : ' pulsado') : '', v.limit ? 'máx. ' + fmt(v.limit, 2) : ''].filter(function (x) { return x; }).join(' · '));
+        put('vt-left', fmt(v.left_m, 0, ' m'));
+        put('vt-time', v.left_m === null || v.left_m === undefined ? 'sin ruta' : mmss(v.left_s));
+        put('vt-gnss', !gn ? '—' : { rtk: 'RTK fijo', float: 'RTK flotante', gps: 'Sin RTK', none: 'Sin señal' }[gn.q]);
+        put('vt-gnss2', !gn ? 'sin datos' : gn.sigma_m === null ? '' : '± ' + (gn.sigma_m < 1 ? Math.max(1, Math.round(gn.sigma_m * 100)) + ' cm' : fmt(gn.sigma_m, 0, ' m')));
+        $('vt-gnss-box').setAttribute('data-level', !gn ? 'unknown' : gn.q === 'rtk' ? 'ok' : 'info');
+        put('vt-rec', !rec ? '—' : rec.on ? 'Grabando' : 'No graba');
+        put('vt-rec2', !rec ? 'apagado' : rec.disabled ? 'disco lleno' : fmt(rec.km, 2, ' km'));
+        $('vt-rec-box').setAttribute('data-level', !rec ? 'unknown' : rec.on ? 'ok' : 'warn');
+        $('vt-why').hidden = !v.why;
+        put('vt-why', v.why ? 'Máx. ' + fmt(v.limit, 2) + ' m/s: ' + v.why : '');
+        $('vt-why').setAttribute('data-level', g.reason === 'slow_trigger' ? 'info' : 'warn');
+    }
+    // Avanzado → Detalles: speeds, and the localization quality (σ, lock and its score, registrations, last prior; σ xy over 60 s)
+    function locQuality(loc, d) {
+        var now = Date.now(), el = $('loc-q'), g = d.gate || {};
         if (loc.sigma_xy !== undefined) S.locHist.push([now, loc.stale ? null : loc.sigma_xy]);
         while (S.locHist.length && now - S.locHist[0][0] > 60000) S.locHist.shift();
-        if (!adv()) return;
-        var el = $('loc-q');
-        if (!el) {
-            el = document.createElement('div');
-            el.id = 'loc-q'; el.className = 'loc-q';
-            var sec = $('sec-details'), sm = sec && sec.querySelector('summary');
-            if (!sm) return;
-            sm.parentNode.insertBefore(el, sm.nextSibling);
-        }
-        if (!$('sec-details').open) return;
+        if (!adv() || !$('sec-details').open) return;
         var ll = loc.last_lock, lp = loc.last_prior, rows = '';
-        rows += row('Localización', esc(LOC_TEXT[loc.status] || loc.status || 'sin datos') + (loc.reason ? ' · ' + esc(loc.reason) : ''));
+        rows += row('Velocidad', 'orden ' + fmt((g.out || [])[0], 2) + ' · real ' + fmt((d.speed || {}).v, 2) + ' · límite ' + fmt(g.limit, 2) + ' de ' + fmt(g.max_speed, 2, ' m/s'));
+        rows += row('Mapa cargado', esc(VER) + (CFG.map_built ? ' (capas del ' + esc(String(CFG.map_built).slice(0, 16).replace('T', ' ')) + ' UTC)' : ''));
+        rows += row('Localización', esc(locText(loc) || loc.status || 'sin datos') + (loc.reason ? ' · ' + esc(loc.reason) : ''));
         rows += row('σ', 'xy ' + fmt(loc.sigma_xy, 2, ' m') + ' · yaw ' + fmt(loc.sigma_yaw_deg, 1, '°'));
-        rows += row('Bloqueo', esc(loc.lock || '—') + (ll ? ' · ' + (ll.kind === 'lock_confirmed' ? 'confirmado' : 'tentativo') + (ll.score !== null && ll.score !== undefined ? ' (score ' + fmt(ll.score, 2) + ')' : '') + ' hace ' + fmt(ll.age_s, 0, ' s') : ''));
+        rows += row('Bloqueo', esc(LOCK_ES[loc.lock] || loc.lock || '—') + (ll ? ' · ' + (ll.kind === 'lock_confirmed' ? 'confirmado' : 'tentativo') + (ll.score !== null && ll.score !== undefined ? ' (score ' + fmt(ll.score, 2) + ')' : '') + ' hace ' + fmt(ll.age_s, 0, ' s') : ''));
         rows += row('Registros', (loc.registrations_ok !== undefined && loc.registrations_ok !== null ? loc.registrations_ok + ' ok' : '—') +
                     (loc.registration_failures ? ' · <span class="warn-t">' + loc.registration_failures + ' fallos seguidos</span>' : '') +
                     (loc.last_registration_age !== null && loc.last_registration_age !== undefined ? ' · último hace ' + fmt(loc.last_registration_age, 1, ' s') : ''));
-        rows += row('Mapa', (loc.in_map === false ? '<span class="warn-t">fuera</span>' : 'dentro') + (loc.map_distance !== null && loc.map_distance !== undefined ? ' · a ' + fmt(loc.map_distance, 1, ' m') + ' de un keyframe' : '') +
+        rows += row('En el mapa', (loc.in_map === false ? '<span class="warn-t">no</span>' : 'sí') + (loc.map_distance !== null && loc.map_distance !== undefined ? ' · a ' + fmt(loc.map_distance, 1, ' m') + ' de un keyframe' : '') +
                     (loc.segment ? ' · segmento ' + esc(loc.segment) : ''));
         if (lp) rows += row('Última pose a mano', 'hace ' + fmt(lp.age_s, 0, ' s'));
         var pts = S.locHist.filter(function (x) { return x[1] !== null && x[1] !== undefined; }), svg = '';
@@ -1808,27 +2259,24 @@
     }
     function robotSummary() {
         var m = S.mode || {}, a = S.armed;
-        $('robot-sum').textContent = [m.running && m.mode ? (ES.modes[m.mode] || m.mode) : m.backend === 'none' ? '' : 'parado',
-            a === true ? 'ARMADO' : a === false ? 'en seco' : ''].filter(function (x) { return x; }).join(' · ');
-        $('mode-now').innerHTML = '<b>Modo actual:</b> ' + esc(currentMode()) + (a === true ? ' · <span class="armed-t">ARMADA</span>' : a === false ? ' · en seco' : '');
+        var run = m.running && m.mode ? (ES.modes[m.mode] || m.mode) : m.backend === 'none' ? '' : 'parado';
+        $('robot-sum').textContent = [run, a === true ? 'ARMADO' : a === false ? 'en seco' : ''].filter(function (x) { return x; }).join(' · ');
+        $('modes-sum').textContent = run;
+        $('mode-now').innerHTML = '<b>Modo actual:</b> ' + esc(currentMode());
     }
     // The Husky's own status (/status): battery in the header, the e-stop as a chip, details in «Detalles»
     function applyHusky(h) {
         S.husky = h || null;
         var b = $('st-bat'), e = $('st-estop');
-        if (!h) { b.hidden = true; e.hidden = true; $('husky-table').innerHTML = '<tr><td>sin datos (/status)</td></tr>'; return; }
+        if (!h) { b.hidden = true; e.hidden = true; $('husky-table').innerHTML = '<tr><td>sin datos</td></tr>'; return; }
         b.hidden = false;
-        var btxt = '🔋 ' + fmt(h.v, 1, ' V'), has = h.charge !== null && h.charge !== undefined, pct = has ? ' · ' + Math.round(h.charge * 100) + ' %' : '';
-        setLevel(b, h.battery === 'ok' ? 'ok' : h.battery);
-        var bh = '<span class="l">' + esc(btxt + pct) + '</span><span class="s">' + esc(has ? '🔋 ' + Math.round(h.charge * 100) + ' %' : btxt) + '</span>';
-        if (b.innerHTML !== bh) b.innerHTML = bh;
-        b.title = ES.help.bat_chip + '\n' + (h.battery === 'bad' ? 'CRÍTICA: carga el robot / vuelve ya.' : h.battery === 'warn' ? 'Baja: rutas cortas, vuelve pronto.' : 'Bien.') +
-                  '\nUmbrales: carga < 30 % / < 20 % (husky_base), < 24.0 V / < 23.2 V (plomo 24 V).';
+        setLevel(b, h.battery, '🔋 ' + fmt(h.v, 1, ' V'), 'Batería: ' + fmt(h.v, 1, ' V') + '. ' + ES.state.bat[h.battery] + ' ' + ES.state.bat_more);
         e.hidden = !h.e_stop;
-        var rows = row('Batería', fmt(h.v, 2, ' V') + (h.charge !== null && h.charge !== undefined ? ' · ' + Math.round(h.charge * 100) + ' %' : '') + ' · ' + ({ ok: 'bien', warn: 'baja', bad: 'crítica' }[h.battery] || '?'));
-        rows += row('Seta / lockout', (h.e_stop ? '<b class="bad-t">seta PULSADA</b>' : 'seta suelta') + ' · ' + (h.lockout ? '<b class="bad-t">lockout</b>' : 'sin lockout'));
-        rows += row('Temperatura', 'drivers ' + fmt(h.driver_temp, 0, ' °C') + ' · motores ' + fmt(h.motor_temp, 0, ' °C'));
-        rows += row('Corriente', 'izq. ' + fmt((h.currents || [])[0], 1, ' A') + ' · der. ' + fmt((h.currents || [])[1], 1, ' A') + ' · MCU/usuario ' + fmt((h.currents || [])[2], 1, ' A'));
+        var rows = row('Batería', fmt(h.v, 2, ' V') + ' · ' + ({ ok: 'bien', warn: 'baja', bad: 'crítica' }[h.battery] || '?') + ' · ' + fmt(h.used_wh, 0, ' Wh') + ' gastados desde el arranque');
+        if (h.charge !== null && h.charge !== undefined) rows += row('Carga según él', Math.round(h.charge * 100) + ' % (no es fiable)');
+        rows += row('Seta', (h.e_stop ? '<b class="bad-t">PULSADA</b>' : 'suelta') + (h.lockout ? ' · <b class="bad-t">controlador bloqueado (lockout)</b>' : ''));
+        rows += row('Temperatura', 'controladores ' + fmt(h.driver_temp, 0, ' °C') + ' · motores ' + fmt(h.motor_temp, 0, ' °C'));
+        rows += row('Corriente', 'izq. ' + fmt((h.currents || [])[0], 1, ' A') + ' · der. ' + fmt((h.currents || [])[1], 1, ' A') + ' · resto ' + fmt((h.currents || [])[2], 1, ' A'));
         (h.faults || []).forEach(function (f) { rows += row('Aviso', '<span class="' + (f.level === 'bad' ? 'bad-t' : 'warn-t') + '">' + esc(f.text) + '</span>'); });
         $('husky-table').innerHTML = rows;
     }
@@ -1840,9 +2288,8 @@
         setLevel(ch, S.ctl.mine ? 'ok' : vo ? 'warn' : 'unknown');
         ch.innerHTML = S.ctl.mine ? '<span class="l">Tienes el control</span><span class="s">✓ control</span>' :
             vo ? '<span class="l">Solo vista: ' + esc(S.ctl.owner || 'otro') + ' manda</span><span class="s">Solo vista</span>' : '<span class="l">Nadie tiene el control</span><span class="s">nadie manda</span>';
-        ch.title = ES.help.ctl_chip + '\n' + (S.ctl.mine ? 'Este navegador manda.' : vo ? 'Lo tiene ' + S.ctl.owner + '.' : 'Nadie lo tiene: lo toma el primero que mande algo.');
-        $('ctl-info').textContent = S.ctl.mine ? 'Tienes el control (este navegador manda; el STOP funciona en todos).' :
-            vo ? 'Solo vista: lo tiene ' + S.ctl.owner + '. Puedes preparar rutas y pulsar STOP.' : 'Nadie tiene el control: lo toma el primer navegador que mande algo.';
+        $('ctl-info').textContent = S.ctl.mine ? 'Manda esta pantalla.' : vo ? 'Manda ' + S.ctl.owner + '. Aquí puedes preparar rutas y pulsar STOP.' :
+            'Nadie tiene el control: lo toma la primera pantalla que mande algo.';
         setAvail($('btn-take'), !S.ctl.mine, 'Ya tienes el control');
         setAvail($('btn-release'), !!S.ctl.mine, 'No tienes el control');
         document.querySelectorAll('#mode-btns [data-mode], #btn-mode-stop, #sec-robot [data-action], #btn-arm').forEach(function (b) { b.classList.toggle('vo', vo); });
@@ -1892,6 +2339,14 @@
                              (bad ? ': MÁS ESTRECHA QUE EL ROBOT — puede no pasar' : ': el robot para delante, espera a que se abra y cruza despacio')).addTo(layer);
         });
     }
+    // a narrow place of the route (warning narrow_place / narrow_round): the wait card says the same (model.narrow_place_text)
+    function narrowText(w) {
+        if (w.kind === 'narrow_round') return 'Rodea un paso estrecho de ' + fmt(w.width_m, 2, ' m') + ': ' + fmt(w.length_m, 0, ' m') + ' en vez de ' + fmt(w.direct_m, 0, ' m') + '.';
+        if (w.at === 'start') return 'Sale de un paso estrecho de ' + fmt(w.width_m, 2, ' m') + ': despacio.';
+        var len = (w.s1_m || 0) - (w.s_m || 0);
+        return 'Paso estrecho de ' + fmt(w.width_m, 2, ' m') + ' a ' + fmt(w.s_m, 0, ' m') + (len >= 2 ? ' (' + fmt(len, 0, ' m') + ' de largo)' : '') +
+               (w.measure_m ? ': lo mide antes de entrar (necesita ' + fmt(w.measure_m, 2, ' m') + '); si no cabe, crúzalo con el mando' : ': crúzalo con el mando');
+    }
     // the preview's doors and narrow stretches, said in the card (a door too narrow for the robot in red)
     function alongLines(pr) {
         var out = [], doors = pr.doors || [], nar = pr.narrow_stretches || (pr.narrow_m || []).map(function (iv) { return { s0_m: iv[0], s1_m: iv[1] }; });
@@ -1901,6 +2356,7 @@
                                               fmt(d.need_m || ROBOT_W + 0.2, 2, ' m') + '. Puede no pasar: revisa sus lados (¿mal marcada?) o termina con el mando.' });
         });
         (pr.warnings || []).forEach(function (w) {
+            if (w.kind === 'narrow_round' || w.kind === 'narrow_place') out.push({ level: w.kind === 'narrow_round' || w.at === 'start' ? 'info' : 'warn', text: narrowText(w) });
             if (w.kind !== 'door_narrow' || doors.some(function (d) { return doorTooNarrow(d) && (d.id === w.id || d.name === w.name); })) return;
             out.push({ level: 'bad', text: 'Puerta «' + (w.name || '?') + '» marcada de ' + fmt(w.width_m, 2, ' m') + ': el robot necesita ' + fmt(w.need_m, 2, ' m') + '. Puede no pasar.' });
         });
@@ -1942,6 +2398,22 @@
     }
     // Live occupancy: in Operación (and Avanzado without «Ocupación local») only the obstacles (palette index 2: the
     // map's, faint; 3: unexpected, magenta), by rewriting the PNG's tRNS alphas; the whole grid with the layer on
+    // «LiDAR»: the live layer's 5 cm near zone around the robot, by height; the server sends it only while asked
+    var LIDAR_COLOR = ['', 'rgb(255,90,54)', 'rgb(255,176,0)', 'rgb(63,208,255)', 'rgb(178,141,255)'];
+    function lidarWant() {
+        var on = !!S.lay.lidar, sk = window.NAV && window.NAV.socket;
+        want(L_.lidar, on && !!S.lidarUrl);
+        if (sk && sk.connected && S.lidarSent !== on) { sk.emit('lidar', { on: on }); S.lidarSent = on; }
+    }
+    function applyLidar(o) {
+        if (!o || !o.png || !L_.lidar || !S.lay.lidar) return;
+        var url = URL.createObjectURL(new Blob([o.png], { type: 'image/png' }));
+        L_.lidar.setUrl(url);
+        L_.lidar.setBounds(L.latLngBounds(o.bounds));
+        if (S.lidarUrl) URL.revokeObjectURL(S.lidarUrl);
+        S.lidarUrl = url;
+        want(L_.lidar, true);
+    }
     function applyOcc(o) {
         if (!o || !o.png) return;
         S.occRaw = o;
@@ -1989,17 +2461,16 @@
     function row(k, v) { return '<tr><td>' + esc(k) + '</td><td>' + v + '</td></tr>'; }
     function applyHealth(h) {
         if (!h) return;
-        var lg = h.logger, t = h.traffic || {}, rows = '', loc = (S.live && S.live.loc) || {};
+        var lg = h.logger, t = h.traffic || {}, rows = '';
         var fl = h.fastlio_hz, noFl = CFG.sim && !fl;          // the closed-loop simulation runs without FAST-LIO
         rows += row('FAST-LIO', noFl ? 'no se usa en la simulación' : '<span style="color:' + (fl >= 9 ? 'var(--clr-success)' : fl > 0 ? 'var(--clr-warning)' : 'var(--clr-danger)') + '">' +
                     fmt(fl, 1, ' Hz') + '</span>' + (h.fastlio ? ' · ' + esc(h.fastlio) : '') +
                     (h.fastlio_restarts !== null && h.fastlio_restarts !== undefined ? ' · reinicios ' + h.fastlio_restarts : ''));
-        rows += row('Localización', esc(loc.status || 'sin datos') + (loc.reason ? ' · ' + esc(loc.reason) : '') + ' · σ ' + fmt(h.loc_sigma_xy, 2, ' m'));
         rows += row('Sesión de mapa', lg ? (lg.recording ? '● grabando ' : '○ ') + esc(lg.session || '—') + ' · ' + (lg.keyframes || 0) +
                     ' kf · ' + fmt((lg.run_path_m || lg.path_m || 0) / 1000, 2, ' km') + (lg.closed_count ? ' · ' + lg.closed_count + ' cerradas' : '') +
                     (lg.disabled ? ' · <b>PARADO (disco)</b>' : '') : 'sin datos (logger no arrancado)');
         var cpu = h.cpu || {};
-        rows += row('CPU host', cpu.host_cores !== undefined && cpu.host_cores !== null ? fmt(cpu.host_cores, 1) + ' / ' + cpu.ncpu + ' núcleos · load ' + fmt(cpu.load1, 1) : '—');
+        rows += row('Procesador', cpu.host_cores !== undefined && cpu.host_cores !== null ? fmt(cpu.host_cores, 1) + ' / ' + cpu.ncpu + ' núcleos · carga ' + fmt(cpu.load1, 1) : '—');
         Object.keys(h.disks || {}).forEach(function (k) { var d = h.disks[k]; rows += row('Disco ' + k, fmt(d.free_gb, 0) + ' GB libres de ' + fmt(d.total_gb, 0)); });
         rows += row('Tráfico', 'servidor ' + fmt(t.kB_s, 1, ' kB/s') + ' · esta conexión ' + fmt(rxRate(), 1, ' kB/s') + ' · ' + (h.clients || 0) + ' navegador(es)');
         $('dbg-table').innerHTML = rows;
@@ -2009,7 +2480,6 @@
         });
         $('cpu-table').innerHTML = ct || '<tr><td>sin datos</td></tr>';
         $('dbg-summary').textContent = (noFl ? '' : 'FAST-LIO ' + fmt(fl, 1, ' Hz') + ' · ') + fmt(t.kB_s, 1, ' kB/s');
-        $('f-traffic').textContent = fmt(rxRate(), 1, ' kB/s');
     }
     function applyMode(m) {
         if (!m) return;
@@ -2018,7 +2488,6 @@
             m.backend === 'systemd' ? 'Servicios del robot: ' + (!m.running ? 'SLAM y autonomía parados' : m.mode === 'nav' ? 'SLAM y autonomía en marcha' : 'SLAM en marcha, autonomía parada') :
             m.running ? 'robot.launch mode:=' + m.mode + ' (' + (m.owner || '?') + (m.pid ? ', pid ' + m.pid : '') + ')' : 'robot.launch parado';
         $('mode-info').textContent = info;
-        $('mode-info').title = m.message || '';
         var vo = viewOnly(), vw = T(ES.off.view_only, { owner: S.ctl.owner }), nw = T(ES.off.modes_none, { why: CFG.sim ? 'simulación' : 'configuración' });
         document.querySelectorAll('#mode-btns [data-mode]').forEach(function (b) {
             var cur = !!m.running && m.mode === b.dataset.mode;
@@ -2063,13 +2532,15 @@
                 try { fn(d); } catch (e) { reportClient('handler', ev + ': ' + (e && e.stack || e)); }
             });
         };
-        socket.on('connect', function () { S.lastRx = Date.now(); $('st-conn').hidden = true; $('conn-banner').hidden = true; });
+        socket.on('connect', function () { S.lastRx = Date.now(); $('st-conn').hidden = true; $('conn-banner').hidden = true; S.lidarSent = null; lidarWant(); });
         socket.on('disconnect', function () { $('st-conn').hidden = false; $('conn-banner').hidden = false; });
         on('full', applyFull);
         on('live', applyLive);
         on('route', applyRoute);
         on('trail', applyTrail);
         on('occ', applyOcc);
+        on('lidar', applyLidar);
+        on('near', applyNear);
         on('health', applyHealth);
         on('event', function (l) { addEvents(l, false); });
         on('mode', applyMode);
@@ -2109,16 +2580,38 @@
                 var o = document.createElement('option'); o.value = x.name; o.textContent = label; sel.appendChild(o);
                 var li = document.createElement('li'), sp = document.createElement('span');
                 sp.textContent = label;
-                var b1 = document.createElement('button'); b1.type = 'button'; b1.className = 'btn btn-s'; b1.textContent = 'Cargar'; b1.setAttribute('data-help', 'route_load'); b1.title = ES.help.route_load;
+                var b1 = document.createElement('button'); b1.type = 'button'; b1.className = 'btn btn-s'; b1.textContent = 'Cargar'; b1.setAttribute('data-help', 'route_load');
                 b1.addEventListener('click', function () { loadRoute(x.name); });
-                var b2 = document.createElement('button'); b2.type = 'button'; b2.className = 'btn btn-s btn-danger'; b2.textContent = '🗑'; b2.setAttribute('data-help', 'route_del'); b2.title = ES.help.route_del;
+                var b2 = document.createElement('button'); b2.type = 'button'; b2.className = 'btn btn-s btn-danger'; b2.textContent = '🗑'; b2.setAttribute('data-help', 'route_del');
                 b2.addEventListener('click', function () { deleteRoute(x.name); });
                 li.appendChild(sp); li.appendChild(b1); li.appendChild(b2); ul.appendChild(li);
             });
-            if (!S.routes.length) ul.innerHTML = '<li class="muted small">Ninguna todavía (previsualiza una y «Guardar»)</li>';
+            if (!S.routes.length) ul.innerHTML = '<li class="muted small">Ninguna todavía: se guardan en Avanzado, al preparar una ruta</li>';
+            savedMenu();
             S.cardSig = '';
             renderCard();
         });
+    }
+    // the saved routes inside «Ir a ▾» (same list and the same loading as «Rutas y puntos»)
+    function savedMenu(open) {
+        var d = $('goto-saved'), h = '';
+        if (!d) return;
+        if (open !== undefined) {
+            d.hidden = !open;
+            var e = document.querySelector('#goto-menu [data-goto="saved"]');
+            e.setAttribute('aria-expanded', String(!!open));
+            e.textContent = '⭐ Ruta guardada ' + (open ? '▾' : '▸');
+        }
+        if (d.hidden) return;
+        S.routes.forEach(function (x) {
+            h += '<button type="button" role="menuitem" data-saved="' + esc(x.name) + '" data-help="route_load">' + esc(x.name) +
+                 (x.length_m ? ' <small>(' + Math.round(x.length_m) + ' m)</small>' : '') + '</button>';
+        });
+        if (!S.routes.length) h = '<div class="goto-empty small muted">No hay rutas guardadas todavía' + (adv() ? ': prepara una ruta y «Guardar».' : '.') + '</div>';
+        else h += '<button type="button" role="menuitem" data-goto="manage" data-help="goto_manage" class="goto-manage">Ver o borrar en «Rutas y puntos»…</button>';
+        d.innerHTML = h;
+        placeBoxes();
+        if (open) d.scrollIntoView({ block: 'nearest' });           // a short menu (phone) scrolls to the list
     }
     function saveRoute() {
         var P = S.plan, r = P && P.res;
@@ -2129,7 +2622,12 @@
                   r.route.features[0].geometry.coordinates.slice(-1).map(function (c) { return [c[1], c[0]]; }));
         command('/api/routes', { name: name, waypoints: wps, route_geojson: r.route, edge_ids: r.edge_ids,
                                  length_m: r.length_m, map_version: r.map_version, allow_inferred: inferredOn() })
-            .then(function (res) { if (res.success) { S.saveOpen = false; loadRouteList(); } });
+            .then(function (res) {
+                if (!res.success) return;
+                S.saveOpen = false;
+                if (S.plan === P && P.pts.length) P.saved = { name: res.route.name, was: JSON.stringify(P.pts.map(function (p) { return p.ll; })) };
+                loadRouteList();
+            });
     }
     function loadRoute(name) {
         $('saved-select').value = '';
@@ -2139,7 +2637,12 @@
             $('allow-inferred').checked = !!(r.route.options || {}).allow_inferred;
             restyleGraph();
             S.plan = newPlan();
-            S.plan.loaded = { name: r.route.name, req: r.request, how: r.how, waypoints: r.route.waypoints || [] };
+            var w = r.route.waypoints || [];
+            if (w.length) {
+                S.plan.pts = w.map(function (q) { return { ll: q.slice(0, 2), kind: 'click' }; });
+                S.plan.saved = { name: r.route.name, was: JSON.stringify(S.plan.pts.map(function (p) { return p.ll; })) };
+                labelPoints();
+            } else S.plan.loaded = { name: r.route.name, req: r.request, how: r.how, waypoints: w };      // an old file: only its line
             S.saveOpen = false;
             $('route-name').value = r.route.name;
             setUi(null);
@@ -2150,7 +2653,7 @@
         if (!window.confirm(T(ES.ask.route_delete, { name: name }))) return;
         api('/api/routes/' + encodeURIComponent(name), undefined, 'DELETE').then(function (r) {
             say(r);
-            if (r.success && S.plan && S.plan.loaded && S.plan.loaded.name === name) clearPlan();
+            if (r.success && S.plan && (S.plan.saved || S.plan.loaded || {}).name === name) clearPlan();
             loadRouteList();
         });
     }
@@ -2223,8 +2726,7 @@
                 ul.appendChild(li);
                 if (on[x.name]) showRef(x.name, true, k);
             });
-            if (!S.refs.length) ul.innerHTML = '<li class="muted small">Ninguna (sube un GeoJSON o cópialo en la carpeta)</li>';
-            applyHelp(ul);
+            if (!S.refs.length) ul.innerHTML = '<li class="muted small">Ninguna todavía</li>';
         });
     }
     function dropRef(name) {
@@ -2292,18 +2794,13 @@
     }
 
     // ── Menus, sections, help ─────────────────────────────────────────
-    function closeMenu() {
-        ['goto-menu', 'mark-menu'].forEach(function (id) { if ($(id)) $(id).hidden = true; });
-        ['t-goto-menu', 't-mark'].forEach(function (id) { if ($(id)) $(id).setAttribute('aria-expanded', 'false'); });
-    }
     function restyleGraph() {
         components();
         if (L_.graphLine) L_.graphLine.setStyle(graphStyle);
         if (L_.graphCase) L_.graphCase.setStyle(caseStyle);
-        $('opts-sum').textContent = inferredOn() ? 'con tramos no recorridos' : 'solo caminos recorridos';
+        $('opts-sum').textContent = inferredOn() ? 'también caminos no recorridos' : 'solo zona conocida';
     }
-    // The page's own chrome (built here, so an older cached template works too): toolbar, ⚑ Incidencia, the view
-    // switch (header on a desktop, the «?» popup on a phone), the stale-data chip; the parts only for «Avanzado»
+    // The toolbar over the map
     function buildChrome() {
         $('map-tools').innerHTML =
             '<div class="goto-split" id="goto-split">' +
@@ -2312,8 +2809,10 @@
               '<div class="goto-menu" id="goto-menu" role="menu" hidden>' +
                 '<button type="button" role="menuitem" data-goto="one" data-help="goto_one">📍 Un destino <small>(toca el mapa)</small></button>' +
                 '<button type="button" role="menuitem" data-goto="multi" data-help="goto_multi">〰 Ruta con paradas <small>(varios toques)</small></button>' +
+                '<button type="button" role="menuitem" data-goto="draw" data-help="draw">✏️ Dibujar la ruta <small>(arrastra)</small></button>' +
                 '<button type="button" role="menuitem" data-goto="search" data-help="goto_search">🏢 Edificio o punto…</button>' +
-                '<button type="button" role="menuitem" data-goto="saved" data-help="goto_saved">⭐ Ruta guardada…</button>' +
+                '<button type="button" role="menuitem" data-goto="saved" data-help="goto_saved" aria-expanded="false">⭐ Ruta guardada ▸</button>' +
+                '<div class="goto-sub" id="goto-saved" role="group" aria-label="Rutas guardadas" hidden></div>' +
               '</div></div>' +
             '<button type="button" class="tool" id="t-lab" data-help="lab">🏠<span class="tool-t tl-long"> Volver al lab</span><span class="tool-t tl-short"> Lab</span></button>' +
             '<div class="goto-split" id="mark-split">' +
@@ -2325,49 +2824,12 @@
               '</div></div>' +
             '<div class="search-box"><input id="search" type="search" list="places" placeholder="Ir a edificio…" autocomplete="off" aria-label="Buscar edificio o punto" data-help="search">' +
               '<datalist id="places"></datalist></div>' +
-            '<button type="button" class="tool" id="t-search" data-help="search_btn" aria-label="Buscar">🔍</button>';
-        if (!$('incident-btn')) {
-            var ib = document.createElement('button');
-            ib.type = 'button'; ib.id = 'incident-btn'; ib.className = 'incident-btn'; ib.setAttribute('data-help', 'incident_btn');
-            ib.innerHTML = '⚑<span class="tool-t"> Incidencia</span>';
-            $('stop-btn').parentNode.insertBefore(ib, $('stop-btn'));
-        }
-        if (!$('st-stale')) {
-            var sc = document.createElement('span');
-            sc.id = 'st-stale'; sc.className = 'st-stale'; sc.hidden = true; sc.setAttribute('data-help', 'stale');
-            $('status-line').insertBefore(sc, $('status-line').firstChild);
-        }
-        if (!document.querySelector('.view-switch')) {
-            [[document.querySelector('.header-tools'), 'in-header'], [$('help-pop'), 'in-help']].forEach(function (x) {
-                if (!x[0]) return;
-                var d = document.createElement('div');
-                d.className = 'view-switch ' + x[1]; d.setAttribute('role', 'group'); d.setAttribute('aria-label', 'Vista'); d.setAttribute('data-help', 'view_switch');
-                d.innerHTML = (x[1] === 'in-help' ? '<span class="small muted">Vista:</span>' : '') +
-                              '<button type="button" data-view="op" data-help="view_switch">Operación</button><button type="button" data-view="adv" data-help="view_switch">Avanzado</button>';
-                x[0].insertBefore(d, x[1] === 'in-help' ? x[0].querySelector('h3') : x[0].firstChild);
-            });
-        }
-        ensureKinds();
-        advTag();
+            '<button type="button" class="tool" id="t-search" data-help="goto_search" aria-label="Buscar">🔍</button>';
     }
-    function advTag() {          // parts of the side panel only for «Avanzado» (works on the older template too)
-        function tag(el) { if (el) el.classList.add('adv-only'); }
-        function h3Before(el) { var p = el && el.previousElementSibling; while (p && p.tagName !== 'H3') p = p.previousElementSibling; return p; }
-        ['mode-btns', 'mode-info', 'mode-now', 'arm-info', 'map-info', 'sim-tools', 'ctl-info', 'sec-details', 'card-debug', 'hd-map', 'ref-list', 'opts-sum'].forEach(function (id) { tag($(id)); });
-        tag(h3Before($('mode-btns')));
-        if ($('btn-arm')) { tag($('btn-arm').parentNode); tag(h3Before($('btn-arm').parentNode)); }
-        tag(h3Before($('map-info')));
-        tag(h3Before($('ctl-info')));
-        if ($('btn-take')) tag($('btn-take').parentNode);
-        tag(document.querySelector('#sec-robot [data-action=reloc_global]'));
-        tag($('allow-inferred') && $('allow-inferred').closest('label'));
-        tag($('max-speed') && $('max-speed').closest('label'));
-        tag(h3Before($('ref-list')));
-        tag($('ref-file') && $('ref-file').closest('label'));
-        tag($('ref-dir') && $('ref-dir').closest('p'));
-        var pn = document.querySelector('#sec-route-opts > [data-action=poi_new]');
-        if (pn) { tag(pn); tag(pn.nextElementSibling); }
-        tag(document.querySelector('.footer'));
+    // The view switch and the theme: in the header, or at the foot of the side panel on a phone
+    function placeTools() {
+        var v = $('view-tools'), to = NARROW.matches ? $('side-foot') : $('header-tools');
+        if (v.parentNode !== to) to.insertBefore(v, to.firstChild);
     }
     function applyView() {
         var a = adv();
@@ -2378,8 +2840,7 @@
             b.classList.toggle('on', on);
             b.setAttribute('aria-pressed', String(on));
         });
-        var st = document.querySelector('#sec-route-opts .sec-t');
-        if (st) st.textContent = a ? 'Opciones de ruta' : 'Rutas guardadas y puntos';
+        $('sum-robot').setAttribute('data-help', a ? 'sec_robot_adv' : 'sec_robot');
         if (!a) {                 // Operación: no hidden route options (only driven paths, the configured speed)
             if ($('allow-inferred').checked) { $('allow-inferred').checked = false; restyleGraph(); if (S.plan) plan(); }
             $('max-speed').value = '';
@@ -2396,12 +2857,13 @@
         lsSet('navView', v);
         if (changed) {
             applyView();
-            toast(v === 'adv' ? 'Vista Avanzado: capas de análisis, modos, detalles y depuración' : 'Vista Operación: lo justo para llevar y ver el robot', 'info', 2500);
+            toast(v === 'adv' ? 'Vista Avanzado' : 'Vista Operación', 'info', 2500);
         }
     }
     function initSections() {
         var st = lsGet('navSections', {});
         document.querySelectorAll('details.sec').forEach(function (d) {
+            if (d.id === 'sec-modes') return;                        // «Parar todo» is never found open on loading the page
             if (st[d.id] !== undefined) d.open = !!st[d.id];
             d.addEventListener('toggle', function () { var s = lsGet('navSections', {}); s[d.id] = d.open; lsSet('navSections', s); });
         });
@@ -2420,24 +2882,28 @@
             follow: function (z) { if (!S.follow) $('t-center').click(); if (z) map.setZoom(z); },
             following: function () { return { follow: S.follow, wanted: S.followWanted }; },
             view: function (v) { if (v) setView(v); return S.view; },
+            help: function (sel) { return helpOf(helpHost(document.querySelector(sel))); },
+            tip: function () { return S.tip ? { pinned: S.tip.pinned, text: $('bubble-text').textContent } : null; },
             // the layer control: set (any of base, paths, points, kinds{}, adv{}) and read what is on the map
             layers: function (o) {
                 if (o) {
-                    ['base', 'paths', 'points'].forEach(function (k) { if (o[k] !== undefined) S.lay[k] = o[k]; });
+                    ['base', 'paths', 'points', 'lidar'].forEach(function (k) { if (o[k] !== undefined) S.lay[k] = o[k]; });
                     ['kinds', 'adv'].forEach(function (k) { if (o[k]) Object.keys(o[k]).forEach(function (x) { S.lay[k][x] = o[k][x]; }); });
                     lsSet('navLayers3', S.lay);
                     applyLayers();
                 }
                 var on = function (l) { return !!(l && map.hasLayer(l)); };
-                return { base: S.lay.base, paths: S.lay.paths, points: S.lay.points, kinds: S.lay.kinds, adv: S.lay.adv,
-                         on: { umh: on(L_.base), pnoa: on(L_.pnoa), osmOnline: on(L_.osmOnline), osm: on(L_.osm), graph: on(L_.graph), trav: on(L_.trav),
-                               cov: on(L_.cov), trail: on(L_.trail), cover: on(L_.cover), occ: on(L_.occ), refs: map.getPane('refs').style.display !== 'none' },
+                return { base: S.lay.base, paths: S.lay.paths, points: S.lay.points, lidar: S.lay.lidar, kinds: S.lay.kinds, adv: S.lay.adv,
+                         on: { umh: on(L_.base), pnoa: on(L_.pnoa), osmOnline: on(L_.osmOnline), osm: on(L_.osm), graph: on(L_.graph), conf: on(L_.conf), trav: on(L_.trav),
+                               cov: on(L_.cov), trail: on(L_.trail), cover: on(L_.cover), occ: on(L_.occ), lidar: on(L_.lidar), refs: map.getPane('refs').style.display !== 'none' },
                          detour: S.detour || null, marks: document.querySelectorAll('.leaflet-marks-pane .poi-icon').length,
                          panel: $('lay-panel') && !$('lay-panel').hidden ? $('lay-panel').textContent : null,
                          legend: legendHtml().replace(/<[^>]+>/g, '|').split('|').filter(function (x) { return x.trim(); }) };
             },
             stale: function () { return { stale: S.stale, age_ms: Date.now() - S.lastRx, hb: S.hb, chip: $('st-stale') && !$('st-stale').hidden ? $('st-stale').textContent : null }; },
             mark: function (kind) { startPoi(null, null, kind); },
+            drawStart: function () { startDraw(); },
+            drawLine: function (pts) { startDraw(); addStroke(pts, false); },
             poi: function () { var P = S.poi; return P ? { step: P.step, ll: P.ll, ends: P.ends, a: P.a, kind: $('poi-kind').value, name: $('poi-name').value } : null; },
             lastGo: function () { return S.lastGo; },
             ui: function () { return S.ui; },
@@ -2449,16 +2915,16 @@
                          secondary: (c.secondary || []).map(function (a) { return a.action; }) };
             },
             plan: function () { var P = S.plan; return P ? { n: P.pts.length, busy: P.busy, res: P.res, finalYaw: P.finalYaw, labels: P.pts.map(function (p) { return p.label; }) } : null; },
-            // every visible control has a non-empty help text (tooltip / long press): returns the ones without
+            // every visible control has a short help text (tooltip / long press), and none a native title: returns the others
             helpAudit: function () {
-                applyHelp(document);
-                var bad = [];
-                document.querySelectorAll('button, select, input, summary, a.btn, [data-action], .leaflet-control-zoom a, .leaflet-control-layers-toggle').forEach(function (e) {
+                var bad = [], long = function (t) { return t.split('\nAhora no: ')[0].length > 160; };
+                document.querySelectorAll('button, select, input, summary, a.btn, [data-action], .leaflet-control-zoom a').forEach(function (e) {
                     var r = e.getBoundingClientRect();
                     if (!r.width || !r.height || getComputedStyle(e).visibility === 'hidden') return;
-                    var host = e.closest('[data-help]'), t = helpOf(e) || e.title || (host ? helpOf(host) : '');
-                    if (!t || !String(t).trim()) bad.push((e.id || e.getAttribute('data-action') || e.className || e.tagName) + ': ' + (e.textContent || e.value || '').trim().slice(0, 30));
+                    var t = helpOf(helpHost(e)).trim();
+                    if (!t || long(t) || /[{}]/.test(t)) bad.push((e.id || e.getAttribute('data-action') || e.className || e.tagName) + ': ' + (e.textContent || e.value || '').trim().slice(0, 30));
                 });
+                document.querySelectorAll('[title]').forEach(function (e) { if (e.title) bad.push('native title: ' + e.title); });
                 return bad;
             },
             takeControl: function () { return api('/api/control', { action: 'take' }).then(function (r) { applyControl(r); return r; }); },
@@ -2472,19 +2938,21 @@
         }
     };
     document.addEventListener('DOMContentLoaded', function () {
-        if (window.SharedUiCore) SharedUiCore.initThemeToggle();
-        var th = document.querySelector('[data-theme-toggle-host] button, [data-theme-toggle-host] [role=button]');
-        if (th) { th.setAttribute('data-help', 'theme'); th.setAttribute('aria-label', 'Tema claro u oscuro'); }
-        $('f-version').textContent = VER;
-        var hm = $('hd-map'), hp = hm.previousSibling;          // «· mapa vXXXX» (Avanzado only): the dot goes with it
-        if (hp && hp.nodeType === 3) hp.textContent = hp.textContent.replace(/\s*·\s*$/, ' ');
-        hm.textContent = '· mapa ' + VER;
-        $('map-info').textContent = 'Versión ' + VER + (CFG.map_built ? ' (productos web de ' + String(CFG.map_built).slice(0, 16).replace('T', ' ') + ' UTC)' : '') +
-            '. Una sola versión por GUI: para usar otra, reinicia la GUI con map_version:=vXXXX (la navegación debe usar la misma).';
+        function themeLabel() {                // the shared toggle labels itself in English
+            var th = $('btn-theme');
+            if (!th) return;
+            th.removeAttribute('title');
+            th.setAttribute('data-help', 'theme');
+            th.setAttribute('aria-label', 'Tema claro u oscuro');
+        }
+        if (window.SharedUiCore) { SharedUiCore.initThemeToggle({ onThemeChange: themeLabel }); themeLabel(); }
+        $('hd-map').textContent = '· mapa ' + VER;
         $('sim-tools').hidden = !CFG.sim_teleport;
         $('api-log-path').textContent = CFG.api_log || '—';
-        document.querySelectorAll('.dl').forEach(function (e) { e.textContent = DL; });
+        applyTriggers({});
         buildChrome();
+        placeTools();
+        if (NARROW.addEventListener) NARROW.addEventListener('change', placeTools);
         initSections();
         initMap();
         S.followWanted = lsGet('navFollow', null);
@@ -2514,48 +2982,43 @@
         document.addEventListener('click', function (e) {
             var t = e.target, b = t.closest ? t.closest('[data-action]') : null;
             if (b && !b.disabled) { e.preventDefault(); doAction(b.getAttribute('data-action')); }
-            if (!t.closest || !t.closest('#goto-split, #mark-split')) closeMenu();
-            if (!t.closest || !t.closest('.lay-ctl')) { if ($('lay-panel') && !$('lay-panel').hidden) layerPanel(false); }
-            if (!$('help-pop').hidden && t.closest && !t.closest('#help-pop') && !t.closest('#help-btn')) $('help-pop').hidden = true;
         });
         $('t-goto').addEventListener('click', function () {
-            closeMenu();
-            if (S.ui === 'pick') { if (S.plan) setUi(null); else clearPlan(); } else setUi('pick');
+            closeBoxes();
+            if (S.ui === 'pick' || S.ui === 'draw') { if (S.plan) setUi(null); else clearPlan(); } else setUi('pick');      // pressed again: out
         });
-        function menu(btn, id) {
-            $(btn).addEventListener('click', function (e) {
-                e.stopPropagation();
-                var m = $(id), open = m.hidden;
-                closeMenu();
-                m.hidden = !open;
-                $(btn).setAttribute('aria-expanded', String(open));
-            });
+        ['goto-menu', 'mark-menu', 'help-pop'].forEach(function (id) { $(BOXES[id]).addEventListener('click', function () { setBox(id, $(id).hidden); }); });
+        $('help-close').addEventListener('click', function () { setBox('help-pop', false); });
+        // the map's size changes with the card under it (phone) or the window: Leaflet and the open boxes follow it
+        if (window.ResizeObserver) {
+            new ResizeObserver(function () { map.invalidateSize({ animate: false }); placeBoxes(); }).observe($('map-card'));
+            new ResizeObserver(function () { placeBoxes(); }).observe($('map-tools'));      // its rows (search box, narrow map)
         }
-        menu('t-goto-menu', 'goto-menu');
-        menu('t-mark', 'mark-menu');
+        // «⭐ Ruta guardada ▸»: the saved routes open right there, under it (18-dic: it only unfolded the side panel)
+        $('goto-menu').addEventListener('click', function (e) {
+            var r = e.target.closest('[data-saved]');
+            if (e.target.closest('[data-goto="saved"]')) { savedMenu($('goto-saved').hidden); return; }
+            if (r) { closeBoxes(); loadRoute(r.getAttribute('data-saved')); }
+            if (e.target.closest('[data-goto="manage"]')) { closeBoxes(); $('sec-route-opts').open = true; $('saved-list').scrollIntoView({ block: 'center' }); }
+        });
         document.querySelectorAll('#goto-menu [data-goto]').forEach(function (b) {
-            b.addEventListener('click', function (e) {
-                e.stopPropagation();
+            if (b.getAttribute('data-goto') === 'saved') return;
+            b.addEventListener('click', function () {
                 var k = b.getAttribute('data-goto');
-                closeMenu();
+                closeBoxes();
                 if (k === 'one') { clearPlan(true); setUi('pick'); }
                 else if (k === 'multi') { clearPlan(true); setUi('pick', { multi: true }); }
+                else if (k === 'draw') startDraw();
                 else if (k === 'search') { $('map-tools').classList.add('search-open'); $('search').focus(); }
-                else if (k === 'saved') {
-                    if (!S.routes.length) { toast('No hay rutas guardadas todavía', 'info'); return; }
-                    $('sec-route-opts').open = true;
-                    $('saved-list').scrollIntoView({ block: 'center' });
-                }
             });
         });
         document.querySelectorAll('#mark-menu [data-mark]').forEach(function (b) {
-            b.addEventListener('click', function (e) {
-                e.stopPropagation();
-                closeMenu();
+            b.addEventListener('click', function () {
+                closeBoxes();
                 startPoi(null, null, b.getAttribute('data-mark'));
             });
         });
-        $('t-lab').addEventListener('click', function () { closeMenu(); goLab(); });
+        $('t-lab').addEventListener('click', function () { closeBoxes(); goLab(); });
         $('t-search').addEventListener('click', function () {
             var o = !$('map-tools').classList.contains('search-open');
             $('map-tools').classList.toggle('search-open', o);
@@ -2564,21 +3027,14 @@
         $('t-center').addEventListener('click', followToggle);
         $('incident-btn').addEventListener('click', saveIncident);
         document.querySelectorAll('.view-switch [data-view]').forEach(function (b) {
-            b.addEventListener('click', function (e) { e.stopPropagation(); setView(b.getAttribute('data-view')); });
+            b.addEventListener('click', function () { setView(b.getAttribute('data-view')); });
         });
-        $('help-btn').addEventListener('click', function (e) {
-            e.stopPropagation();
-            $('help-pop').hidden = !$('help-pop').hidden;
-            $('help-btn').setAttribute('aria-expanded', String(!$('help-pop').hidden));
-        });
-        $('help-close').addEventListener('click', function () { $('help-pop').hidden = true; });
         $('allow-inferred').addEventListener('change', function () {     // Avanzado: the previous preview stays, grey, to compare
             var P = S.plan;
             S.prevRes = P && P.res && P.res.success && adv() ? { ai: !inferredOn(), length_m: P.res.length_m, ll: L_.preview.getLatLngs().slice(), key: planKey() } : null;
             restyleGraph();
             if (S.plan) plan();
         });
-        $('poi-radius').addEventListener('input', function () { if (S.poi) S.poi.dirty = true; });
         $('poi-kind').addEventListener('change', function () {
             var P = S.poi;
             if (P) {
@@ -2594,13 +3050,10 @@
         });
         ['poi-glass', 'poi-door'].forEach(function (id) { $(id).addEventListener('change', function () { if (S.poi) S.poi.dirty = true; drawPoi(); }); });
         $('poi-name').addEventListener('input', function () { if (S.poi) { S.poi.dirty = true; editBanner(); } });
-        // Esc inside the point's form cancels the edit (elsewhere Esc is STOP, always)
-        $('card-poi').addEventListener('keydown', function (e) { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); ACTIONS.poi_cancel(); } });
-        $('stop-btn').addEventListener('click', function () { command('/api/stop', {}); });
-        document.addEventListener('keydown', function (e) {            // Esc = STOP; Ctrl+Z = undo; Supr = remove stop
-            var typing = /INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName);
-            if (e.key === 'Escape' && !typing) { e.preventDefault(); command('/api/stop', {}); return; }
-            if (typing) return;
+        $('stop-btn').addEventListener('click', stopNow);
+        document.addEventListener('keydown', function (e) { if (e.key === 'Escape') onEsc(e); }, true);      // closes what is open, else STOP
+        document.addEventListener('keydown', function (e) {            // Ctrl+Z = undo; Supr = remove stop
+            if (textField(document.activeElement)) return;
             if ((e.ctrlKey || e.metaKey) && (e.key === 'z' || e.key === 'Z')) { e.preventDefault(); undo(); return; }
             if (e.key === 'Delete' && S.plan && S.plan.pts.length && !S.plan.loaded) {
                 e.preventDefault();
@@ -2648,14 +3101,13 @@
         $('btn-arm').addEventListener('click', armToggle);
         document.querySelectorAll('#mode-btns [data-mode]').forEach(function (b) {
             b.addEventListener('click', function () {
-                if (window.confirm(T(ES.ask.mode, { mode: ES.modes[b.dataset.mode] || b.dataset.mode, cur: currentMode() }))) command('/api/mode', { mode: b.dataset.mode });
+                if (window.confirm(T(ES.ask.mode, { mode: ES.modes[b.dataset.mode] || b.dataset.mode, cur: currentMode(), route: routeActive() ? ES.ask.mode_route : '' }))) command('/api/mode', { mode: b.dataset.mode });
             });
         });
-        $('btn-mode-stop').addEventListener('click', function () { if (window.confirm(ES.ask.mode_stop)) command('/api/mode', { action: 'stop' }); });
+        $('btn-mode-stop').addEventListener('click', function () { if (window.confirm(T(ES.ask.mode_stop, { route: routeActive() ? ES.ask.mode_route : '' }))) command('/api/mode', { action: 'stop' }); });
         $('saved-select').addEventListener('change', function () { loadRoute($('saved-select').value); });
         $('route-name').addEventListener('keydown', function (e) { if (e.key === 'Enter') saveRoute(); });
         $('btn-diag').addEventListener('click', copyDiag);
-        $('btn-incident').addEventListener('click', saveIncident);
         $('search').addEventListener('change', function () {
             var v = $('search').value, f = findPlace(v);
             if (!f) { if (v) toast('Ningún edificio ni punto se llama «' + v + '»', 'warning'); return; }

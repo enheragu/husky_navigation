@@ -5,7 +5,7 @@
       demo back end in-process (no ROS; Flask + Flask-SocketIO, the map version's web products): page, map files and
       their caching, REST commands, Socket.IO messages, saved routes; with Chrome also the rendered page (no console
       errors, no sideways scrolling on a phone).
-      + real use in Chrome: a click 58 m off the graph (moved onto it, named, «Enviar» on), a multi-stop route through
+      + real use in Chrome: a click off the known ground (moved onto it, named, «Enviar» on), a multi-stop route through
       the «Ir a ▾» menu, the action card of every state (idle, preview, following, dead-man released, takeover,
       STOP latched, localization lost, relocalization, navigation not running) with its main action and no English
       words, STOP never covering another control (desktop and 390 px), the API debug log.
@@ -13,6 +13,12 @@
       the «Añadir como parada» / «Ir solo aquí» prompt, Ctrl+Z, Supr, the final heading), «Armar y enviar» and arming a
       running dry-run route (pause → arm → resume), control ownership between two browsers (STOP always), the Husky's
       battery / e-stop, doors (automatic / glass, width warning) and marked points by kind / zoom.
+      + v5, with real mouse, key and touch events: every box closes with its ✕, its button, a click outside and Esc
+      without a STOP, and Esc with nothing open is STOP; the explanations appear beside the control and go with a click;
+      the strip over the card (speed, limit and why, what is left, GNSS, map session) and the two triggers; the «LiDAR»
+      layer (the topic wanted only while a page shows it).
+      + a touch tablet sideways and upright (touch emulation): 44 px tap targets, the toolbar in one row, the open boxes
+      clear of the toolbar and STOP, the card beside or under the map.
   NAV_GUI_SIM=http://127.0.0.1:5173 python3 nav_gui/test/smoke_test_gui.py [-v] Sim
       against the closed-loop simulation with the real stack (nav_bringup/tools/sim_run.sh interactive, with
       NAV_GUI_PORT; ROS_MASTER_URI of that run): idle, far click and route preview, driving, a person on the route,
@@ -33,6 +39,8 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+
+import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -71,14 +79,14 @@ def http(url, data=None, timeout=10.0, method=None, headers=None):
 
 
 def off_m(base, p):
-    """«N m»: how far the point p is from the driven graph, from the back end's own snap (the map version's graph:
+    """«N m»: how far the point p is from the known ground, from the back end's own snap (it is the map version's:
     the GUI's lines quote it, and it moves a little with every map version)."""
     return "%.0f m" % api(base, "/api/snap", {"lat": p[0], "lon": p[1]})["points"][0]["dist_m"]
 
 
 def far_note(base, what="Destino"):
     """The GUI's line for the FAR click."""
-    return "%s: la marcaste a %s del camino recorrido más cercano; se ajusta a ese punto" % (what, off_m(base, FAR))
+    return "%s: la marcaste a %s de la zona conocida; se ajusta al punto más cercano" % (what, off_m(base, FAR))
 
 
 def api(base, path, data=None, method=None):
@@ -164,6 +172,53 @@ def page_state(c):
         " theme: document.documentElement.dataset.theme})"))
 
 
+# real input events (DevTools): what .click() skips (the pointer events, a control covered by another, the focus)
+def at(c, sel):
+    r = c.evaluate("(function () { var e = document.querySelector(%s); if (!e) return null; e.scrollIntoView({block: 'nearest'});"
+                   " var r = e.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2, r.width]; })()" % json.dumps(sel))
+    assert r and r[2] > 0, "not on screen: " + sel
+    c.sleep(0.1)
+    return r[0], r[1]
+
+
+def move(c, x, y, wait=0.1):
+    c.call("Input.dispatchMouseEvent", type="mouseMoved", x=x, y=y)
+    c.sleep(wait)
+
+
+def click(c, target, wait=0.4):
+    x, y = at(c, target) if isinstance(target, str) else target
+    move(c, x, y, 0)
+    for k in ("mousePressed", "mouseReleased"):
+        c.call("Input.dispatchMouseEvent", type=k, x=x, y=y, button="left", clickCount=1)
+    c.sleep(wait)
+
+
+def press(c, key, wait=0.4):
+    code = {"Escape": 27, "Tab": 9}[key]
+    for k in ("keyDown", "keyUp"):
+        c.call("Input.dispatchKeyEvent", type=k, key=key, code=key, windowsVirtualKeyCode=code)
+    c.sleep(wait)
+
+
+def touch(c, target, hold=0.0, wait=0.4):
+    x, y = at(c, target) if isinstance(target, str) else target
+    c.call("Input.dispatchTouchEvent", type="touchStart", touchPoints=[{"x": x, "y": y}])
+    if hold:
+        c.sleep(hold)
+    c.call("Input.dispatchTouchEvent", type="touchEnd", touchPoints=[])
+    c.sleep(wait)
+
+
+def overlap(c, a, b):
+    return c.evaluate("(function (p, q) { return p.left < q.right && p.right > q.left && p.top < q.bottom && p.bottom > q.top; })"
+                      "(document.querySelector('%s').getBoundingClientRect(), document.querySelector('%s').getBoundingClientRect())" % (a, b))
+
+
+def vital(c, *ids):
+    return [c.evaluate("document.getElementById('vt-%s').textContent" % i) for i in ids]
+
+
 def english(text):
     return [w for w in ENGLISH if w in text]
 
@@ -180,6 +235,27 @@ STOP_OVERLAP_JS = """(function () {
     });
   return bad;
 })()"""
+# a touch tablet: tap targets under 44 px, rows of the toolbar, an open box over the toolbar, STOP or ⚑, the card and the map
+TABLET_JS = """JSON.stringify((function () {
+  var box = function (e) { var r = e.getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; }, small = [], tops = {}, over = [];
+  document.querySelectorAll('button, select, summary, input[type=text], input[type=search], .leaflet-control-zoom a').forEach(function (e) {
+    var r = e.getBoundingClientRect();
+    if (e.closest('[hidden]') || !r.width || !r.height || r.bottom < 0 || r.top > innerHeight || getComputedStyle(e).visibility === 'hidden') return;
+    if (r.height < 43.5 || r.width < 30) small.push((e.id || e.className || e.tagName) + ' ' + Math.round(r.width) + 'x' + Math.round(r.height));
+  });
+  var tools = Array.prototype.filter.call(document.getElementById('map-tools').children, function (e) { return e.getBoundingClientRect().width > 0; });
+  tools.forEach(function (e) { tops[Math.round(e.getBoundingClientRect().top)] = 1; });
+  ['lay-panel', 'goto-menu', 'mark-menu'].forEach(function (id) {      // «Capas»: not over the toolbar; any: not over STOP or ⚑
+    var p = document.getElementById(id); if (p.hidden) return;
+    var q = box(p), keep = [document.getElementById('stop-btn'), document.getElementById('incident-btn')];
+    (id === 'lay-panel' ? tools.concat(keep) : keep).forEach(function (e) {
+      var r = box(e); if (e.contains(p)) return;
+      if (q[0] < r[2] - 1 && q[2] > r[0] + 1 && q[1] < r[3] - 1 && q[3] > r[1] + 1) over.push(id + ' x ' + (e.id || e.className));
+    });
+  });
+  return {small: small, rows: Object.keys(tops).length, over: over, card: box(document.getElementById('card')),
+          map: box(document.getElementById('map')), overflow: document.documentElement.scrollWidth > innerWidth + 1};
+})())"""
 VISIBLE_JS = "(function (id) { var e = document.getElementById(id); return !!e && e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden'; })('%s')"
 PRIMARY_VISIBLE_JS = """(function () {
   var b = document.getElementById('card-primary');
@@ -226,7 +302,7 @@ class Demo(unittest.TestCase):
     def reset(self):
         api(self.base, "/api/cancel", {})
         api(self.base, "/api/release", {})
-        self.be.script(deadman=True, loc="OK", nav=True, person=None, robot=(93.0, -27.2, math.radians(-170.0)),
+        self.be.script(deadman=True, fast=True, gnss=(2, 0.02), ground="driven", loc="OK", nav=True, person=None, robot=(93.0, -27.2, math.radians(-170.0)),
                        estop=False, battery=25.8, charge=0.8)
         self.be.gate.armed = True
         self.be.route, self.be.state = None, "IDLE"
@@ -283,7 +359,7 @@ class Demo(unittest.TestCase):
         bad = api(b, "/api/plan", {"waypoints": [TOO_FAR]})                       # far from any driven edge
         self.assertFalse(bad["success"])
         self.assertEqual((bad["code"], bad["point"]), ("point_far", 0))
-        m = re.match(r"Destino: la marcaste a (\d+) m del camino recorrido más cercano \(máx\. 100 m\)", bad["message"])
+        m = re.match(r"Destino: la marcaste a (\d+) m de la zona conocida \(máx\. 100 m\)", bad["message"])
         self.assertTrue(m and int(m.group(1)) > 250, bad["message"])
         self.assertTrue(api(b, "/api/go", {"waypoints": [GOAL]})["success"])
         wait_state(b, lambda s: s["live"]["mission"].get("state") == "FOLLOWING", 10, "FOLLOWING")
@@ -329,23 +405,22 @@ class Demo(unittest.TestCase):
         self.assertTrue(api(b, "/api/routes/" + urllib.request.quote("Plaza → Altabix"), method="DELETE")["success"])
 
     def test_4b_snap_robot_and_pois(self):
-        """A far click is moved onto the graph and named; the robot off the graph is named; marked points stored
+        """A far click is moved onto the known ground and named; the robot far from it is named; marked points stored
         with the map (seeded with the lab), doors with their geometry."""
         b = self.base
         self.reset()
         s = api(b, "/api/snap", {"lat": FAR[0], "lon": FAR[1]})
         self.assertEqual(s["points"][0]["level"], "adjusted")
-        self.assertTrue(50 < s["points"][0]["dist_m"] < 65, s["points"][0])            # 57.8 m on v0002, 56.3 on v0005
         r = api(b, "/api/plan", {"waypoints": [MID, FAR]})
         self.assertTrue(r["success"], r)
         self.assertEqual(r["notes"][0]["text"], far_note(b, "Parada 2"))
         self.assertEqual(r["request"]["waypoints"][1], [r["points"][1]["lat"], r["points"][1]["lon"]])
-        self.be.script(robot=(5.2, 99.3))                       # 56 m from the driven graph (v0002; v0005 51 m)
+        self.be.script(robot=tuple(self.be.enu.to_enu(np.array([FAR2[0]]), np.array([FAR2[1]]), np.array([self.be.enu.h0]))[0][:2]))
         time.sleep(1.0)
         r = api(b, "/api/plan", {"waypoints": [GOAL]})
         self.assertEqual((r["success"], r["code"]), (False, "robot_far"))
-        m = re.match(r"El robot está a (\d+) m del camino recorrido más cercano \(máx\. 15 m\)", r["message"])
-        self.assertTrue(m and 40 < int(m.group(1)) < 70, r["message"])
+        m = re.match(r"El robot está a (\d+) m de la zona conocida \(máx\. 15 m\)", r["message"])
+        self.assertEqual(m and "%s m" % m.group(1), off_m(b, FAR2), r["message"])
         self.reset()
         pois = api(b, "/api/pois")["pois"]
         self.assertEqual(sorted(p["kind"] for p in pois), ["home"])
@@ -407,7 +482,7 @@ class Demo(unittest.TestCase):
             c.open(b + "/", wait=6)
             c.evaluate(NO_DIALOGS)
             check(c, "idle" if be.state == "IDLE" else "canceled", None, "idle")
-            # a click 58 m off the driven graph, on an OSM footway: moved onto the graph, flagged, «Enviar» on
+            # a click off the known ground, on an OSM footway: moved onto it, flagged, «Enviar» on
             c.evaluate("NAV.test.gotoClick(%f, %f); 0" % tuple(FAR))
             st = check(c, "preview", "go", "far click")
             self.assertIn(far_note(b), [x["text"] for x in st["card"]["lines"]])
@@ -436,7 +511,7 @@ class Demo(unittest.TestCase):
             check(c, "following", "pause", "following")
             be.script(deadman=False)
             st = check(c, "deadman", None, "dead-man released")
-            self.assertEqual(st["card"]["title"], "Mantén pulsado L2")
+            self.assertEqual(st["card"]["title"], "Mantén pulsado L2 o R2")
             be.script(deadman=True)
             check(c, "following", "pause", "dead-man held again")
             be.script(joystick=2.0)
@@ -496,6 +571,39 @@ class Demo(unittest.TestCase):
         api(b, "/api/cancel", {})
 
     @unittest.skipUnless(find_chrome(), "no Chrome")
+    def test_7b_touch_tablet(self):
+        """2026-12-18, a tablet with a finger. Sideways: the desktop layout (the card beside the map, never over it), every
+        tap target >= 44 px, the toolbar in one row, «Capas» and the menus clear of the toolbar and of STOP. Upright: the
+        phone layout (the card under the map). Touch emulation makes (pointer: coarse) match, as on a real tablet."""
+        b = self.base
+        self.reset()
+        for w, h in ((1180, 820), (820, 1180)):
+            with HeadlessChrome(w, h, port=free_port()) as c:
+                c.call("Emulation.setTouchEmulationEnabled", enabled=True, maxTouchPoints=1)
+                c.open(b + "/", wait=6)
+                c.evaluate(NO_DIALOGS)
+                self.assertTrue(c.evaluate("matchMedia('(pointer: coarse)').matches"), "touch emulation")
+                self.assertEqual(c.evaluate("NAV.test.view()"), "op")
+                for box in (None, "lay-btn", "t-mark", "t-goto-menu"):
+                    if box:
+                        c.evaluate("document.getElementById('%s').click(); 0" % box)
+                        c.sleep(0.8)
+                    g = json.loads(c.evaluate(TABLET_JS))
+                    self.assertEqual(g["small"], [], (w, h, box))
+                    self.assertEqual(g["rows"], 1, (w, h, box))                                      # the toolbar in one row
+                    self.assertEqual(g["over"], [], (w, h, box))                                     # an open box over STOP, ⚑ or the toolbar
+                    self.assertFalse(g["overflow"], (w, h, box))
+                    self.assertEqual(c.evaluate(STOP_OVERLAP_JS), [], (w, h, box))
+                    if w > h:
+                        self.assertGreaterEqual(g["card"][0], g["map"][2] - 1, g)                    # the card right of the map
+                    else:
+                        self.assertGreaterEqual(g["card"][1], g["map"][3] - 1, g)                    # the card under the map
+                    if box:
+                        c.evaluate("document.getElementById('%s').click(); 0" % box)
+                        c.sleep(0.4)
+                shot(c, "tablet_%dx%d" % (w, h))
+
+    @unittest.skipUnless(find_chrome(), "no Chrome")
     def test_8_api_log(self):
         """Every command (not the state polls) and the browser's errors in the API debug log."""
         b = self.base
@@ -535,14 +643,15 @@ class Demo(unittest.TestCase):
     @unittest.skipUnless(find_chrome(), "no Chrome")
     def test_9_help_everywhere(self):
         """Item 11: every visible control has a help text (tooltip / long press) in several states, desktop and
-        phone; the ⓘ buttons open their text; the current mode is shown; unavailable controls say why."""
+        phone, short and never a native title; the ⓘ buttons open their text; the current mode is shown; unavailable
+        controls say why."""
         self.reset()
         for w, h in ((1400, 900), (390, 844)):
             with HeadlessChrome(w, h, port=free_port()) as c:
                 c.open(self.base + "/", wait=6)
                 c.evaluate(NO_DIALOGS)
                 for what, js in (("idle", None),
-                                 ("sections", "['sec-route-opts','sec-robot','sec-details','card-debug'].forEach("
+                                 ("sections", "['sec-route-opts','sec-robot','sec-modes','sec-details','card-debug'].forEach("
                                               "function (k) { NAV.test.openSection(k, true); }); 0"),
                                  ("menu", "document.getElementById('t-goto-menu').click(); 0"),
                                  ("preview", "NAV.test.gotoClick(%f, %f); 0" % tuple(GOAL)),
@@ -556,7 +665,7 @@ class Demo(unittest.TestCase):
                     c.sleep(2.0)
                     self.assertEqual(c.evaluate("NAV.test.helpAudit()"), [], (w, what))
                     self.assertEqual(c.console, [], (w, what))
-                c.evaluate("NAV.test.action('poi_cancel'); NAV.test.openSection('sec-robot', true); 0")
+                c.evaluate("NAV.test.action('poi_cancel'); NAV.test.view('adv'); NAV.test.openSection('sec-modes', true); 0")
                 c.sleep(1.0)
                 self.assertIn("Modo actual:", c.evaluate("document.getElementById('mode-now').textContent"))
                 c.evaluate("document.querySelector('[data-info=modes]').click(); 0")
@@ -565,9 +674,9 @@ class Demo(unittest.TestCase):
                 self.assertIn("Grabar mapa", txt)
                 # the current mode's button is unavailable and says why when tapped
                 off = c.evaluate("var b = document.querySelector('#mode-btns [data-mode=nav]'); "
-                                 "[b.getAttribute('aria-disabled'), b.getAttribute('data-why'), b.title]")
-                self.assertEqual(off[:2], ["true", "Ya está en este modo."])
-                self.assertIn("Navegar: arranca FAST-LIO", off[2])
+                                 "[b.getAttribute('aria-disabled'), b.getAttribute('data-why'), NAV.test.help('#mode-btns [data-mode=nav]')]")
+                self.assertEqual(off[:2], ["true", "Ya está así."])
+                self.assertIn("mantengas L2 o R2.\nAhora no: Ya está así.", off[2])
                 if w == 1400:
                     shot(c, "v3_robot_section")
 
@@ -775,7 +884,7 @@ class Demo(unittest.TestCase):
     @unittest.skipUnless(find_chrome(), "no Chrome")
     def test_9g_narrow_doors_incident(self):
         """nav2: narrow-passage mode card, door waiting / operator confirmation / crossing cards, the long re-route
-        card («Rodeo muy largo», accepted from the card), «Guardar incidencia» (Depuración; without the black-box
+        card («Rodeo muy largo», accepted from the card), «⚑ Incidencia» (without the black-box
         service the GUI snapshot is still saved: a success, code `partial`), narrow-zone points."""
         b, be = self.base, self.be
         self.reset()
@@ -789,10 +898,6 @@ class Demo(unittest.TestCase):
         self.assertIn("Incidencia guardada", r["message"])
         be.script(incident_ok=False)
         self.assertFalse(api(b, "/api/door_confirm", {})["success"])               # no door waited for
-        z = api(b, "/api/pois", {"name": "Pasillo estrecho", "kind": "estrecho", "lat": MID[0], "lon": MID[1],
-                                 "radius_m": 6})
-        self.assertTrue(z["success"], z)
-        self.assertEqual(z["poi"]["radius_m"], 6.0)
         with HeadlessChrome(1400, 900, port=free_port()) as c:
             c.open(b + "/", wait=6)
             c.evaluate(NO_DIALOGS + " window.prompt = function () { return 'nota'; }; NAV.test.takeControl(); 0")
@@ -827,17 +932,12 @@ class Demo(unittest.TestCase):
             shot(c, "nav2_long_reroute")
             c.evaluate("NAV.test.primary(); 0")
             self.assertEqual(self.card_is(c, "following", timeout=6)["card"]["key"], "following")   # accepted
-            # Depuración: «Guardar incidencia» (only the GUI snapshot in the demo) with its help text
-            c.evaluate("document.getElementById('card-debug').open = true; 0")
-            c.sleep(0.5)
-            self.assertTrue(c.evaluate("document.getElementById('btn-incident').title.length > 20"))
-            c.evaluate("document.getElementById('btn-incident').click(); 0")
+            c.evaluate("document.getElementById('incident-btn').click(); 0")                   # only the GUI snapshot in the demo
             c.sleep(1.5)
             self.assertIn("Incidencia guardada", c.evaluate("document.getElementById('toast-container').textContent"))
             shot(c, "nav2_incident_partial")
             self.assertEqual(c.console, [])
         api(b, "/api/cancel", {})
-        api(b, "/api/pois/" + z["poi"]["id"], method="DELETE")
         be.script(door=None, narrow=False, long_reroute=None)
 
     @unittest.skipUnless(find_chrome(), "no Chrome")
@@ -883,7 +983,7 @@ class Demo(unittest.TestCase):
             c.evaluate("window.confirm = function (t) { window.__asked = t; return false; }; "
                        "document.getElementById('t-goto').click(); 0")
             c.sleep(0.5)
-            self.assertIn("¿Descartar los cambios", c.evaluate("window.__asked || ''"))
+            self.assertIn("tiene cambios sin guardar. ¿Descartarlos?", c.evaluate("window.__asked || ''"))      # (17-dic wording: says what each button does)
             self.assertEqual(c.evaluate("NAV.state.ui"), "poi")                       # stayed in the edit
             c.evaluate(NO_DIALOGS + " var n = document.getElementById('poi-name'); n.focus(); "
                        "n.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true})); 0")
@@ -936,7 +1036,7 @@ class Demo(unittest.TestCase):
             c.evaluate(NO_DIALOGS)
             self.assertEqual(c.evaluate("NAV.test.view()"), "op")
             self.assertTrue(c.evaluate("NAV.test.following().follow"))                       # «Seguir robot» on
-            for i in ("sec-details", "card-debug", "mode-btns", "sim-tools", "ref-list"):
+            for i in ("sec-details", "card-debug", "sec-modes", "btn-arm", "sim-tools", "ref-list"):
                 self.assertFalse(c.evaluate(VISIBLE_JS % i), i)
             for i in ("stop-btn", "incident-btn", "t-goto", "t-lab", "t-mark", "lay-btn", "t-center", "help-btn"):
                 self.assertTrue(c.evaluate(VISIBLE_JS % i), i)
@@ -949,25 +1049,25 @@ class Demo(unittest.TestCase):
                              4 if c.evaluate("!!NAV_CONFIG.osm_online") else 3)              # «OSM»: with online tiles
             self.assertIn("Puntos marcados", lay["panel"])
             self.assertNotIn("Transitabilidad", lay["panel"])                                 # analysis: Avanzado
-            self.assertEqual((lay["base"], lay["on"]["umh"], lay["on"]["graph"], lay["on"]["occ"]), ("umh", True, True, True))
-            self.assertIn("camino recorrido (se puede ir)", lay["legend"])
+            self.assertEqual((lay["base"], lay["on"]["umh"], lay["on"]["conf"], lay["on"]["occ"]), ("umh", True, True, True))
+            known = c.evaluate("NAV_ES.layers.legend.conf[0][0]")
+            self.assertIn(known, lay["legend"])
             self.assertEqual(c.evaluate(STOP_OVERLAP_JS), [], "layer panel open")
             shot(c, "v4_phone_layers")
             c.evaluate("document.querySelector('#lay-panel input[name=lay-base][value=pnoa]').click(); 0")
             c.sleep(1.0)
             on = json.loads(c.evaluate("JSON.stringify(NAV.test.layers().on)"))
-            self.assertEqual((on["pnoa"], on["umh"], on["graph"]), (True, False, True))      # paths on any background
+            self.assertEqual((on["pnoa"], on["umh"], on["conf"]), (True, False, True))       # on any background
             c.evaluate("document.querySelector('#lay-panel input[name=lay-base][value=none]').click(); 0")
             c.sleep(0.5)
             on = json.loads(c.evaluate("JSON.stringify(NAV.test.layers().on)"))
-            self.assertEqual((on["pnoa"], on["umh"], on["osm"], on["graph"]), (False, False, False, True))
-            # «Caminos del robot» off: neither drawn nor in the legend, and a tap still plans a route along them
+            self.assertEqual((on["pnoa"], on["umh"], on["osm"], on["conf"]), (False, False, False, True))
+            # «Por dónde puede ir» off: neither drawn nor in the legend, and a tap still plans a route along them
             c.evaluate("document.querySelector('#lay-panel [data-lay=paths]').click(); 0")
             c.sleep(0.5)
             lay = json.loads(c.evaluate("JSON.stringify(NAV.test.layers())"))
-            self.assertEqual((lay["paths"], lay["on"]["graph"]), (False, False))
-            self.assertNotIn("camino recorrido (se puede ir)", lay["legend"])
-            self.assertEqual(c.evaluate("document.querySelectorAll('.leaflet-graph-pane path').length"), 0)
+            self.assertEqual((lay["paths"], lay["on"]["conf"]), (False, False))
+            self.assertNotIn(known, lay["legend"])
             shot(c, "v4_phone_layers_no_paths")
             c.evaluate("NAV.test.mapClick(%f, %f); 0" % tuple(MID))
             self.assertEqual(self.card_is(c, "preview")["card"]["key"], "preview")
@@ -979,7 +1079,7 @@ class Demo(unittest.TestCase):
             c.evaluate("document.querySelector('#lay-panel [data-lay=points]').click(); 0")
             c.sleep(0.5)
             self.assertEqual(c.evaluate("NAV.test.layers().marks"), 0)
-            # «Avanzado» from the help panel: remembered by this browser; analysis layers appear
+            # «Avanzado» from the foot of the side panel: remembered by this browser; analysis layers appear
             c.evaluate("document.querySelector('.view-switch [data-view=adv]').click(); 0")
             c.sleep(0.8)
             self.assertEqual(c.evaluate("NAV.test.view()"), "adv")
@@ -987,13 +1087,13 @@ class Demo(unittest.TestCase):
             c.open(b + "/", wait=5)
             self.assertEqual(c.evaluate("NAV.test.view()"), "adv")
             lay = json.loads(c.evaluate("JSON.stringify(NAV.test.layers())"))
-            self.assertEqual((lay["base"], lay["paths"], lay["points"], lay["on"]["graph"]),
+            self.assertEqual((lay["base"], lay["paths"], lay["points"], lay["on"]["conf"]),
                              ("none", False, False, False))                                   # remembered too
             c.evaluate("document.getElementById('lay-btn').click(); 0")
             c.sleep(0.5)
             c.evaluate("document.querySelector('#lay-panel [data-lay=paths]').click(); 0")
             c.sleep(0.5)
-            self.assertTrue(c.evaluate("NAV.test.layers().on.graph"))                        # and back
+            self.assertTrue(c.evaluate("NAV.test.layers().on.conf"))                         # and back
             c.evaluate("document.getElementById('lay-btn').click(); 0")
             c.evaluate("NAV.test.layers({base: 'umh', points: true, adv: {trav: true, cover: true}}); "
                        "document.getElementById('lay-btn').click(); 0")
@@ -1175,6 +1275,248 @@ class Demo(unittest.TestCase):
             self.assertEqual(c.console + m.console, [])
 
 
+    # ---------------------------------------------------------------------------------------------------- v5
+    def latched(self):
+        return bool((api(self.base, "/api/state")["live"]["gate"].get("stop") or {}).get("latched"))
+
+    def stops_sent(self):
+        if not os.path.exists(self.log_path):
+            return 0
+        with open(self.log_path) as f:
+            return sum('"/api/stop"' in x for x in f)
+
+    @unittest.skipUnless(find_chrome(), "no Chrome")
+    def test_9k_boxes_and_esc(self):
+        """Every box over the page (the «?» one, an ⓘ, the menus, «Capas») closes with its button, its ✕, a click anywhere
+        else and Esc, never sending a STOP; Esc with nothing open is STOP, whatever has the focus; nothing covers STOP."""
+        b = self.base
+        self.reset()
+        with HeadlessChrome(1440, 900, port=free_port()) as c:
+            c.open(b + "/", wait=6)
+            c.evaluate(NO_DIALOGS + " NAV.test.openSection('sec-robot', true); 0")
+            c.sleep(1.0)
+            n = self.stops_sent()
+            for box, opener, cross in (("help-pop", "#help-btn", "#help-close"), ("help-bubble", "[data-info=arm]", "#bubble-close"),
+                                       ("goto-menu", "#t-goto-menu", None), ("mark-menu", "#t-mark", None), ("lay-panel", "#lay-btn", None)):
+                for how in ("its button", "✕", "outside", "another control", "the map", "Esc"):
+                    if how == "✕" and not cross:
+                        continue
+                    click(c, opener)
+                    self.assertTrue(c.evaluate(VISIBLE_JS % box), box)
+                    self.assertFalse(overlap(c, "#" + box, "#stop-btn"), box)
+                    if how == "Esc":
+                        press(c, "Escape")
+                    else:
+                        click(c, {"its button": opener, "✕": cross, "outside": "#card-title", "another control": "#btn-theme",
+                                  "the map": (300, 650)}[how])
+                    self.assertFalse(c.evaluate(VISIBLE_JS % box), (box, how))
+                    self.assertFalse(c.evaluate("!!NAV.state.plan"), (box, how))             # that click on the map only closed it
+            self.assertEqual((self.stops_sent(), self.latched()), (n, False))                          # not one STOP
+            click(c, "#help-btn")
+            shot(c, "v5_help")
+            click(c, "#stop-btn", 1.0)                                                       # STOP works with a box open
+            self.assertTrue(self.latched())
+            api(b, "/api/release", {})
+            click(c, (300, 650), 1.5)
+            self.assertTrue(c.evaluate("!!NAV.state.plan"))                                  # nothing open: a destination again
+            c.evaluate("NAV.test.action('clear'); NAV.test.openSection('sec-route-opts', true); 0")
+            # Esc with nothing open: STOP, also with the focus on a button, a checkbox or a closed list, and with a passive text
+            for what in ("document.activeElement.blur()", "document.getElementById('btn-arm').focus()",
+                         "document.getElementById('allow-inferred').focus()", "document.getElementById('max-speed').focus()"):
+                c.evaluate(what + "; 0")
+                press(c, "Escape", 0.8)
+                self.assertTrue(self.latched(), what)
+                api(b, "/api/release", {})
+            move(c, *at(c, "#t-lab"), wait=1.2)
+            self.assertTrue(c.evaluate(VISIBLE_JS % "help-bubble"))
+            press(c, "Escape", 0.8)
+            self.assertTrue(self.latched(), "Esc with a passive text")
+            api(b, "/api/release", {})
+            # writing: the first Esc leaves the field, the next one is STOP
+            c.evaluate("document.getElementById('search').focus(); 0")
+            press(c, "Escape", 0.8)
+            self.assertEqual((self.latched(), c.evaluate("document.activeElement.tagName")), (False, "BODY"))
+            press(c, "Escape", 0.8)
+            self.assertTrue(self.latched())
+            self.assertEqual(c.console, [])
+        api(b, "/api/release", {})
+
+    @unittest.skipUnless(find_chrome(), "no Chrome")
+    def test_9l_explanations(self):
+        """The text of a control: after resting on it, beside it and inside the window, gone on leaving, clicking or when
+        its menu closes. With a finger: a long press; a tap closes it; STOP held down is a STOP, not its help."""
+        b = self.base
+        self.reset()
+        shown = VISIBLE_JS % "help-bubble"
+        with HeadlessChrome(1440, 900, port=free_port()) as c:
+            c.open(b + "/", wait=6)
+            c.evaluate(NO_DIALOGS)
+            for sel in ("#t-goto", "#stop-btn", "#incident-btn", "#help-btn", "#st-bat", "#vt-gnss", "#sum-robot", "#t-center", "#lay-btn"):
+                move(c, 700, 500)
+                move(c, *at(c, sel), wait=0.25)
+                self.assertFalse(c.evaluate(shown), sel)                                      # not at once
+                c.sleep(0.9)
+                self.assertTrue(c.evaluate(shown), sel)
+                self.assertEqual(c.evaluate("document.getElementById('bubble-text').textContent"), c.evaluate("NAV.test.help('%s')" % sel))
+                self.assertFalse(overlap(c, "#help-bubble", sel), sel)
+                if sel != "#stop-btn":
+                    self.assertFalse(overlap(c, "#help-bubble", "#stop-btn"), sel)
+                r = c.evaluate("(function () { var r = document.getElementById('help-bubble').getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; })()")
+                self.assertTrue(r[0] >= 0 and r[1] >= 0 and r[2] <= 1440 and r[3] <= 900, (sel, r))
+                move(c, 700, 500)
+                self.assertFalse(c.evaluate(shown), sel)
+            move(c, *at(c, "#t-goto-menu"), wait=1.2)
+            self.assertTrue(c.evaluate(shown))
+            click(c, "#t-goto-menu", 1.3)
+            self.assertFalse(c.evaluate(shown))                                               # none stays after clicking
+            move(c, *at(c, "#goto-menu [data-goto=multi]"), wait=1.2)
+            self.assertTrue(c.evaluate(shown))
+            self.assertFalse(overlap(c, "#help-bubble", "#goto-menu"))                        # beside the whole menu
+            shot(c, "v5_menu_text")
+            click(c, "#goto-menu [data-goto=multi]", 1.3)
+            self.assertFalse(c.evaluate(shown))                                               # gone with its menu
+            c.evaluate("NAV.test.action('pick_cancel'); 0")
+            # an ⓘ text goes along with its control when the panel scrolls or the window changes, until that is out of view
+            c.evaluate("NAV.test.view('adv'); ['sec-robot', 'sec-modes', 'sec-details', 'card-debug'].forEach(function (k) { NAV.test.openSection(k, true); }); 0")
+            at(c, "[data-info=arm]")
+            c.sleep(1.0)
+            click(c, "[data-info=arm]", 0.5)
+            gap = ("document.getElementById('bubble-text').getBoundingClientRect().top - "
+                   "document.querySelector('[data-info=arm]').getBoundingClientRect().top")
+            g0 = c.evaluate(gap)
+            self.assertTrue(c.evaluate(shown))
+            c.evaluate("document.getElementById('side').scrollBy(0, 40); 0")
+            c.sleep(0.5)
+            self.assertTrue(c.evaluate(shown))
+            self.assertAlmostEqual(c.evaluate(gap), g0, delta=2)
+            c.evaluate("window.dispatchEvent(new Event('resize')); 0")
+            self.assertTrue(c.evaluate(shown))
+            c.evaluate("document.getElementById('side').scrollTop = 1e5; 0")
+            c.sleep(0.5)
+            self.assertFalse(c.evaluate(shown))
+            # a notice does not take the click of what is under it
+            c.evaluate("document.querySelector('[aria-disabled=true]').click(); 0")
+            c.sleep(0.6)                                                                      # it slides in
+            self.assertIs(c.evaluate("(function () { var t = document.querySelector('.toast'), r = t.getBoundingClientRect();"
+                                     " return !document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2).closest('.toast'); })()"), True)
+            self.assertEqual(c.console, [])
+        with HeadlessChrome(390, 844, port=free_port()) as c:
+            c.call("Emulation.setTouchEmulationEnabled", enabled=True, maxTouchPoints=1)
+            c.open(b + "/", wait=6)
+            c.evaluate(NO_DIALOGS)
+            for sel in ("#t-lab", "#vt-gnss", "#st-loc"):
+                touch(c, sel, hold=0.9)
+                self.assertTrue(c.evaluate(shown), sel)
+                self.assertFalse(overlap(c, "#help-bubble", "#stop-btn"), sel)
+                self.assertFalse(c.evaluate("!!NAV.state.plan"), sel)                         # the press did not act
+                touch(c, (250, 300))
+                self.assertEqual((c.evaluate(shown), c.evaluate("!!NAV.state.plan")), (False, False), sel)
+            touch(c, (250, 300), wait=1.5)
+            self.assertTrue(c.evaluate("!!NAV.state.plan"))                                   # the next tap is not swallowed
+            c.evaluate("NAV.test.action('clear'); 0")
+            touch(c, "#help-btn")
+            self.assertFalse(overlap(c, "#help-pop", "#stop-btn"))
+            shot(c, "v5_phone_help")
+            touch(c, "#help-btn")
+            self.assertFalse(c.evaluate(VISIBLE_JS % "help-pop"))
+            touch(c, "#stop-btn", hold=0.9, wait=0.8)
+            self.assertEqual((self.latched(), c.evaluate(shown)), (True, False))
+            self.assertEqual(c.console, [])
+        api(b, "/api/release", {})
+
+    @unittest.skipUnless(find_chrome(), "no Chrome")
+    def test_9m_basic_view_strip(self):
+        """«Operación» on a phone, without opening anything: the speed and its limit, the trigger held, why it goes slowly,
+        what is left, GNSS, the map session, the battery in volts. Two triggers, and one as before."""
+        b, be = self.base, self.be
+        self.reset()
+
+        def why(text, timeout=6.0):
+            end = time.monotonic() + timeout
+            while c.evaluate("document.getElementById('vt-why').hidden ? '' : document.getElementById('vt-why').textContent") != text:
+                self.assertLess(time.monotonic(), end, (text, vital(c, "speed", "limit", "why")))
+                c.sleep(0.3)
+        with HeadlessChrome(390, 844, port=free_port()) as c:
+            c.open(b + "/", wait=6)
+            c.evaluate(NO_DIALOGS)
+            self.assertEqual(c.evaluate("NAV.test.view()"), "op")
+            self.assertEqual(vital(c, "speed", "limit", "left", "time"), ["0.00 m/s", "R2 pulsado", "—", "sin ruta"])
+            self.assertEqual(vital(c, "gnss", "gnss2", "rec"), ["RTK fijo", "± 2 cm", "Grabando"])
+            self.assertRegex(c.evaluate("document.getElementById('st-bat').textContent"), r"^🔋 25\.\d V$")     # volts: the Husky's % is wrong
+            c.evaluate("NAV.test.gotoClick(%f, %f); 0" % tuple(GOAL))
+            self.assertIn("con R2, ", self.card_is(c, "preview")["card"]["text"])                  # the time with each trigger
+            c.evaluate("NAV.test.primary(); 0")
+            self.card_is(c, "following")
+            c.sleep(3.0)
+            v = vital(c, "speed", "limit", "left", "time", "why")
+            self.assertRegex(v[0], r"^0\.[67]\d m/s$")
+            self.assertEqual((v[1], v[4]), ("R2 · máx. 0.70", ""))
+            self.assertRegex(v[2] + v[3], r"^1\d\d m~\d min$")
+            be.script(fast=False, gnss=(2, 3.6))
+            why("Máx. 0.30 m/s: L2 va despacio; R2, rápido")
+            self.assertEqual(vital(c, "limit", "gnss", "gnss2"), ["L2 · máx. 0.30", "RTK flotante", "± 4 m"])
+            shot(c, "v5_phone_slow_trigger")
+            be.script(fast=True, ground="seen", gnss=(0, 4.4))
+            why("Máx. 0.30 m/s: camino no recorrido")
+            be.script(ground="driven", narrow=True, gnss=(-1, 0.0))
+            why("Máx. 0.25 m/s: paso estrecho")
+            self.assertEqual(vital(c, "gnss"), ["Sin señal"])
+            r = be.route
+            k = r.index_at(min(be.s + 3.0, r.length))
+            be.script(narrow=False, person=(r.x[k] + 1.7, r.y[k] + 1.7))
+            end = time.monotonic() + 6
+            while "persona u obstáculo a " not in vital(c, "why")[0]:
+                self.assertLess(time.monotonic(), end, vital(c, "why"))
+                c.sleep(0.2)
+            be.script(person=None)
+            for e in c.evaluate("Array.prototype.map.call(document.querySelectorAll('.vit > *'), function (e) { return [e.id, e.scrollWidth - e.clientWidth]; })"):
+                self.assertLessEqual(e[1], 0, e)                                                  # no text cut at 390 px
+            self.assertEqual(c.evaluate(STOP_OVERLAP_JS), [])
+            be.script(deadman=False)
+            st = self.card_is(c, "deadman")["card"]
+            self.assertEqual(st["title"], "Mantén pulsado L2 o R2")
+            self.assertIn("L2 = despacio (0,3 m/s) · R2 = rápido (0,7 m/s)", st["text"])
+            self.assertIn("L2 = despacio (0,3 m/s) · R2 = rápido (0,7 m/s)", c.evaluate("document.getElementById('help-triggers').textContent"))
+            fast, be.gate.p["deadman_fast_axis"] = be.gate.p["deadman_fast_axis"], -1                  # a robot with one speed
+            try:
+                st = self.card_is(c, "deadman", want='"Mantén pulsado L2"')["card"]
+                self.assertEqual(st["title"], "Mantén pulsado L2")
+                self.assertNotIn("R2", st["text"] + c.evaluate("document.getElementById('help-pop').textContent"))
+            finally:
+                be.gate.p["deadman_fast_axis"] = fast
+            self.assertEqual(c.console, [])
+        self.reset()
+
+    def test_9n_lidar_layer(self):
+        """«LiDAR» in «Capas»: off by default and nothing subscribed; on, the near zone drawn by height (2 Hz) with its
+        legend; off again (or the page gone), the backend lets the topic go."""
+        b, be = self.base, self.be
+        self.reset()
+        with HeadlessChrome(1400, 900, port=free_port()) as c:
+            c.open(b + "/", wait=6)
+            c.evaluate("document.getElementById('lay-btn').click(); 0")
+            c.sleep(0.5)
+            lay = json.loads(c.evaluate("JSON.stringify(NAV.test.layers())"))
+            self.assertIn("LiDAR (alrededor del robot)", lay["panel"])
+            self.assertEqual((lay["lidar"], lay["on"]["lidar"], bool(getattr(be, "lidar_on", False))), (False, False, False))
+            c.evaluate("document.querySelector('#lay-panel [data-lay=lidar]').click(); 0")
+            end = time.monotonic() + 8.0
+            while not c.evaluate("NAV.test.layers().on.lidar"):
+                self.assertLess(time.monotonic(), end, "no LiDAR image")
+                c.sleep(0.3)
+            self.assertTrue(be.lidar_on)
+            lay = json.loads(c.evaluate("JSON.stringify(NAV.test.layers())"))
+            self.assertIn("30-60 cm", lay["legend"])
+            c.evaluate("NAV.test.follow(NAV.map.getMaxZoom()); 0")
+            c.sleep(1.0)
+            shot(c, "v6_lidar_layer")
+            c.evaluate("document.querySelector('#lay-panel [data-lay=lidar]').click(); 0")
+            c.sleep(1.0)
+            self.assertEqual((c.evaluate("NAV.test.layers().on.lidar"), be.lidar_on), (False, False))
+            self.assertEqual(c.console, [])
+        self.reset()
+
+
 # ======================================================================================================== simulation
 @unittest.skipUnless(SIM, "NAV_GUI_SIM not set (sim_run.sh interactive with NAV_GUI_PORT)")
 class Sim(unittest.TestCase):
@@ -1242,7 +1584,7 @@ class Sim(unittest.TestCase):
     def test_2_preview_and_drive(self):
         api(self.base, "/api/arm", {"armed": True})
         with self.browser() as c:
-            c.evaluate("NAV.test.gotoClick(%f, %f); 0" % tuple(FAR))          # 58 m off: moved onto the graph
+            c.evaluate("NAV.test.gotoClick(%f, %f); 0" % tuple(FAR))          # off the known ground: moved onto it
             st = self.card(c, "preview", "go", "far click")
             self.assertIn(far_note(self.base), [x["text"] for x in st["card"]["lines"]])
             shot(c, "route_preview_far_click")
@@ -1334,7 +1676,7 @@ class Sim(unittest.TestCase):
         with self.browser() as c:
             self.follow(c)
             st = self.card(c, "deadman", None, "dead-man released")
-            self.assertEqual(st["card"]["title"], "Mantén pulsado L2")
+            self.assertTrue(st["card"]["title"].startswith("Mantén pulsado L2"))             # «L2 o R2» with two speeds
             shot(c, "stopped_deadman")
         self.sim(deadman=True)
         wait_state(self.base, lambda s: s["live"]["mission"].get("state") == "FOLLOWING", 10, "dead-man held again")

@@ -5,9 +5,10 @@ touches twist_mux's e_stop lock: STOP is the velocity gate's latch (/nav/cmd_gat
 Inputs (all optional; a missing one shows as "sin datos"):
   /localization/status (DiagnosticStatus), /localization/pose (PoseWithCovarianceStamped: sigma), /localization/events,
   TF map -> base_link (robot pose, 4 Hz polling; also while LOST: the frozen map -> odom + odometry; without TF the
-  pose of /localization/pose), /gnss/fix (pose
-  when there is no map frame, e.g. mode:=record), /nav/route_manager/status | route_geojson | events,
-  /nav/cmd_gate/state, /nav/live_traversability/grid (+ TF to the map), /joy_teleop/joy (connected),
+  pose of /localization/pose), /gnss/fix (its
+  quality, and the pose when there is no map frame, e.g. mode:=record), /nav/route_manager/status | route_geojson | events,
+  /nav/cmd_gate/state, /nav/live_traversability/grid (+ TF to the map), /nav/live_traversability/near (only while a
+  page shows the «LiDAR» layer: set_lidar), /joy_teleop/joy (connected),
   /joy_teleop/cmd_vel (in use), /odometry/wheel_fixed (actual speed), /odometry/fastlio (FAST-LIO rate),
   /map_session_logger/status, /status (husky_msgs/HuskyStatus of husky_base: battery, hardware e-stop, driver
   temperatures and faults; read as rospy.AnyMsg and parsed by husky.py, husky_msgs is not needed).
@@ -29,8 +30,8 @@ import yaml
 from actionlib_msgs.msg import GoalID
 from diagnostic_msgs.msg import DiagnosticStatus
 from geometry_msgs.msg import PoseWithCovarianceStamped, Twist
-from nav_msgs.msg import OccupancyGrid, Odometry
-from sensor_msgs.msg import Joy, NavSatFix
+from nav_msgs.msg import OccupancyGrid, Odometry, Path
+from sensor_msgs.msg import Joy, NavSatFix, PointCloud2
 from std_msgs.msg import String
 from std_srvs.srv import SetBool, Trigger
 
@@ -80,8 +81,9 @@ class RosBackend(object):
             rospy.logwarn("nav_gui: no %s: run umh_map_build.py products --web-only %s (no map background)", meta,
                           self.map_version)
         self.map_frame, self.base_frame = gp("~map_frame", "map"), gp("~base_frame", "base_link")
-        self.model = NavModel(self.enu, self.map_version, deadman_label=gp("~deadman_label", "L2"))
-        self.config = {"deadman_label": self.model.deadman_label, "osm_online": bool(gp("~osm_online", True)),
+        self.model = NavModel(self.enu, self.map_version, deadman_label=gp("~deadman_label", "L2"),
+                              fast_label=gp("~deadman_fast_label", "R2"))
+        self.config = {"deadman_label": self.model.deadman_label, "deadman_fast_label": self.model.fast_label, "osm_online": bool(gp("~osm_online", True)),
                        "stop_button_label": gp("~stop_button_label", ""), "sim": bool(gp("~sim", False)),
                        "robot_width_m": float(gp("~robot_width_m", 0.67))}
         self.tf = tf2_ros.Buffer(cache_time=rospy.Duration(15.0))
@@ -90,10 +92,15 @@ class RosBackend(object):
         self.occ = None
         self.occ_window = float(gp("~occ_window_m", 24.0))
         self.static = None
+        self.near_topic = gp("~near_topic", "/nav/live_traversability/near")
+        self.near_sub = None                # subscribed only while a page shows the LiDAR layer
+        self.near_msg = None
+        self.lidar = None
+        self.local_plan = None              # the controller's trajectory (the last one of any of its controllers)
         ns_rm, ns_gate = gp("~route_manager_ns", "/nav/route_manager"), gp("~gate_ns", "/nav/cmd_gate")
         self.ns_rm, self.ns_gate = ns_rm, ns_gate
-        self.router = None                  # the version's path graph: destinations are snapped with it (goals.py)
-        self.routing_params = None
+        self.router = None                  # the route manager's planner: destinations are snapped with it (goals.py)
+        self.router_params = None
         threading.Thread(target=self._load_static, args=(vdir, float(gp("~static_tol_m", 0.5))), daemon=True).start()
         S = rospy.Subscriber
         S(gp("~loc_status_topic", "/localization/status"), DiagnosticStatus,
@@ -107,6 +114,9 @@ class RosBackend(object):
         S(ns_gate + "/state", String, self.on_json(self.model.on_gate), queue_size=5)
         S(gp("~live_grid_topic", "/nav/live_traversability/grid"), OccupancyGrid, self.on_grid, queue_size=1,
           buff_size=2 ** 22)
+        for nm in gp("~local_plan_topics", ["/move_base_flex/%s/local_plan" % k for k in (
+                "TebLocalPlannerROS", "TebNarrow", "TebAlign", "TebTight")]):
+            S(nm, Path, self.on_local_plan, queue_size=1)
         S(gp("~joy_topic", "/joy_teleop/joy"), Joy, lambda m: self.model.on_joy(), queue_size=1)
         S(gp("~joy_cmd_topic", "/joy_teleop/cmd_vel"), Twist, lambda m: self.model.on_joy_cmd(), queue_size=1)
         S(gp("~speed_topic", "/odometry/wheel_fixed"), Odometry,
@@ -139,25 +149,27 @@ class RosBackend(object):
             rospy.logwarn("nav_gui: static obstacles not loaded (%s): every live obstacle shows as unexpected", e)
 
     def _load_router(self, vdir):
-        """The path graph with the route manager's routing parameters (its ~routing namespace, when it runs), so a
-        point snapped here is where the route manager's own snap puts it."""
+        """The planner of the route manager (its ~planner and ~routing parameters, when it runs), so a point snapped here
+        is where the route manager's own snap puts it."""
         try:
-            from nav_bringup import route_core as RC
-            rp = rospy.get_param(self.ns_rm + "/routing", {}) if rospy.has_param(self.ns_rm + "/routing") else {}
-            r = RC.GraphRouter.from_file(os.path.join(vdir, "products", "path_graph", "path_graph.yaml"),
-                                         route_params=rp)
+            from nav_bringup import grid_router as GR
+            q = self._planner_params()
+            r = GR.load_router(vdir, q[0], route_params=q[1], log=rospy.logwarn)
             r.version = self.map_version
-            self.routing_params, self.router = rp, r
+            self.router_params, self.router = q, r
         except Exception as e:
-            rospy.logwarn("nav_gui: path graph not loaded (%s): no destinations / routes from the GUI", e)
+            rospy.logwarn("nav_gui: planner not loaded (%s): no destinations / routes from the GUI", e)
+
+    def _planner_params(self):
+        return (rospy.get_param(self.ns_rm + "/planner", "grid"), rospy.get_param(self.ns_rm + "/routing", {}))
 
     def check_routing_params(self):
-        """Reload the graph if the route manager's routing parameters changed (e.g. it started after the GUI)."""
+        """Reload the planner if the route manager's parameters changed (e.g. it started after the GUI)."""
         try:
-            rp = rospy.get_param(self.ns_rm + "/routing", {}) if rospy.has_param(self.ns_rm + "/routing") else {}
+            q = self._planner_params()
         except Exception:
             return
-        if self.router is not None and rp != self.routing_params:
+        if self.router is not None and q != self.router_params:
             self._load_router(os.path.join(self.map_root, self.map_version))
 
     @staticmethod
@@ -178,8 +190,11 @@ class RosBackend(object):
                          time.monotonic())
 
     def on_gnss(self, m):
-        if m.status.status >= 0 and math.isfinite(m.latitude) and math.isfinite(m.longitude):
-            self.model.on_gnss(m.latitude, m.longitude, math.sqrt(max(m.position_covariance[0], 0.0)))
+        fix = m.status.status >= 0 and math.isfinite(m.latitude) and math.isfinite(m.longitude)
+        sigma = math.sqrt(max(m.position_covariance[0], 0.0))
+        self.model.on_gnss_fix(m.status.status if fix else -1, sigma)
+        if fix:
+            self.model.on_gnss(m.latitude, m.longitude, sigma)
 
     def on_grid(self, m):
         self.grid_msg = m
@@ -230,6 +245,57 @@ class RosBackend(object):
         data = np.asarray(m.data, np.int8).reshape(g.shape)
         self.occ = livemap.occupancy_payload(g, data, T, pose[:2], self.enu, self.occ_window, 0.2, self.static, stamp)
         return self.occ
+
+    def set_lidar(self, on):
+        """Subscribe to the live layer's near zone while some page shows the «LiDAR» layer (its messages are ~100-400 kB)."""
+        if on and self.near_sub is None:
+            self.near_sub = rospy.Subscriber(self.near_topic, PointCloud2, self.on_near, queue_size=1, buff_size=2 ** 23)
+        elif not on and self.near_sub is not None:
+            self.near_sub.unregister()
+            self.near_sub, self.near_msg, self.lidar = None, None, None
+
+    def on_near(self, m):
+        self.near_msg = m
+
+    def lidar_payload(self):
+        """The near zone as a 5 cm image around the robot (livemap.lidar_payload), from the last message (None: none)."""
+        m, pose = self.near_msg, self.model.pose
+        if m is None or pose is None:
+            return None
+        stamp = m.header.stamp.to_sec()
+        if self.lidar is not None and self.lidar.get("stamp") == stamp:
+            return self.lidar
+        try:
+            ts = self.tf.lookup_transform(self.map_frame, m.header.frame_id, m.header.stamp, rospy.Duration(0.05))
+        except (tf2_ros.LookupException, tf2_ros.ExtrapolationException, tf2_ros.ConnectivityException):
+            try:
+                ts = self.tf.lookup_transform(self.map_frame, m.header.frame_id, rospy.Time(0))
+            except (tf2_ros.LookupException, tf2_ros.ExtrapolationException, tf2_ros.ConnectivityException):
+                return self.lidar
+        from nav_bringup.near_cloud import from_cloud
+        P = from_cloud(m)
+        T = tf_matrix(ts)
+        if len(P):
+            P = np.c_[P[:, :2] @ T[:2, :2].T + T[:2, 3], P[:, 2]]     # heights stay
+        self.lidar = livemap.lidar_payload(P, pose[:2], self.enu, stamp=stamp)
+        return self.lidar
+
+    def on_local_plan(self, m):
+        self.local_plan = (time.monotonic(), m)
+
+    def near_payload(self):
+        """What moves with the robot at the rate of its position: the controller's local plan, [[lat, lon], ...] ([] when
+        it is older than 1 s: the robot is not being driven)."""
+        lp = self.local_plan
+        if lp is None or time.monotonic() - lp[0] > 1.0 or len(lp[1].poses) < 2:
+            return {"plan": []}
+        try:
+            ts = self.tf.lookup_transform(self.map_frame, lp[1].header.frame_id, rospy.Time(0))
+        except (tf2_ros.LookupException, tf2_ros.ExtrapolationException, tf2_ros.ConnectivityException):
+            return {"plan": []}
+        P = np.array([[p.pose.position.x, p.pose.position.y, 0.0, 1.0] for p in lp[1].poses[:60]]) @ tf_matrix(ts).T
+        lat, lon, _ = self.enu.to_geodetic(np.c_[P[:, :2], np.zeros(len(P))])
+        return {"plan": [[round(float(a), 7), round(float(b), 7)] for a, b in zip(lat, lon)]}
 
     def health_extra(self):
         h = {"cpu": self.cpu.sample(), "disks": H.disks(self.disk_paths)}

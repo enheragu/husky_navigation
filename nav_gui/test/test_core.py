@@ -21,6 +21,7 @@ import unittest
 from unittest import mock
 
 import numpy as np
+from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.join(HERE, "..", "..")
@@ -141,21 +142,30 @@ class TestModel(unittest.TestCase):
         self.assertEqual(key(state="BLOCKED", blockage={"dist_m": 2.0})[0], "blocked")
         self.assertEqual(key(state="BLOCKED", stuck=True)[0], "stuck")
         self.assertEqual(key(state="SUCCEEDED", code="goal_reached")[0], "done")
+        # parking (nav_bringup.parking): the maneuvers and how they ended
+        self.assertEqual(key(state="PARKING", parking={"spot": "Laboratorio ARVC"}), ("parking", "pause", False))
+        self.assertIn("Aparcando en «Laboratorio ARVC»", self.feed(state="PARKING", parking={"spot": "Laboratorio ARVC"})[
+            "card"]["title"])
+        self.assertEqual(key(state="LEAVING")[0], "leaving")
+        self.assertEqual(self.feed(state="SUCCEEDED", code="parked")["card"]["title"], "Ruta completada y aparcado")
+        c = self.feed(state="SUCCEEDED", code="goal_reached_no_park", park_note="something in the way (3 cells)")["card"]
+        self.assertIn("algo en medio", c["lines"][0]["text"])
+        c = self.feed(state="FAILED", code="leave_failed", park_note="localization not precise enough (12 cm)")["card"]
+        self.assertIn("No pudo salir del aparcamiento: localización poco precisa", c["title"])
         c = self.feed(state="FAILED", code="blocked")["card"]
         self.assertEqual((c["key"], c["title"]),
-                         ("failed", "Ruta fallida: camino bloqueado y sin alternativa por los caminos recorridos"))
+                         ("failed", "Ruta fallida: camino bloqueado y sin alternativa por la zona conocida"))
         c = self.feed(state="REFUSED", code="no_route", error={"kind": "snap", "point": 0, "dist_m": 23.0})["card"]
         self.assertIn("el robot está a 23 m", c["title"])
-        c = self.feed(unexpected_obstacle_m=1.1, speed_limit=0.3)["card"]
-        self.assertIn("1.1 m", c["lines"][0]["text"])
         # dry run while following: said in the card
+        self.feed()
         self.m.on_gate({"reason": "ok", "limit": 0.5, "armed": False, "stop": {"latched": False}})
         self.assertIn("EN SECO", " ".join(x["text"] for x in self.m.live()["card"]["lines"]))
         # navigation not running: start it if the GUI controls the modes, else say how
         s = {"loc": {"status": "OK", "age": 0.1}, "mission": {}, "gate": {}, "joy": {}, "nav_running": False,
              "deadman_label": "L2"}
         c = card(s, {"backend": "process", "running": True, "mode": "localize"})
-        self.assertEqual((c["key"], c["primary"]["action"]), ("nav_off", "start_nav"))
+        self.assertEqual((c["key"], c["primary"]["action"], c["urgent"]), ("nav_off", "start_nav", False))     # (a point can be marked)
         self.assertIn("se localiza en el mapa", c["text"])
         self.assertIsNone(card(s, {"backend": "none"})["primary"])
         # takeover in progress
@@ -239,6 +249,7 @@ class TestV3(unittest.TestCase):
         c = self.feed(state="IDLE", husky={"e_stop": False, "battery_voltage": 23.0})["card"]
         self.assertEqual(c["key"], "idle")
         self.assertIn("Batería crítica", c["lines"][-1]["text"])
+        self.assertNotIn("%", c["lines"][-1]["text"])                          # the Husky's % says nothing (D13)
         self.assertEqual(self.m.live()["husky"]["battery"], "bad")
         ev = [e["text"] for e in self.m.events.last(20)]
         self.assertTrue(any("Seta de emergencia soltada" in t for t in ev), ev)
@@ -293,6 +304,23 @@ class TestV3(unittest.TestCase):
         self.assertEqual([a["action"] for a in c["secondary"]], ["pause", "incident", "cancel"])
         self.assertIn("long_reroute", codes(self.m.live()["why"]))
         self.assertEqual(self.m.live()["mission"]["long_reroute"]["length_m"], 1074.0)
+        # stopped before a narrow place (mission min_free_width_m): the preview's words, the joystick takes it past
+        q = {"kind": "narrow_place", "width_m": 0.85, "need_m": 0.95, "s_m": 80.2, "s1_m": 81.0, "at": None}
+        c = self.feed(state="BLOCKED", no_alternative="narrow_place", code="narrow_place", progress_m=78.5, length_m=117.0,
+                      remaining_m=38.5, narrow_place=q)["card"]
+        self.assertEqual((c["key"], c["title"], c["primary"], c["urgent"]),
+                         ("narrow_place", "Paso estrecho de 0.85 m a 80 m: crúzalo con el mando", None, True))
+        self.assertEqual([a["action"] for a in c["secondary"]], ["pause", "cancel"])
+        self.assertIn("narrow_place", codes(self.m.live()["why"]))
+        c = self.feed(state="BLOCKED", no_alternative="narrow_place", progress_m=115.3, length_m=117.0, remaining_m=1.7,
+                      narrow_place=dict(q, s_m=111.0, s1_m=117.0, at="goal"))["card"]
+        self.assertEqual((c["title"], c["primary"]["action"]),
+                         ("Paso estrecho de 0.85 m a 111 m (6 m de largo): crúzalo con el mando", "finish"))
+        # a place the robot measures before entering (mission fine_min_width_m): it says so
+        c = self.feed(state="BLOCKED", no_alternative="narrow_place", code="narrow_place", progress_m=78.5, length_m=117.0,
+                      remaining_m=38.5, narrow_place=dict(q, measure_m=0.8))["card"]
+        self.assertEqual(c["title"], "Paso estrecho de 0.85 m a 80 m: lo mide antes de entrar (necesita 0.80 m); si no "
+                                     "cabe, crúzalo con el mando")
 
     def test_control_lease(self):
         L = ControlLease(timeout_s=100.0, grace_s=10.0)
@@ -342,18 +370,12 @@ class TestV3(unittest.TestCase):
             self.assertNotIn("warn", d2)
             with self.assertRaises(ValueError):
                 st.save({"name": "x", "kind": "puerta", "door": "giratoria", "lat": 38.27, "lon": -0.69})
-            z = st.save({"name": "Pasillo del laboratorio", "kind": "estrecho", "lat": 38.2759, "lon": -0.6890,
-                         "radius_m": 12})
-            self.assertEqual((z["kind"], z["radius_m"]), ("estrecho", 12.0))
-            self.assertEqual(st.save({"name": "Zona", "kind": "estrecho", "lat": 38.2759, "lon": -0.689})["radius_m"], 5.0)
-            with self.assertRaises(ValueError):
-                st.save({"name": "x", "kind": "estrecho", "radius_m": 500, "lat": 38.27, "lon": -0.69})
-            # the route manager reads the same file: doors and narrow zones (nav_bringup.path_shape.load_features)
+            with self.assertRaises(ValueError):                          # narrow places are computed, not marked by hand
+                st.save({"name": "x", "kind": "estrecho", "lat": 38.27, "lon": -0.69})
+            # the route manager reads the same file: the doors (nav_bringup.path_shape.load_features)
             from nav_bringup import path_shape as PS
-            doors, zones = PS.load_features(os.path.join(root, "annotations", "pois.json"), os.path.join(root, "v0001"),
-                                            ENU, "v0001")
+            doors = PS.load_features(os.path.join(root, "annotations", "pois.json"), os.path.join(root, "v0001"), ENU, "v0001")
             self.assertEqual([q["name"] for q in doors], ["Puerta Quorum"])
-            self.assertEqual(sorted(q["radius_m"] for q in zones), [5.0, 12.0])
         finally:
             shutil.rmtree(tmp)
 
@@ -433,7 +455,7 @@ class TestDestinations(unittest.TestCase):
         self.assertTrue(p["ok"], p)
         self.assertEqual([q["level"] for q in p["points"]], ["ok", "adjusted"])
         self.assertEqual(p["notes"][0]["point"], 1)
-        self.assertIn("Parada 2: la marcaste a 61 m del camino recorrido más cercano; se ajusta a ese punto",
+        self.assertIn("Parada 2: la marcaste a 61 m de la zona conocida; se ajusta al punto más cercano",
                       p["notes"][0]["text"])
         self.assertNotIn("labels", p["request"])
         wp = p["request"]["waypoints"][1]
@@ -452,6 +474,40 @@ class TestDestinations(unittest.TestCase):
         self.assertIn("Parada 2 está a 61 m", planner_failure({"error": {"kind": "snap", "point": 2, "dist_m": 61.0}},
                                                                2))
         self.assertIn("planificador", planner_failure({"message": "boom"}))
+
+    def test_perimeter_is_a_limit(self):
+        """A destination outside the campus perimeter is refused although known ground is next to it, and so is a robot
+        driven outside; inside nothing changes."""
+        ring = np.array([(-10.0, -30.0), (50.0, -30.0), (50.0, 30.0), (-10.0, 30.0)])
+        d = Destinations(self.router, self.d.enu, perimeter=[ring])
+        self.assertTrue(d.prepare({"waypoints": [self.ll(40.0, 3.0)]}, (10.0, 2.0))["ok"])
+        p = d.prepare({"waypoints": [self.ll(40.0, 3.0), self.ll(52.0, 1.0)]}, (10.0, 2.0))
+        self.assertEqual((p["ok"], p["code"], p["point"]), (False, "point_outside", 1))
+        self.assertIn("fuera del límite de la universidad", p["message"])
+        p = d.prepare({"waypoints": [self.ll(40.0, 3.0)]}, (55.0, 1.0))
+        self.assertEqual((p["ok"], p["code"]), (False, "robot_outside"))
+        self.assertTrue(self.d.prepare({"waypoints": [self.ll(52.0, 1.0)]}, (55.0, 1.0))["ok"])      # a map without it
+
+    def test_on_the_confidence_map(self):
+        """With the planner of the confidence map: a point on known ground stays where it is, ground only seen needs the
+        option, and a robot behind ground the map does not let it drive is refused before planning."""
+        from nav_bringup.grid_router import GridRouter
+        from umh_map_builder.elevation import GridSpec
+        conf = np.zeros((60, 200), np.uint8)                        # 40 x 12 m: known x 0..20, seen x 20..40, y 4..8
+        conf[20:40, :100], conf[20:40, 100:] = 100, 40
+        kind = np.where(conf == 100, 1, np.where(conf == 40, 3, 0)).astype(np.uint8)
+        full = np.full(conf.shape, 20, np.uint8)
+        d = Destinations(GridRouter(GridSpec(0.0, 0.0, 0.2, 200, 60), conf, kind, full, full), ENU, max_m=100.0)
+        s = d.snap(*self.ll(10.0, 6.5))
+        self.assertEqual((s["level"], s["dist_m"], s["edge"], s["driven"]), ("ok", 0.0, None, True))
+        self.assertAlmostEqual(d.snap(*self.ll(30.0, 6.0))["dist_m"], 10.0, delta=0.2)
+        s = d.snap(*self.ll(30.0, 6.0), allow_inferred=True)
+        self.assertEqual((s["dist_m"], s["driven"]), (0.0, False))
+        go = {"waypoints": [self.ll(10.0, 6.0)]}
+        self.assertTrue(d.prepare(go, (5.0, 3.5))["ok"])
+        p = d.prepare(go, (5.0, 1.0))
+        self.assertEqual((p["ok"], p["code"]), (False, "robot_blocked"))
+        self.assertIn("no deja pasar", p["message"])
 
 
 class TestPoisAndLog(unittest.TestCase):
@@ -502,6 +558,15 @@ class TestPoisAndLog(unittest.TestCase):
         self.assertAlmostEqual(q["x"], 30.0, delta=0.05)                       # x / y in this version's frame too
         self.assertAlmostEqual(q["y"], 6.0, delta=0.05)
 
+        # the lab is a parking spot: an edit from the form (no heading field) keeps its parked heading
+        e = st.save({"id": "lab_arvc", "name": "Laboratorio ARVC", "kind": "home", "lat": lab["lat"], "lon": lab["lon"],
+                     "note": "nota nueva"}, "pc")
+        self.assertEqual((e["yaw_deg"], e["note"]), (13.0, "nota nueva"))
+        e = st.save({"id": "lab_arvc", "name": "Laboratorio ARVC", "kind": "home", "lat": lab["lat"], "lon": lab["lon"],
+                     "yaw_deg": 20.0}, "pc")
+        self.assertEqual(e["yaw_deg"], 20.0)
+        o = st.save({"name": "Muelle", "kind": "aparcamiento", "lat": lab["lat"], "lon": lab["lon"], "yaw_deg": 5}, "pc")
+        self.assertEqual(o["kind"], "aparcamiento")
         self.assertTrue(st.delete("lab_arvc", "pc"))
         self.assertNotIn("lab_arvc", [p["id"] for p in st.list()])
         self.assertTrue([p for p in AN.load(path)["pois"] if p["id"] == "lab_arvc"][0]["deleted"])   # tombstone
@@ -560,6 +625,33 @@ class TestLivemap(unittest.TestCase):
         self.assertLess(len(pay["png"]), 6000)                               # a few KB per update
         (s, w), (n, e) = pay["bounds"]
         self.assertAlmostEqual((n - s) * 110540, 24.0, delta=0.2)
+
+    def test_lidar(self):
+        # a wall 2 m north of the robot (heights 0.2-1.2 m, 5 cm apart) and a low box 1 m east, under a table top
+        x = np.arange(-2.0, 2.0, 0.05)
+        wall = np.array([[10.025 + a, 22.025, h] for a in x for h in np.arange(0.2, 1.21, 0.1)])   # pixel centres
+        box = np.array([[11.025, 20.025, 0.15], [11.025, 20.025, 0.75]])
+        idx, (x0, y0) = livemap.lidar_window(np.r_[wall, box], (10.0, 20.0))
+        self.assertEqual(idx.shape, (200, 200))
+
+        def at(x, y):
+            return idx[199 - int((y - y0) / 0.05), int((x - x0) / 0.05)]
+        self.assertEqual(at(10.0, 22.0), 1)                                  # the lowest point of the wall: < 0.3 m
+        self.assertEqual(at(11.0, 20.0), 1)                                  # the box under the table, not the top
+        self.assertEqual(at(10.0, 20.0), 0)
+        self.assertEqual(int((idx > 0).sum()), len(x) + 1)
+        tops = livemap.lidar_window(np.array([[10.0, 21.0, 1.0], [10.5, 21.0, 0.7], [11.0, 21.0, 0.4]]), (10.0, 20.0))[0]
+        self.assertEqual(sorted(tops[tops > 0].tolist()), [2, 3, 4])
+        # drawn: grown by a pixel, the lowest class wins, a dark rim around
+        im = livemap.lidar_image(idx)
+        self.assertEqual([int(im[199 - (140 + d), 100]) for d in (-3, -2, -1, 0, 1, 2, 3)], [0, 5, 1, 1, 1, 5, 0])
+        pay = livemap.lidar_payload(np.r_[wall, box], (10.0, 20.0), ENU, stamp=2.0)
+        self.assertLess(len(pay["png"]), 4000)
+        from PIL import Image
+        self.assertEqual(np.array(Image.open(io.BytesIO(pay["png"]))).tolist(), im.tolist())
+        self.assertEqual(pay["n"], len(wall) + 2)
+        (s, w), (n, e) = pay["bounds"]
+        self.assertAlmostEqual((n - s) * 110540, 10.0, delta=0.1)
 
 
 class TestRoutes(unittest.TestCase):
@@ -620,8 +712,7 @@ class TestOperatorCards(unittest.TestCase):
         ll = [[38.2764, -0.6897], [38.2765, -0.6898]]
         d = self.feed(state="DETOUR", v=-0.14, detour_latlon=ll)
         self.assertEqual((d["card"]["title"], d["mission"]["detour_latlon"]), ("Rodeando un obstáculo", ll))
-        self.assertIn("marcha atrás 0.14 m/s", d["card"]["text"])
-        self.assertNotIn("atrás", self.feed(v=0.4)["card"]["text"])
+        self.assertEqual((d["vitals"]["v"], self.feed(v=0.4)["vitals"]["v"]), (-0.14, 0.4))
 
     def test_near_goal_finish(self):
         c = self.feed(state="BLOCKED", no_alternative="long_reroute", code="long_reroute", blockage={"dist_m": 0.5},
@@ -653,15 +744,14 @@ class TestOperatorCards(unittest.TestCase):
         self.assertEqual(c["title"], "En marcha")
         self.feed(front_clearance_m=1.0, v=0.02)                             # stops (|v| < 0.05)
         self.clock.t += 1.0
-        c = self.feed(front_clearance_m=1.0, v=0.02)["card"]
-        self.assertEqual((c["title"], c["level"]), ("En marcha", "ok"))      # braking: not yet «parado»
-        self.assertIn("Obstáculo delante a 1.0 m: frenando.", [x["text"] for x in c["lines"]])
+        d = self.feed(front_clearance_m=1.0, v=0.02)
+        self.assertEqual((d["card"]["title"], d["card"]["level"]), ("En marcha", "ok"))      # braking: not yet «parado»
+        self.assertEqual(d["vitals"]["v"], 0.0)                              # no «0.02 m/s» jitter
         self.clock.t += 3.0
         live = self.feed(front_clearance_m=1.0, v=0.02)
         c = live["card"]
         self.assertEqual((c["title"], c["level"]), ("Parado: obstáculo delante", "warn"))
         self.assertTrue(c["text"].startswith("Parado 4 s: obstáculo delante a 1.0 m"), c["text"])
-        self.assertIn("0.00 m/s", c["text"])                                 # no «0.02 m/s» jitter
         self.assertEqual(live["still_s"], 4.0)
         c = self.feed(state="DETOUR", v=0.0)["card"]
         self.assertEqual(c["title"], "Rodeando un obstáculo")                # a new state: a new grace period
@@ -711,6 +801,96 @@ class TestOperatorCards(unittest.TestCase):
         self.assertEqual(loc["last_prior"]["text"], "GNSS prior aceptado")
 
 
+class TestVitals(unittest.TestCase):
+    """2026-12-17: the strip over the card (speed, its limit and why, what is left, GNSS, map session) and the two
+    dead-men, with the velocity gate's own state."""
+
+    def setUp(self):
+        self.clock = Clock()
+        self.m = NavModel(ENU, "vTEST", clock=self.clock, deadman_label="L2")
+
+    def feed(self, held="fast", two=True, loc="OK", state="FOLLOWING", route_v=0.7, v=0.4, **mi):
+        """held: 'fast' | 'slow' | 'both' | None; route_v: the route manager's own limit."""
+        from nav_bringup.cmd_gate import CmdGate
+        g, m = CmdGate(dict({"deadman_axis": 2, "max_speed": 0.7, "allow_arm": True}, **({"deadman_fast_axis": 5} if two else {}))), self.m
+        g.armed, t = True, self.clock.t
+        on = {"fast": (1.0, -1.0), "slow": (-1.0, 1.0), "both": (-1.0, -1.0), None: (1.0, 1.0)}[held]
+        g.on_joy(t, [0] * 15, [0, 0, on[0], 0, 0, on[1]])
+        g.on_status(t, loc); g.on_layer(t); g.on_heartbeat(t, state in ("FOLLOWING", "DETOUR"), route_v)
+        m.on_loc_status(loc, [("sigma_xy", "0.05")])
+        m.on_gate(dict(g.state(t), cmd_out="/cmd_vel"))
+        m.on_mission(dict({"state": state, "message": "", "speed_limit": route_v, "progress_m": 10.0, "length_m": 100.0}, **mi))
+        m.on_pose(10.0, 5.0, 0.3)
+        m.on_speed(v, 0.0)
+        return m.live()
+
+    def test_two_triggers(self):
+        d = self.feed()
+        self.assertEqual((d["vitals"]["trigger"], d["vitals"]["limit"], d["vitals"]["why"]), ("R2", 0.7, ""))
+        self.assertEqual((d["gate"]["deadman"]["two_speeds"], d["gate"]["deadman"]["fast"], d["gate"]["slow_speed"]), (True, True, 0.3))
+        for held in ("slow", "both"):                                         # with both held, slow
+            d = self.feed(held)
+            self.assertEqual((d["vitals"]["trigger"], d["vitals"]["limit"]), ("L2", 0.3), held)
+            self.assertEqual(d["vitals"]["why"], "L2 va despacio; R2, rápido")
+        self.assertEqual(d["triggers"], "L2 = despacio (0,3 m/s) · R2 = rápido (0,7 m/s)")
+        self.assertEqual(codes(self.feed("slow", v=0.0)["why"]), ["starting"])
+        d = self.feed(None, state="HELD", hold="deadman_released")
+        self.assertEqual((d["card"]["key"], d["card"]["title"]), ("deadman", "Mantén pulsado L2 o R2"))
+        self.assertIn("L2 = despacio (0,3 m/s) · R2 = rápido (0,7 m/s)", d["card"]["text"])
+        self.assertEqual((d["vitals"]["trigger"], d["vitals"]["limit"]), (None, None))
+        self.assertIn("mantén pulsado L2 o R2", d["why"][0]["text"])
+        d = self.feed(None, two=False, state="HELD", hold="deadman_released")     # one speed: as always
+        self.assertEqual((d["card"]["title"], d["triggers"]), ("Mantén pulsado L2", ""))
+        self.assertTrue(d["card"]["text"].startswith("La ruta está retenida"), d["card"]["text"])
+        self.assertEqual(self.feed("slow", two=False)["vitals"]["limit"], 0.7)
+
+    def test_why_slow(self):
+        def why(**kw):
+            v = self.feed(**kw)["vitals"]
+            return v["limit"], v["why"]
+        self.assertEqual(why(route_v=0.3, unexpected_obstacle_m=1.1), (0.3, "persona u obstáculo a 1.1 m"))
+        self.assertEqual(why(route_v=0.2, unexpected_obstacle_m=1.1, front_clearance_m=0.9), (0.2, "algo delante a 0.9 m"))
+        self.assertEqual(why(route_v=0.15, narrow=True, front_clearance_m=5.0), (0.15, "paso estrecho"))
+        self.assertEqual(why(route_v=0.25, door={"phase": "approach", "dist_m": 3.2}), (0.25, "puerta a 3 m"))
+        self.assertEqual(why(route_v=0.3, current_ground="seen"), (0.3, "camino no recorrido"))
+        self.assertEqual(why(route_v=0.25, loc="DEGRADED"), (0.25, "localización degradada"))
+        self.assertEqual(why(route_v=0.2, narrow=True, unexpected_obstacle_m=2.0, current_ground="seen"),
+                         (0.2, "paso estrecho y persona u obstáculo a 2.0 m"))       # the two most specific
+        self.assertEqual(why(route_v=0.4), (0.4, "límite de la ruta"))
+        self.assertEqual(why(route_v=0.3, held="slow", unexpected_obstacle_m=1.1)[1], "L2 va despacio; R2, rápido")
+        self.assertEqual(why(route_v=0.2, held="slow", unexpected_obstacle_m=1.1)[1], "persona u obstáculo a 1.1 m")
+        self.assertEqual(why(route_v=0.3, unexpected_obstacle_m=1.1, state="PAUSED"), (None, ""))
+
+    def test_left_gnss_session(self):
+        v = self.feed()["vitals"]
+        self.assertEqual((v["left_m"], v["left_s"], v["gnss"], v["rec"]), (90, 151, None, None))
+        self.assertEqual(self.feed("slow")["vitals"]["left_s"], 352)
+        v = self.feed(state="SUCCEEDED")["vitals"]
+        self.assertEqual((v["left_m"], v["left_s"]), (None, None))
+        for st, sigma, want in ((-1, 0.0, {"q": "none", "sigma_m": None}), (0, 4.4, {"q": "gps", "sigma_m": 4.0}),
+                                (1, 2.2, {"q": "gps", "sigma_m": 2.0}), (2, 3.6, {"q": "float", "sigma_m": 4.0}),
+                                (2, 0.024, {"q": "rtk", "sigma_m": 0.02})):
+            self.m.on_gnss_fix(st, sigma)
+            self.assertEqual(self.m.live()["vitals"]["gnss"], want)
+        self.m.on_logger({"recording": True, "path_m": 1240.0, "run_path_m": 1840.0})
+        self.assertEqual(self.m.live()["vitals"]["rec"], {"on": True, "disabled": False, "km": 1.84})
+        self.clock.t += 6.0                                                    # silent: nothing is said
+        v = self.m.live()["vitals"]
+        self.assertEqual((v["v"], v["gnss"], v["rec"]), (None, None, None))
+        json.dumps(clean(self.m.live()), allow_nan=False)
+
+    def test_battery_energy(self):
+        raw = {"battery_voltage": 25.0, "charge_estimate": 1.0, "left_driver_current": 2.0, "right_driver_current": 2.0,
+               "mcu_and_user_port_current": 4.0}                               # 200 W
+        for _ in range(181):
+            self.m.on_husky(raw)
+            self.clock.t += 1.0
+        self.assertEqual(self.m.live()["husky"]["used_wh"], 10)                # 3 min
+        self.clock.t += 600.0                                                  # a gap is not counted
+        self.m.on_husky(raw)
+        self.assertEqual(self.m.live()["husky"]["used_wh"], 10)
+
+
 class TestBasemap(unittest.TestCase):
     """PNOA aerial photo cache (basemap.py): tile maths, what the page is told, a polite fetch (fake WMS)."""
     def setUp(self):
@@ -756,20 +936,57 @@ class TestBasemap(unittest.TestCase):
                 self.agents.append(req.get_header("User-agent"))
                 if len(self.urls) == 2:
                     return Resp(b"<ServiceException/>", "text/xml")          # a WMS error page: not cached
-                return Resp(b"\xff\xd8jpeg", "image/jpeg")
+                q = dict(p.split("=") for p in req.full_url.split("?")[1].split("&"))
+                b, f = [float(v) for v in q["BBOX"].split(",")], io.BytesIO()
+                w, h = int(q["WIDTH"]), int(q["HEIGHT"])                     # red = the column of the tile, green = its row
+                px = (b[2] - b[0]) / w
+                im = Image.new("RGB", (w, h))
+                for i in range(0, w, 256):
+                    for j in range(0, h, 256):
+                        x = round((b[0] + basemap.HALF) / px / 256) + i // 256
+                        y = round((basemap.HALF - b[3]) / px / 256) + j // 256
+                        im.paste((x % 7 * 30, y % 7 * 30, 0), (i, j, i + 256, j + 256))
+                im.save(f, "JPEG")
+                return Resp(f.getvalue(), "image/jpeg")
 
         op = Opener()
-        small = [[38.2760, -0.6905], [38.2762, -0.6902]]
+        small = [[38.2750, -0.6925], [38.2782, -0.6870]]
         meta = basemap.fetch(self.tmp, small, 17, 18, rate_s=0.0, log=lambda m: None, opener=op)
         n = sum(len(basemap.tiles_in(small, z)) for z in (17, 18))
-        self.assertEqual((meta["tiles"], meta["last_run"]["failed"]), (n - 1, 1))
+        self.assertEqual(meta["tiles"] + meta["last_run"]["failed"], n)
+        self.assertGreater(meta["last_run"]["failed"], 0)
+        self.assertLess(len(op.urls), n / 2)                                 # blocks of tiles, not one by one
         self.assertTrue(all(a == basemap.USER_AGENT for a in op.agents))     # a generic client name
         meta = basemap.fetch(self.tmp, small, 17, 18, rate_s=0.0, log=lambda m: None, opener=op)
-        self.assertEqual((meta["last_run"]["fetched"], meta["last_run"]["skipped"], meta["tiles"]), (1, n - 1, n))
+        self.assertEqual((meta["last_run"]["failed"], meta["tiles"]), (0, n))
+        for z in (17, 18):                                                   # every tile is its own piece of the block
+            for x, y in basemap.tiles_in(small, z):
+                im = Image.open(os.path.join(basemap.cache_dir(self.tmp), str(z), str(x), "%d.jpg" % y))
+                self.assertEqual(im.size, (256, 256))
+                r, g, _ = im.getpixel((128, 128))
+                self.assertEqual((round(r / 30.0), round(g / 30.0)), (x % 7, y % 7))
         info = basemap.cache_info(self.tmp)
         self.assertEqual((info["url"], info["zmin"], info["zmax"], info["tiles"]),
                          ("/basemap/pnoa/{z}/{x}/{y}.jpg", 17, 18, n))
         self.assertIn("Instituto Geográfico Nacional", info["attribution"])
+
+    def test_photo_covers_the_campus(self):
+        web = os.path.join(self.tmp, "v1", "products", "web")
+        os.makedirs(web)
+        meta = {"bounds": [[38.274, -0.693], [38.279, -0.683]], "layers": {"base": {}}}
+
+        def bounds():
+            with open(os.path.join(web, "meta.json"), "w") as f:
+                json.dump(meta, f)
+            return basemap.version_bounds(self.tmp, "v1")[0]
+        self.assertEqual(bounds(), meta["bounds"])
+        meta["perimeter"] = "perimeter.geojson"                              # the campus is bigger than what is mapped
+        with open(os.path.join(web, "perimeter.geojson"), "w") as f:
+            json.dump({"features": [{"geometry": {"type": "MultiPolygon", "coordinates": [[[
+                [-0.696, 38.273], [-0.681, 38.275], [-0.69, 38.281], [-0.696, 38.273]]]]}}]}, f)
+        self.assertEqual(bounds(), [[38.273, -0.696], [38.281, -0.681]])
+        meta["layers"]["air"] = {"bounds": [[38.272, -0.69], [38.28, -0.68]]}
+        self.assertEqual(bounds(), [[38.272, -0.696], [38.281, -0.68]])
 
 
 class TestModes(unittest.TestCase):
@@ -904,6 +1121,50 @@ class TestListenHost(unittest.TestCase):
     def test_other_hosts_untouched(self):
         for h in ("0.0.0.0", "127.0.0.1", "::1"):
             self.assertEqual(self.run_with(h, ipv6=False), (h, [], 0))
+
+
+class TestPageTexts(unittest.TestCase):
+    """The page's buttons and their Spanish texts (static/js/strings_es.js), read as text: every button of the card has a
+    label and a help, every data-help key exists, and the controls removed on 2026-12-18 stay removed."""
+    STATIC = os.path.join(REPO, "nav_gui", "src", "nav_gui", "static", "js")
+
+    @classmethod
+    def setUpClass(cls):
+        import re
+        cls.re = re
+        with open(os.path.join(cls.STATIC, "strings_es.js"), encoding="utf-8") as f:
+            es = f.read()
+        with open(os.path.join(cls.STATIC, "nav.js"), encoding="utf-8") as f:
+            cls.js = f.read()
+        with open(os.path.join(REPO, "nav_gui", "src", "nav_gui", "templates", "index.html"), encoding="utf-8") as f:
+            cls.html = f.read()
+        with open(os.path.join(REPO, "nav_gui", "src", "nav_gui", "model.py"), encoding="utf-8") as f:
+            cls.model = f.read()
+
+        def block(name):
+            i = es.index("    %s: {" % name)
+            return es[i:es.index("\n    }", i)]
+        cls.act = {k: (lb, hp) for k, lb, hp in re.findall(r"^\s{8}(\w+): \['([^']*)', '([^']*)'\]", block("act"), re.M)}
+        cls.help = dict(re.findall(r"^\s{8}(\w+): '([^']*)'", block("help"), re.M))
+
+    def test_card_buttons_have_label_and_help(self):
+        used = set(self.re.findall(r"\bA\('(\w+)'", self.js)) | set(self.re.findall(r'_act\("(\w+)"', self.model))
+        used.discard("incident")                       # always on screen, never shown in the card
+        missing = sorted(a for a in used if a not in self.act)
+        self.assertEqual(missing, [])
+        for a in used:
+            self.assertTrue(self.act[a][1].strip(), a)
+            self.assertLessEqual(len(self.act[a][1]), 160, a)
+
+    def test_data_help_keys_exist(self):
+        keys = set(self.re.findall(r'data-help="(\w+)"', self.html + self.js)) | set(self.re.findall(r"data-help', '(\w+)'", self.js))
+        self.assertEqual(sorted(k for k in keys if k not in self.help and not k.endswith('_')), [])      # ('zoom_' + in / out)
+
+    def test_removed_controls_stay_removed(self):
+        self.assertNotIn('id="t-draw"', self.js)                                     # one place to draw: «Ir a ▾»
+        self.assertNotIn("map.on('contextmenu'", self.js)                            # the right button marks nothing
+        with open(os.path.join(REPO, "nav_gui", "src", "nav_gui", "static", "css", "nav.css"), encoding="utf-8") as f:
+            self.assertIn(".leaflet-container.drawing { touch-action: none", f.read())
 
 
 if __name__ == "__main__":

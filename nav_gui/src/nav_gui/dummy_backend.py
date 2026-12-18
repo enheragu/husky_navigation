@@ -1,6 +1,6 @@
 """Demo back end without ROS (Python 3.8+), like the cameras GUI's dummy: the real map version and path graph (routes
-are planned with nav_bringup.route_core, as the route manager does), a robot that drives the planned route at 0.5 m/s,
-a scripted person ahead, the velocity gate's STOP / arming / dead-man logic (nav_bringup.cmd_gate), the Husky's
+are planned with nav_bringup.grid_router, as the route manager does), a robot that drives the planned route at
+0.7 m/s (R2 held) or 0.3 m/s (L2: script(fast=False)), a scripted person ahead, the velocity gate's STOP / arming / dead-man logic (nav_bringup.cmd_gate), the Husky's
 /status (battery draining with the distance, driver / motor temperatures, the hardware e-stop: script(estop=True)), a
 final turn in place when the route asks for a final heading, and synthetic health. For working on the page and for the UI tests; the closed-loop simulation with the real stack is
 nav_bringup/tools/sim_run.sh with NAV_GUI=1 (docs/nav_gui.md).
@@ -38,14 +38,15 @@ class DummyBackend(object):
             with open(meta) as f:
                 self.web_meta = json.load(f)
         from nav_bringup import cmd_gate as CG
+        from nav_bringup import grid_router as GR
         from nav_bringup import route_core as RC
         self.RC = RC
-        self.router = RC.GraphRouter.from_file(os.path.join(vdir, "products", "path_graph", "path_graph.yaml"))
+        self.router = GR.load_router(vdir)
         self.router.version = map_version
-        self.gate = CG.CmdGate({"allow_arm": True, "deadman_axis": 2})
+        self.gate = CG.CmdGate({"allow_arm": True, "deadman_axis": 2, "deadman_fast_axis": 5, "max_speed": 0.7})
         self.gate.armed = True
         self.model = NavModel(self.enu, map_version, deadman_label="L2")
-        self.config = {"deadman_label": self.model.deadman_label, "osm_online": False, "sim": True, "dummy": True,
+        self.config = {"deadman_label": self.model.deadman_label, "deadman_fast_label": self.model.fast_label, "osm_online": False, "sim": True, "dummy": True,
                        "robot_width_m": 0.67}
         self.battery_v, self.charge = 25.8, 0.80        # the 2026-11-30 outings: 27.1 V full, 25.2 V / 61 % at the end
         self.estop = False
@@ -62,7 +63,9 @@ class DummyBackend(object):
         self.paused_by = None
         self.message = ""
         self.loc_status = "OK"
-        self.deadman = True
+        self.deadman, self.fast = True, True  # a trigger held, and which one: R2 (fast) or L2
+        self.gnss = (2, 0.02)                # NavSatStatus, sigma: RTK fixed
+        self.ground = "driven"
         self.person = None                   # (x, y) of a scripted obstacle
         self.nav = True                      # navigation "running" (False: no route manager / gate data)
         self.joy_until = None                # scripted joystick takeover until this time
@@ -93,8 +96,12 @@ class DummyBackend(object):
                     self.state = "OVERRIDE"
             self.gate.on_status(t, self.loc_status)
             self.gate.on_layer(t)
-            self.gate.on_heartbeat(t, self.state in ("FOLLOWING", "DETOUR", "HELD", "ALIGNING", "DOOR_CROSSING"), 0.5)
-            self.gate.on_joy(t, [0] * 15, [0, 0, -1.0 if self.deadman else 1.0, 0, 0, 1.0])
+            near = self._person_dist()
+            v_route = 0.2 if self.state == "DOOR_CROSSING" else 0.25 if self.narrow else \
+                0.3 if near is not None or self.ground != "driven" else 0.7
+            self.gate.on_heartbeat(t, self.state in ("FOLLOWING", "DETOUR", "HELD", "ALIGNING", "DOOR_CROSSING"), v_route)
+            self.gate.on_joy(t, [0] * 15, [0, 0, -1.0 if self.deadman and not self.fast else 1.0, 0, 0,
+                                           -1.0 if self.deadman and self.fast else 1.0])
             lim, reason = self.gate.limit(t)
             if self.state == "FOLLOWING" and reason == "deadman_released":
                 self.state = "HELD"
@@ -125,8 +132,7 @@ class DummyBackend(object):
                 if math.hypot(self.route.x[k] - self.person[0], self.route.y[k] - self.person[1]) < 1.0:
                     self.state, self.message = "BLOCKED", "route blocked 2.0 m ahead (person)"
                     moving = False
-            target = min(0.2 if self.state == "DOOR_CROSSING" else 0.25 if self.narrow else 0.5, lim) if moving \
-                else 0.0
+            target = lim if moving else 0.0
             self.v += np.clip(target - self.v, -1.0 * dt, 0.8 * dt)
             if self.route is not None and self.v > 0:
                 self.s = min(self.s + self.v * dt, self.route.length)
@@ -145,6 +151,7 @@ class DummyBackend(object):
                 self.motor_temp = min(self.motor_temp + 0.02 * self.v * dt, 48.0)
             self.model.on_pose(self.x, self.y, self.yaw)
             self.model.on_pose_cov(0.06, 0.4)
+            self.model.on_gnss_fix(*self.gnss)
             self.model.on_loc_status(self.loc_status, [("sigma_xy", "0.05"), ("lock", "confirmed"), ("segment", "1"),
                                                        ("fastlio", "ok")])
             self.model.on_speed(self.v, 0.0)
@@ -172,9 +179,10 @@ class DummyBackend(object):
             self.model.on_mission({"state": self.state, "message": self.message, "code": self.code,
                                    "hold": "deadman_released" if self.state == "HELD" else None,
                                    "progress_m": round(self.s, 1), "remaining_m": round(r.length - self.s, 1) if r else 0,
-                                   "length_m": round(r.length, 1) if r else 0, "speed_limit": 0.5 if moving else 0.0,
+                                   "length_m": round(r.length, 1) if r else 0, "speed_limit": v_route if moving else 0.0,
                                    "cross_track_m": 0.02 if r else None, "current_edge": None,
-                                   "unexpected_obstacle_m": self._person_dist(), "paused_by": self.paused_by,
+                                   "current_ground": self.ground if r else None,
+                                   "unexpected_obstacle_m": near, "paused_by": self.paused_by,
                                    "map_version": self.map_version, "stop_latched": self.gate.stop["latched"],
                                    "blockage": {"dist_m": 2.0} if self.state == "BLOCKED" else None,
                                    "final_yaw_deg": None if self.final_yaw is None else
@@ -212,6 +220,28 @@ class DummyBackend(object):
         self.occ = livemap.occupancy_payload(g, data, np.eye(4), (self.x, self.y), self.enu, stamp=round(now, 1))
         return self.occ
 
+    def set_lidar(self, on):
+        self.lidar_on = bool(on)
+
+    def lidar_payload(self):
+        """A corridor 1.6 m wide along the robot's heading (heights 0.1-1.2 m) and the scripted person, at 5 cm."""
+        now = time.monotonic()
+        if now - getattr(self, "lidar_t", -1e9) < 0.4 and getattr(self, "lidar", None) is not None:
+            return self.lidar
+        self.lidar_t = now
+        u = np.arange(-4.0, 4.0, 0.05)
+        c, s_ = math.cos(self.yaw), math.sin(self.yaw)
+        P = []
+        for side in (0.8, -0.8):
+            for h in (0.15, 0.45, 0.75, 1.05):
+                P.append(np.c_[self.x + c * u - s_ * side, self.y + s_ * u + c * side, np.full(len(u), h)])
+        if self.person is not None:
+            a = np.linspace(0, 2 * math.pi, 24, endpoint=False)
+            for h in (0.5, 1.0):
+                P.append(np.c_[self.person[0] + 0.25 * np.cos(a), self.person[1] + 0.25 * np.sin(a), np.full(24, h)])
+        self.lidar = livemap.lidar_payload(np.concatenate(P), (self.x, self.y), self.enu, stamp=round(now, 1))
+        return self.lidar
+
     def health_extra(self):
         return {"cpu": {"nodes": {"/laserMapping": {"cores": 0.71, "rss_mb": 900},
                                   "/nav/live_traversability": {"cores": 0.48, "rss_mb": 180},
@@ -240,15 +270,18 @@ class DummyBackend(object):
         if req.get("edge_ids"):
             return self.router.plan_edges([int(e) for e in req["edge_ids"]], start=(self.x, self.y), allow_inferred=ai)
         if req.get("route_geojson"):
-            mode, pts, _ = RC.parse_geojson(req["route_geojson"], self.enu)
+            mode, pts, props = RC.parse_geojson(req["route_geojson"], self.enu)
+            if props.get("drawn") and hasattr(self.router, "line_points"):
+                pts, guides = self.router.line_points(pts, ai)
+                return self.router.plan_line((self.x, self.y), pts, guides, ai)
         elif req.get("waypoints"):
             pts = RC.latlon_to_xy(self.enu, [p[0] for p in req["waypoints"]], [p[1] for p in req["waypoints"]])
             mode = "via"
         else:
             raise ValueError("ruta vacía")
         if mode == "follow":
-            return self.router.plan_follow(pts, (), ai, start=(self.x, self.y), start_name="the robot")
-        return self.router.plan_via([(self.x, self.y)] + [tuple(p) for p in pts], (), ai,
+            return self.router.plan_follow(pts, allow_inferred=ai, start=(self.x, self.y), start_name="the robot")
+        return self.router.plan_via([(self.x, self.y)] + [tuple(p) for p in pts], allow_inferred=ai,
                                     names=["the robot"] + ["waypoint %d" % (k + 1) for k in range(len(pts))])
 
     def plan(self, req):
@@ -357,7 +390,8 @@ class DummyBackend(object):
         return {"success": True, "message": "incident saved (demo): %s" % (note or "-")}
 
     def script(self, **kw):
-        """person=(x, y) | None, loc='OK'|'LOST'|..., deadman=bool, joystick=seconds (a takeover), nav=bool,
+        """person=(x, y) | None, loc='OK'|'LOST'|..., deadman=bool (a trigger held), fast=bool (which one: R2 or
+        L2), gnss=(NavSatStatus, sigma), ground='driven'|'seen', joystick=seconds (a takeover), nav=bool,
         robot=(x, y[, yaw]) (teleport), estop=bool (the robot's red mushroom), battery=volts, charge=0..1,
         narrow=bool (narrow-passage mode), door=dict(name, glass, type, timeout, needs_confirm, dist_m) | None (the
         route waits in front of that door), incident_ok=bool (the black-box service answers), long_reroute=dict(length_m,
@@ -418,3 +452,6 @@ class DummyBackend(object):
                 self.loc_status = kw["loc"]
             if "deadman" in kw:
                 self.deadman = bool(kw["deadman"])
+            if "fast" in kw:
+                self.fast = bool(kw["fast"])
+            self.gnss, self.ground = kw.get("gnss", self.gnss), kw.get("ground", self.ground)

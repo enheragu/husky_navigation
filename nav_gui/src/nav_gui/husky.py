@@ -5,6 +5,9 @@ husky_msgs is not needed: the GUI subscribes with rospy.AnyMsg and parses the se
 fixed: Header, uint32 uptime, 11 float64, uint16 capacity_estimate, float64 charge_estimate, 6 bool). HuskyStatusMsg is
 a minimal genpy message with the same type / md5 so the simulator (nav_bringup/tools/nav_sim.py) can publish it.
 
+charge_estimate does not measure the charge: it follows the voltage and is already 1.0 at 26 V (2026-12-04: 213 Wh taken
+of 480 and still 1.0; husky_backport p24, D13). The GUI shows volts; the % only in «Detalles», marked as not reliable.
+
 Thresholds (levels shown by the GUI):
 - charge_estimate (the MCU's own estimate, 0..1): warn < 0.30, critical < 0.20 = Clearpath husky_base diagnostics
   (husky_robot, husky_base/src/husky_diagnostics.cpp: LOWPOWER_WARN 0.3, LOWPOWER_ERROR 0.2);
@@ -97,8 +100,8 @@ def summary(d, limits=None):
         faults.append({"level": tl, "code": "temp", "text": "temperatura alta: drivers %.0f °C, motores %.0f °C" % (
             td, tm)})
     if lvl != "ok":
-        faults.append({"level": lvl, "code": "battery", "text": "batería %s: %.1f V%s" % (
-            "crítica" if lvl == "bad" else "baja", v or 0.0, (", %.0f %%" % (ch * 100)) if ch is not None else "")})
+        faults.append({"level": lvl, "code": "battery", "text": "batería %s: %.1f V" % (
+            "crítica" if lvl == "bad" else "baja", v or 0.0)})
     worst = _worst(_worst(worst, tl), lvl)
     return {"v": None if v is None else round(v, 2), "charge": None if ch is None else round(ch, 2),
             "battery": lvl, "e_stop": bool(d.get("e_stop")), "lockout": bool(d.get("lockout")),

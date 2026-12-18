@@ -8,10 +8,12 @@ lat / lon = the doorway centre; optional ends [[lat, lon], [lat, lon]] = its two
 distance, heading_deg = direction of the doorway line in ENU degrees (E = 0, N = 90; crossing = +-90 deg); door =
 "auto" (sliding / automatic) | "manual"; glass = true for a glazed door (the LiDAR sees glass badly: perception
 matters; the route manager stops before a door on the route, waits for it to open and crosses slowly); a door narrower
-than the robot + DOOR_MARGIN_M is flagged), estrecho (a narrow-passage zone: radius_m around the point, default 5 m;
-routes through it run in the route manager's narrow-passage mode), punto, obstaculo (something in the way seen by the
+than the robot + DOOR_MARGIN_M is flagged), punto, obstaculo (something in the way seen by the
 operator, e.g. a bench or works: drawn for everyone, not used by the planner), home (the lab parking spot where outings
-start and end: «Volver al lab» goes there).
+start and end: «Volver al lab» goes there), aparcamiento (another parking spot). home and aparcamiento with a heading
+yaw_deg (the way the parked robot faces) are parking spots for the route manager (nav_bringup.parking: a route ending
+there parks, one started there leaves first; optional depth_m, reverse kept as stored). Editing such a point keeps its
+heading when the form does not send one.
 
 A missing file is created with the ARVC lab (measured on map v0002: both 2026-11-30 sessions start and end within
 3-11 cm of the parking spot): «Laboratorio ARVC» (home). It is an ordinary point afterwards (editable; deleting leaves
@@ -28,15 +30,15 @@ import numpy as np
 
 from umh_map_builder import annotations as A
 
-KINDS = ("entrada", "puerta", "punto", "home", "estrecho", "obstaculo")
-ZONE_RADIUS_M = 5.0               # default radius of a narrow-passage zone (route manager path_shape zone_radius_m)
+KINDS = ("entrada", "puerta", "punto", "home", "obstaculo", "aparcamiento")
+SPOT_KINDS = ("home", "aparcamiento")      # nav_bringup.parking.SPOT_KINDS
 SEEDS = [
     {"id": "lab_arvc", "name": "Laboratorio ARVC", "kind": "home", "lat": 38.2761516, "lon": -0.6891473,
      "map_version": "v0002", "x": 90.35, "y": -65.30, "yaw_deg": 13.0,
      "note": "Aparcamiento del laboratorio: aquí empiezan y acaban las salidas. Pasillo estrecho (0,4-0,6 m de holgura "
              "a cada lado)."},
 ]
-EDITABLE = ("name", "kind", "note", "building", "heading_deg", "width_m", "yaw_deg", "door", "glass", "radius_m")
+EDITABLE = ("name", "kind", "note", "building", "heading_deg", "width_m", "yaw_deg", "door", "glass")
 DOORS = ("auto", "manual")
 ROBOT_WIDTH_M = 0.67              # route_core ROUTE_MGR_DEFAULTS robot_width_m
 DOOR_MARGIN_M = 0.2               # a door narrower than the robot + this is suspicious («¿has marcado bien los lados?»)
@@ -167,11 +169,8 @@ class PoiStore(object):
             for k in ("heading_deg", "width_m", "yaw_deg"):
                 if body.get(k) not in (None, ""):
                     p[k] = round(float(body[k]), 2)
-            if kind == "estrecho":
-                r = float(body.get("radius_m") or ZONE_RADIUS_M)
-                if not 0.5 <= r <= 50.0:
-                    raise ValueError("radio de la zona fuera de rango (0,5-50 m)")
-                p["radius_m"] = round(r, 1)
+            if kind in SPOT_KINDS and p.get("yaw_deg") is None and old.get("yaw_deg") is not None:
+                p["yaw_deg"] = self.place(old)["yaw_deg"]          # the parked heading, on this map version
             if kind == "puerta":
                 door = body.get("door") or None
                 if door is not None and door not in DOORS:

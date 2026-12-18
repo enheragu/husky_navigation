@@ -4,7 +4,8 @@ browsers and the explanation of why the robot is stopped. The ROS back end (ros_
 
 Payloads (Socket.IO events; every one is also part of the full snapshot a browser gets when it (re)connects):
   live    ~2 Hz while something changes (keepalive 5 s): pose (lat/lon, heading, sigma), localization, mission,
-          velocity gate (reason, armed, STOP, dead-man), speeds commanded / actual, joystick, the "why" list
+          velocity gate (reason, armed, STOP, dead-man), speeds commanded / actual, joystick, the "why" list, the vital
+          signs of the strip over the card (vitals())
   route   on change: the active route (GeoJSON, lat/lon) and its id
   trail   on change: driven trail points appended since the last emit (lat/lon, every trail_step_m)
   occ     1 Hz: local occupancy image around the robot (livemap.py)
@@ -26,30 +27,52 @@ MISSION_ES = {
     "STOPPED_LOCALIZATION": "Parado: localización", "HELD": "Retenido", "SUCCEEDED": "Ruta completada",
     "FAILED": "Ruta fallida", "CANCELED": "Ruta cancelada", "REFUSED": "Ruta rechazada",
     "ALIGNING": "Orientándose", "DOOR_WAIT": "Esperando puerta", "DOOR_CROSSING": "Cruzando puerta",
+    "PARKING": "Aparcando", "LEAVING": "Saliendo del aparcamiento",
 }
 LOC_ES = {"OK": "Localizado", "DEGRADED": "Degradada", "OUT_OF_MAP": "Fuera del mapa", "LOST": "Perdida",
           "STALE": "Sin datos", None: "Sin datos"}
-ACTIVE = ("FOLLOWING", "DETOUR", "ALIGNING", "DOOR_CROSSING")
+ACTIVE = ("FOLLOWING", "DETOUR", "ALIGNING", "DOOR_CROSSING", "PARKING", "LEAVING")
 TERMINAL = ("SUCCEEDED", "FAILED", "CANCELED", "REFUSED")
 HOLD_ES = {"deadman_released": "dead-man suelto", "e_stop": "bloqueo e_stop del twist_mux",
            "obstacle_layer_stale": "capa de obstáculos sin datos", "stop_latched": "STOP activo",
            "localization_stale": "localización sin datos", "route_manager_stale": "gestor de rutas sin datos"}
 STOP_SRC_ES = {"service": "GUI / servicio", "joystick": "mando"}
 FAIL_ES = {"loc_timeout": "sin localización válida durante demasiado tiempo",
-           "blocked": "camino bloqueado y sin alternativa por los caminos recorridos",
-           "alternative_inferred": "la única alternativa usa tramos no recorridos",
-           "needs_inferred": "necesita tramos no recorridos (actívalos en «Opciones de ruta»)",
+           "blocked": "camino bloqueado y sin alternativa por la zona conocida",
+           "alternative_inferred": "la única alternativa usa caminos no recorridos",
+           "needs_inferred": "necesita caminos no recorridos (actívalos en «Opciones de ruta»)",
            "far_from_start": "el robot está lejos del inicio de la ruta",
            "no_pose": "posición del robot desconocida",
-           "no_route": "no hay ruta por los caminos recorridos",
+           "no_route": "no hay ruta por la zona conocida",
            "dest_blocked": "el único camino conocido hasta el destino está bloqueado",
            "internal_error": "error interno del gestor de rutas (guarda la incidencia; detalle en Depuración)",
            "long_reroute": "la única alternativa es un rodeo muy largo (espera a que lo aceptes)",
            "near_goal": "bloqueada a pocos metros del destino (no se buscan rodeos para los últimos metros)",
-           "goal_blocked": "algo ocupa el propio destino (ninguna otra ruta llega)"}
+           "goal_blocked": "algo ocupa el propio destino (ninguna otra ruta llega)",
+           "leave_failed": "no pudo salir del aparcamiento"}
+PARK_NOTE_ES = (("something in the way", "algo en medio de la maniobra"),
+                ("localization not precise", "localización poco precisa para el hueco"),
+                ("off the line", "se desvió de la línea de entrada"),
+                ("not done in", "no terminó a tiempo"),
+                ("joystick", "tomaste el mando"),
+                ("no room to turn", "no hay sitio para girar delante del hueco"),
+                ("from the approach point", "se paró lejos del punto de entrada"),
+                ("no pose", "sin posición"))
+
+
+def park_note_es(note):
+    """Spanish reason of a parking maneuver that did not finish (mission park_note, English)."""
+    for en, es in PARK_NOTE_ES:
+        if note and en in note:
+            return es
+    return note or "motivo desconocido"
 NEXT_ES = ("Qué puedes hacer: «Reintentar» (vuelve a calcular la ruta desde donde está el robot), elegir otro destino "
            "(toca el mapa o busca un edificio), o llevarlo con el mando (L1 + stick) y volver a enviarla.")
 HUSKY_TIMEOUT_S = 5.0          # /status is 1 Hz
+GNSS_TIMEOUT_S = 3.0           # /gnss/fix is 1 Hz
+RTK_FIXED_SIGMA_M = 0.1        # NavSatFix says GBAS for RTK fixed and float alike: the sigma tells them apart (outing of
+                               # 2026-12-16: fixed 0.02-0.08 m, float 2.4-19 m; all 2305 + 807 fixes told right)
+PROX_SLOW_M = 2.0              # mission prox_slow_m: something closer than this ahead lowers the speed
 ROBOT_WIDTH_M = 0.67           # route_core ROUTE_MGR_DEFAULTS robot_width_m (pois.ROBOT_WIDTH_M)
 DOOR_MARGIN_M = 0.2            # pois.DOOR_MARGIN_M
 STILL_S = 3.0                  # armed, following and not moving for this long: the card says «Parado» (and why)
@@ -150,15 +173,10 @@ def fail_reason(mi):
     e = mi.get("error") or {}
     if mi.get("code") == "no_route" and e.get("kind") == "snap" and e.get("point") is not None:
         who = "el robot" if e["point"] == 0 else "el punto %d" % e["point"]
-        return "%s está a %.0f m de los caminos recorridos" % (who, e.get("dist_m") or 0.0)
+        return "%s está a %.0f m de la zona conocida" % (who, e.get("dist_m") or 0.0)
     if mi.get("code") == "no_route" and e.get("kind") == "disconnected":
-        return "ese punto está en caminos sin conexión con donde está el robot"
+        return "no se conoce ningún camino desde el robot hasta ese punto"
     return FAIL_ES.get(mi.get("code"), "el gestor de rutas la abandonó (detalle en Depuración)")
-
-
-def _mmss(sec):
-    sec = int(max(sec, 0))
-    return "~%d s" % sec if sec < 60 else "~%d min" % int(round(sec / 60.0))
 
 
 def _act(action, label):
@@ -166,6 +184,69 @@ def _act(action, label):
 
 
 INCIDENT = {"action": "incident", "label": "Guardar incidencia"}
+
+
+def _comma(v):
+    return ("%g" % v).replace(".", ",")
+
+
+def triggers_text(gate, slow="L2", fast="R2"):
+    """«L2 = despacio (0,3 m/s) · R2 = rápido (0,7 m/s)» with the velocity gate's numbers; "" with one dead-man."""
+    if not (gate.get("deadman") or {}).get("two_speeds"):
+        return ""
+    return "%s = despacio (%s m/s) · %s = rápido (%s m/s)" % (slow, _comma(gate.get("slow_speed") or 0.0), fast,
+                                                              _comma(gate.get("max_speed") or 0.0))
+
+
+def limit_why(s):
+    """(speed limit in m/s, why it is below the configured one in plain words, or "") while a route is driven, else
+    (None, ""). The limit is the velocity gate's: the lowest of the trigger held, the route manager's and the
+    localization's. The route manager does not say which of its own rules binds: every one that applies is named."""
+    mi, gate, loc = s.get("mission") or {}, s.get("gate") or {}, s.get("loc") or {}
+    lim, reason = gate.get("limit"), gate.get("reason")
+    if mi.get("state") not in ACTIVE or not lim:
+        return None, ""
+    if reason == "ok":
+        return lim, ""
+    if reason == "slow_trigger":
+        return lim, "%s va despacio; %s, rápido" % (s.get("slow_label"), s.get("fast_label"))
+    if reason == "degraded":
+        return lim, "localización degradada"
+    why, dr = [], mi.get("door") or {}
+    fc, near = mi.get("front_clearance_m"), mi.get("unexpected_obstacle_m")
+    if mi["state"] == "DOOR_CROSSING":
+        why.append("cruza una puerta")
+    elif dr.get("phase") == "approach":
+        why.append("puerta a %.0f m" % max(dr.get("dist_m") or 0.0, 0.0))
+    if mi.get("narrow"):
+        why.append("paso estrecho")
+    if fc is not None and fc < PROX_SLOW_M:
+        why.append("algo delante a %.1f m" % fc)
+    elif near is not None:
+        why.append("persona u obstáculo a %.1f m" % near)
+    if mi.get("current_ground") in ("seen", "doubtful", "air"):
+        why.append("camino no recorrido")
+    if loc.get("status") == "DEGRADED":
+        why.append("localización degradada")
+    return lim, " y ".join(why[:2]) or "límite de la ruta"
+
+
+def vitals(s):
+    """The strip over the action card, what the operator walking behind the robot needs without opening anything:
+    speed (its limit, why it is lower and the trigger held), what is left of the route, GNSS and the map session."""
+    mi, gate = s.get("mission") or {}, s.get("gate") or {}
+    dm, v = gate.get("deadman") or {}, (s.get("speed") or {}).get("v")
+    lim, why = limit_why(s)
+    out = {"v": None if v is None else 0.0 if abs(v) < 0.03 else v, "limit": lim, "why": why,
+           "trigger": (s.get("fast_label") if dm.get("fast") else s.get("slow_label")) if dm.get("held") else None,
+           "left_m": None, "left_s": None, "gnss": s.get("gnss"), "rec": s.get("rec")}
+    st, total = mi.get("state"), mi.get("length_m") or 0.0
+    if st and st not in TERMINAL and st != "IDLE" and total:
+        left = mi.get("remaining_m")
+        left = max(total - (mi.get("progress_m") or 0.0), 0.0) if left is None else left
+        out["left_m"] = round(left)
+        out["left_s"] = int(left / (max(lim or mi.get("speed_limit") or 0.0, 0.3) * 0.85))   # not a momentary limit
+    return out
 
 
 def door_name(d):
@@ -190,6 +271,16 @@ def door_width_line(d, robot_width_m=ROBOT_WIDTH_M):
             "lados en el mapa (¿mal marcada?)." % (float(w), float(need))}
 
 
+def narrow_place_text(q):
+    """A narrow place the autonomy does not cross unless it measures it wide enough (the route manager's warning
+    «narrow_place», measure_m), in the words of the preview (nav.js narrowText)."""
+    long_ = (q.get("s1_m") or 0.0) - (q.get("s_m") or 0.0)
+    how = "lo mide antes de entrar (necesita %.2f m); si no cabe, crúzalo con el mando" % q["measure_m"] \
+        if q.get("measure_m") else "crúzalo con el mando"
+    return "Paso estrecho de %.2f m a %.0f m%s: %s" % (
+        q.get("width_m") or 0.0, q.get("s_m") or 0.0, " (%.0f m de largo)" % long_ if long_ >= 2.0 else "", how)
+
+
 def gap_text(g):
     """Clearance on each side in a narrow passage, never negative («muy justo» when the robot barely fits)."""
     if g is None:
@@ -201,6 +292,12 @@ def gap_text(g):
     return ""
 
 
+def no_release(s):
+    """«L2 no lo libera» (the STOP), with one or two triggers."""
+    dl = s.get("deadman_label") or "el dead-man"
+    return "Ni %s ni %s lo liberan" % tuple(dl.split(" o ")) if " o " in dl else "%s no lo libera" % dl
+
+
 def card(s, mode=None):
     """The action card for the live state (the page shows it unless the operator is picking / previewing a route and
     the state is not urgent): {key, level, urgent, title, text, lines, primary (action, label) | None, secondary [..],
@@ -209,6 +306,7 @@ def card(s, mode=None):
     loc, mi, gate, joy = s.get("loc") or {}, s.get("mission") or {}, s.get("gate") or {}, s.get("joy") or {}
     mode = mode or {}
     dl = s.get("deadman_label") or "el dead-man"
+    trig = s.get("triggers") or ""
     st = mi.get("state")
     route_on = bool(st) and st not in TERMINAL and st != "IDLE"
     cancel = [_act("cancel", "Cancelar ruta")] if route_on else []
@@ -221,8 +319,8 @@ def card(s, mode=None):
         return {"key": key, "level": level, "urgent": urgent, "title": title, "text": text, "lines": lines or [],
                 "primary": primary, "secondary": secondary or [], "progress": progress}
     if (gate.get("stop") or {}).get("latched"):
-        return C("stop", "bad", "STOP activado", "La autonomía está parada hasta que pulses «Reanudar». %s no lo "
-                 "libera; el mando (L1 + stick) sigue funcionando." % dl, _act("resume", "Reanudar"), cancel, True)
+        return C("stop", "bad", "STOP activado", "La autonomía está parada hasta que pulses «Reanudar». %s; el mando "
+                 "(L1 + stick) sigue funcionando." % no_release(s), _act("resume", "Reanudar"), cancel, True)
     if reason == "e_stop":
         return C("e_stop", "bad", "Bloqueo e_stop activo", "El bloqueo de emergencia del twist_mux para todo, también "
                  "la autonomía. Se libera desde donde se activó.", None, cancel, True)
@@ -239,8 +337,10 @@ def card(s, mode=None):
         hw_idle = None
     if not stale and lst in ("LOST", "OUT_OF_MAP"):
         title = "Localización perdida" if lst == "LOST" else "Fuera del mapa"
-        text = ("El robot está parado; la ruta sigue sola cuando se recupere la localización. Si no se recupera, "
-                "relocalízalo.") if route_on else "Relocalízalo (marca dónde está y hacia dónde mira) para poder " \
+        text = ("El robot está parado: aquí no sabe bien dónde está. Llévalo con el mando hacia zona conocida y la ruta "
+                "sigue sola.") if route_on and lst == "OUT_OF_MAP" else \
+            ("El robot está parado; la ruta sigue sola cuando se recupere la localización. Si no se recupera, "
+             "relocalízalo.") if route_on else "Relocalízalo (marca dónde está y hacia dónde mira) para poder " \
             "enviar rutas."
         return C("loc_lost", "bad", title, text, _act("relocalize", "Relocalizar"),
                  [_act("reloc_global", "Relocalización global")] + cancel, True)
@@ -252,8 +352,9 @@ def card(s, mode=None):
             "Solo se ve la localización (si la hay)."
         if not ctl:
             text += " Arráncala en el robot."
+        # not urgent (18-dic): marking points or relocalizing needs no navigation, and an urgent card hid their forms
         return C("nav_off", "info", "Navegación no arrancada", text,
-                 _act("start_nav", "Arrancar navegación") if ctl else None, [], True)
+                 _act("start_nav", "Arrancar navegación") if ctl else None, [], False)
     if stale:
         return C("loc_stale", "bad", "Sin datos de localización", "No llega el estado de la localización: sin él no "
                  "se planifican ni se siguen rutas.", None, [_act("reloc_global", "Relocalización global")] + cancel,
@@ -262,8 +363,9 @@ def card(s, mode=None):
         return C("override", "warn", "El mando tiene el control", "La ruta queda en pausa. Después: suelta y vuelve a "
                  "pulsar %s para seguir, o «Reanudar»." % dl, None, cancel, True)
     if route_on and (reason == "deadman_released" or (st == "HELD" and mi.get("hold") == "deadman_released")):
-        return C("deadman", "warn", "Mantén pulsado %s" % dl, "La ruta está retenida: sigue sola en cuanto lo pulses "
-                 "(soltarlo para el robot al momento).", None, [_act("pause", "Pausa")] + cancel, True)
+        return C("deadman", "warn", "Mantén pulsado %s" % dl, (trig + ". " if trig else "") + "La ruta está retenida: "
+                 "sigue sola en cuanto lo pulses (soltarlo para el robot al momento).", None,
+                 [_act("pause", "Pausa")] + cancel, True)
     if st == "HELD":
         h = mi.get("hold") or reason
         return C("held", "warn", "Retenida: %s" % HOLD_ES.get(h, "motivo de seguridad"), "El limitador de velocidad "
@@ -276,7 +378,7 @@ def card(s, mode=None):
         if pb == "offroute":
             d = mi.get("cross_track_m")
             return C("offroute", "warn", "Robot fuera de la ruta", "Está%s lejos de la ruta y no hay camino de vuelta "
-                     "por los caminos recorridos: acércalo con el mando y pulsa «Reanudar»." % (
+                     "por la zona conocida: acércalo con el mando y pulsa «Reanudar»." % (
                          " a %.0f m," % d if d is not None else ""), _act("resume", "Reanudar"), cancel)
         return C("paused", "warn", "Ruta en pausa", "Pulsa «Reanudar» para seguir (continúa desde el punto de la ruta "
                  "más cercano por delante).", _act("resume", "Reanudar"), cancel)
@@ -294,6 +396,14 @@ def card(s, mode=None):
             remaining = lr["remaining_m"]
             near_goal = remaining < NEAR_GOAL_M
         na = mi.get("no_alternative")
+        if na == "narrow_place":
+            q = mi.get("narrow_place") or {}
+            return C("narrow_place", "warn", narrow_place_text(q),
+                     "%s tiene menos de %.2f m libres: la autonomía no entra. Pásalo con el mando (L1 + stick) y vuelve a "
+                     "pulsar %s: la ruta sigue desde ahí." % ("El destino" if q.get("at") == "goal" else "El paso",
+                                                              q.get("need_m") or 0.0, dl),
+                     _act("finish", "Terminar aquí") if near_goal else None, [_act("pause", "Pausa")] + cancel, True,
+                     progress=prog)
         if na == "goal_blocked" or mi.get("code") == "goal_blocked":
             return C("goal_blocked", "warn", "Algo ocupa el destino%s" % (" (a %.1f m)" % remaining
                                                                          if remaining is not None else ""),
@@ -314,7 +424,7 @@ def card(s, mode=None):
         if mi.get("no_alternative") == "long_reroute":
             L, rem = lr.get("length_m"), lr.get("remaining_m")
             return C("long_reroute", "warn", "Rodeo muy largo%s: ¿aceptar?" % (" (%.0f m)" % L if L else ""),
-                     "La ruta está bloqueada y la única alternativa por los caminos recorridos es un rodeo de %s "
+                     "La ruta está bloqueada y la única alternativa por la zona conocida es un rodeo de %s "
                      "(quedaban %s%s). El robot espera parado: acepta el rodeo, pasa el obstáculo con el mando (L1 + "
                      "stick) y vuelve a pulsar %s, o cancela la ruta. Si se despeja, sigue sola por la ruta original."
                      % ("%.0f m" % L if L else "muchos metros", "%.0f m" % rem if rem is not None else "menos",
@@ -326,7 +436,7 @@ def card(s, mode=None):
             return C("no_alt", "bad", "Sin alternativa: el único camino al destino está bloqueado" if dest else
                      "Sin alternativa: toma el mando o cancela",
                      ("El único camino conocido hasta el destino pasa por el tramo bloqueado. " if dest else
-                      "No hay otro camino recorrido. ") + "Pasa el obstáculo con el mando (L1 + stick) y vuelve a "
+                      "No se conoce otro camino. ") + "Pasa el obstáculo con el mando (L1 + stick) y vuelve a "
                      "pulsar %s para seguir, elige otro destino, o cancela la ruta. Si se despeja, sigue sola." % dl,
                      None, [_act("pause", "Pausa"), INCIDENT] + cancel, progress=prog)
         rin = mi.get("reroute_in_s")
@@ -340,14 +450,14 @@ def card(s, mode=None):
                      None, [_act("pause", "Pausa"), INCIDENT] + cancel, progress=prog)
         if mi.get("stuck"):
             return C("stuck", "warn", "Sin avance: busco otra ruta%s" % later, "El robot no avanza (¿paso demasiado "
-                     "estrecho?): se busca otra ruta por los caminos recorridos.", None, [_act("pause", "Pausa"),
+                     "estrecho?): se busca otra ruta por la zona conocida.", None, [_act("pause", "Pausa"),
                                                                                           INCIDENT] + cancel,
                      progress=prog)
         b = mi.get("blockage_m")
         return C("blocked", "warn", "Bloqueado%s: busco otra ruta%s" % (" a %.0f m" % b if b is not None else "",
                                                                           later),
-                 "Espera a que se despeje o a un rodeo; si sigue bloqueado, se busca otra ruta por los caminos "
-                 "recorridos (sin este tramo).", None, [_act("pause", "Pausa")] + cancel, progress=prog)
+                 "Espera a que se despeje o a un rodeo; si sigue bloqueado, se busca otra ruta por la "
+                 "zona conocida (sin pasar por aquí).", None, [_act("pause", "Pausa")] + cancel, progress=prog)
     if st in ("WAIT_LOCALIZATION", "STOPPED_LOCALIZATION"):
         t = "Esperando localización para empezar" if st == "WAIT_LOCALIZATION" else "Parado: esperando localización"
         return C("wait_loc", "info", t, "Sigue sola cuando la localización esté OK unos segundos.", None,
@@ -355,6 +465,14 @@ def card(s, mode=None):
     if st == "ALIGNING":
         return C("aligning", "ok", "Orientándose al rumbo final", "Gira en el sitio hacia el rumbo que marcaste.",
                  _act("pause", "Pausa"), cancel, progress=prog)
+    if st in ("PARKING", "LEAVING"):
+        pk = mi.get("parking") or {}
+        where = " en «%s»" % pk["spot"] if pk.get("spot") else ""
+        if st == "PARKING":
+            return C("parking", "ok", "Aparcando%s" % where, "Gira delante del hueco y entra marcha atrás, despacio. "
+                     "Si algo se mete en medio se para; con el mando lo acabas tú.", _act("pause", "Pausa"), cancel)
+        return C("leaving", "ok", "Saliendo del aparcamiento%s" % where.replace(" en ", " de "),
+                 "Sale recto hacia delante, despacio, y luego sigue la ruta.", _act("pause", "Pausa"), cancel)
     dr = mi.get("door") or {}
     wline = door_width_line(dr, rw) if dr else None
     if st == "DOOR_WAIT":
@@ -386,40 +504,24 @@ def card(s, mode=None):
     if st in ACTIVE:
         lines = []
         if hk.get("battery") == "bad":
-            lines.append(("bad", "Batería crítica (%.1f V%s): vuelve al laboratorio." % (
-                hk.get("v") or 0.0, ", %.0f %%" % (hk["charge"] * 100) if hk.get("charge") is not None else "")))
+            lines.append(("bad", "Batería crítica (%.1f V): vuelve al laboratorio." % (hk.get("v") or 0.0)))
         if gate.get("armed") is False:
             lines.append(("warn", "EN SECO (desarmado): los comandos no llegan al robot, no se mueve."))
-        if lst == "DEGRADED":
-            lines.append(("warn", "Localización degradada: velocidad limitada."))
-        if mi.get("unexpected_obstacle_m") is not None:
-            lines.append(("info", "Obstáculo imprevisto (¿persona?) a %.1f m: máx. %.2f m/s." % (
-                mi["unexpected_obstacle_m"], mi.get("speed_limit") or 0.0)))
         fc = mi.get("front_clearance_m")
         still = s.get("still_s")
         stopped = gate.get("armed") is True and st in ("FOLLOWING", "DETOUR") and still is not None and \
             still >= STILL_S
-        if fc is not None and fc < 2.0 and not stopped:
-            lines.append(("info", "Obstáculo delante a %.1f m: frenando." % fc))
         if dr.get("phase") == "approach":
             lines.append(("info", "Puerta %s a %.0f m: se acerca despacio y se parará delante." % (
                 door_name(dr), max(dr.get("dist_m") or 0.0, 0.0))))
             if wline:
                 lines.append((wline["level"], wline["text"]))
-        v = (s.get("speed") or {}).get("v")
-        left = max(total - done, 0.0)
-        lim = max(mi.get("speed_limit") or 0.0, 0.3)          # starting / braking: not the momentary limit
-        text = "quedan %s" % _mmss(left / (lim * 0.85)) if total else ""
-        if v is not None:
-            text += (" · " if text else "") + ("marcha atrás " if v <= -0.03 else "") + \
-                "%.2f m/s" % (abs(v) if abs(v) >= 0.03 else 0.0)
-        level, sec = "ok", lab + cancel
+        text, level, sec = "", "ok", lab + cancel             # speed, limit and what is left: the strip over the card
         if stopped:
             level = "warn"
             why = ("obstáculo delante a %.1f m" % fc) if fc is not None and fc < 1.5 else \
                 "el controlador no avanza (¿paso estrecho?)"
-            text = "Parado %.0f s: %s. Espera, o pásalo con el mando (L1 + stick)." % (still, why) + \
-                (" " + text if text else "")
+            text = "Parado %.0f s: %s. Espera, o pásalo con el mando (L1 + stick)." % (still, why)
         if mi.get("narrow"):
             lines.insert(0, ("info", "Paso estrecho: por el centro del hueco, despacio%s, sin rodeos fuera del paso; "
                                      "si algo lo bloquea, espera." % gap_text(mi.get("narrow_gap_m"))))
@@ -431,7 +533,7 @@ def card(s, mode=None):
             "Rodeando un obstáculo" if st == "DETOUR" else "En marcha"
         return C("following", level, title, text, _act("pause", "Pausa"), sec,
                  lines=[{"level": a, "text": b} for a, b in lines], progress=prog)
-    idle_text = "Toca el mapa donde quieras ir (mejor sobre un camino verde) o busca un edificio."
+    idle_text = "Toca el mapa donde quieras ir (mejor sobre la zona verde) o busca un edificio."
     if hw_idle is not None:
         return hw_idle
     if st == "SUCCEEDED":
@@ -439,18 +541,28 @@ def card(s, mode=None):
             return C("done", "ok", "Ruta completada (cerca del destino)", idle_text, lines=[{
                 "level": "info", "text": "Se paró a menos de 1.5 m del final (algo delante o un paso justo) y se da por "
                 "llegada."}])
+        if mi.get("code") == "parked":
+            return C("done", "ok", "Ruta completada y aparcado", idle_text)
+        if mi.get("code") == "goal_reached_no_park":
+            return C("done", "warn", "Ruta completada sin aparcar", idle_text, lines=[{
+                "level": "warn", "text": "No aparcó: %s. Acaba de aparcar con el mando (L1 + stick)." % park_note_es(
+                    mi.get("park_note"))}])
         return C("done", "ok", "Ruta completada", idle_text, lines=[{"level": "warn", "text": "Rumbo final no aplicado: "
                  "no hay sitio para girar en el sitio."}] if mi.get("code") == "goal_reached_no_turn" else [])
     if st in ("FAILED", "REFUSED"):
+        if mi.get("code") == "leave_failed":
+            return C("failed", "bad", "No pudo salir del aparcamiento: %s" % park_note_es(mi.get("park_note")),
+                     "El robot está parado. Sácalo con el mando (L1 + stick) y vuelve a enviar la ruta.",
+                     secondary=[INCIDENT])
         return C("failed", "bad", "%s: %s" % (MISSION_ES[st], fail_reason(mi)), "El robot está parado. " + NEXT_ES,
                  secondary=[INCIDENT] if st == "FAILED" else [])
     if st == "CANCELED":
         return C("canceled", "info", "Ruta cancelada", idle_text)
     lines = [{"level": "warn", "text": "Localización degradada: se navega más despacio."}] if lst == "DEGRADED" else []
     if hk.get("battery") in ("warn", "bad"):
-        lines.append({"level": hk["battery"], "text": "Batería %s (%.1f V%s)." % (
+        lines.append({"level": hk["battery"], "text": "Batería %s (%.1f V)." % (
             "crítica: carga el robot antes de salir" if hk["battery"] == "bad" else "baja: rutas cortas",
-            hk.get("v") or 0.0, ", %.0f %%" % (hk["charge"] * 100) if hk.get("charge") is not None else "")})
+            hk.get("v") or 0.0)})
     return C("idle", "ok", "Listo", idle_text, lines=lines, secondary=lab)
 
 
@@ -468,8 +580,8 @@ def explain(now, s):
         add("info", "nav_off", "Navegación no arrancada: solo se muestra la localización")
     if (gate.get("stop") or {}).get("latched"):
         src = STOP_SRC_ES.get(gate["stop"].get("source") or "")
-        add("bad", "stop", "STOP activo%s: parado hasta «Reanudar» (GUI o botón de reanudar del mando); %s no lo "
-            "libera" % (" (%s)" % src if src else "", s.get("deadman_label", "el dead-man")))
+        add("bad", "stop", "STOP activo%s: parado hasta «Reanudar» (GUI o botón de reanudar del mando); %s" % (
+            " (%s)" % src if src else "", no_release(s).replace("Ni", "ni", 1)))
     if reason == "e_stop":
         add("bad", "e_stop", "Bloqueo e_stop del twist_mux activo")
     if reason == "obstacle_layer_stale":
@@ -488,9 +600,13 @@ def explain(now, s):
     elif lst == "LOST":
         add("bad", "loc_lost", "Localización perdida: parado hasta recuperarla")
     elif lst == "OUT_OF_MAP":
-        add("bad", "loc_out", "Fuera del mapa: rutas no disponibles")
+        add("bad", "loc_out", "Fuera del mapa y sin posición segura: parado")
     elif lst == "DEGRADED":
         add("warn", "loc_degraded", "Localización degradada: velocidad limitada")
+    if loc.get("in_map") is False and lst in ("OK", "DEGRADED"):
+        add("info", "exploring", "Explorando fuera del mapa%s: posición por %s" % (
+            " (a %.0f m)" % loc["map_distance"] if loc.get("map_distance") is not None else "",
+            "RTK" if "RTK" in str(loc.get("reason")) else "odometría"))
     dl = s.get("deadman_label", "el dead-man")
     if joy.get("in_use") or reason == "joystick" or st == "OVERRIDE":
         add("warn", "joystick", "Mando en uso (L1 + stick): el mando manda y la ruta queda en pausa")
@@ -505,19 +621,21 @@ def explain(now, s):
             add("warn", "paused_joy", "Ruta en pausa tras usar el mando: suelta y vuelve a pulsar %s para continuar "
                 "(o «Reanudar»)" % dl)
         elif pb == "offroute":
-            add("warn", "offroute", "Robot lejos de la ruta sin camino recorrido de vuelta: acércalo con el mando y "
+            add("warn", "offroute", "Robot lejos de la ruta sin camino conocido de vuelta: acércalo con el mando y "
                 "reanuda")
         elif pb != "stop":                                  # the STOP line says it
             add("warn", "paused", "Ruta en pausa (GUI): pulsa «Reanudar»")
     if st == "BLOCKED":
         if mi.get("block_narrow") and not mi.get("no_alternative") and not mi.get("stuck"):
             add("warn", "narrow_blocked", "Paso estrecho bloqueado: espera a que se despeje (no rodea fuera del paso)")
+        elif mi.get("no_alternative") == "narrow_place":
+            add("warn", "narrow_place", narrow_place_text(mi.get("narrow_place") or {}))
         elif mi.get("no_alternative") == "long_reroute":
             L = (mi.get("long_reroute") or {}).get("length_m")
             add("warn", "long_reroute", "Bloqueada; la alternativa es un rodeo muy largo%s: acéptalo, pasa con el mando "
                 "o cancela" % (" (%.0f m)" % L if L else ""))
         elif mi.get("no_alternative"):
-            add("bad", "no_alt", "Bloqueada y sin otra ruta por los caminos recorridos: pasa con el mando o cancela")
+            add("bad", "no_alt", "Bloqueada y sin otra ruta por la zona conocida: pasa con el mando o cancela")
         elif mi.get("stuck"):
             add("warn", "stuck", "Sin avance desde hace un rato: se busca alternativa")
         else:
@@ -528,6 +646,10 @@ def explain(now, s):
         add("info", "detour", "Rodeando un obstáculo dentro del corredor")
     if st == "ALIGNING":
         add("info", "aligning", "Girando en el sitio hacia el rumbo final")
+    if st == "PARKING":
+        add("info", "parking", "Aparcando: gira y entra marcha atrás despacio")
+    if st == "LEAVING":
+        add("info", "leaving", "Saliendo del aparcamiento hacia delante")
     dr = mi.get("door") or {}
     if st == "DOOR_WAIT":
         add("warn" if dr.get("timeout") or dr.get("needs_confirm") else "info", "door_wait",
@@ -557,7 +679,7 @@ def explain(now, s):
     if st in ACTIVE and gate.get("armed") is False:
         add("info", "dryrun", "En seco (desarmado): los comandos no llegan al robot")
     v = (s.get("speed") or {}).get("v")
-    if st in ACTIVE and not out and v is not None and abs(v) < 0.03 and reason == "ok":
+    if st in ACTIVE and not out and v is not None and abs(v) < 0.03 and reason in ("ok", "slow_trigger"):
         add("info", "starting", "Arrancando (el controlador aún no mueve el robot)")
     if not out:
         if st in ACTIVE:
@@ -571,14 +693,15 @@ def explain(now, s):
 class NavModel(object):
     """Latest inputs + payload builders. Every on_* is thread-safe (the ROS callbacks run in their own threads)."""
 
-    def __init__(self, enu=None, map_version=None, clock=time.monotonic, deadman_label="L2"):
+    def __init__(self, enu=None, map_version=None, clock=time.monotonic, deadman_label="L2", fast_label="R2"):
         self.enu, self.map_version = enu, map_version
         self.clock = clock
         self.lock = threading.RLock()
         self.loc = {}                 # status, reason, sigma_xy, sigma_yaw_deg, lock, segment, fastlio, t
         self.pose = None              # (x, y, yaw, t, source) map frame
         self.cov = None               # (sigma_xy, sigma_yaw_deg, t) from /localization/pose
-        self.gnss = None              # (lat, lon, sigma, t)
+        self.gnss = None              # (lat, lon, sigma, t), valid fixes only
+        self.gnss_fix = None          # (NavSatStatus, sigma, t) of the last message, with or without a fix
         self.mission = None           # route manager status dict + "t"
         self.gate = None              # gate state dict + "t"
         self.joy_t = None
@@ -593,12 +716,13 @@ class NavModel(object):
         self.health = {}
         self.mode = {}
         self.occ = None               # {"png": bytes, "bounds": [[s, w], [n, e]], ...}
-        self.deadman_label = deadman_label
+        self.deadman_label, self.fast_label = deadman_label, fast_label
         self.nav_expected = True
         self.robot_width_m = ROBOT_WIDTH_M
         self.still_since = None       # clock() since the robot stopped moving (|v| < 0.05 m/s), None while moving
         self.loc_lock_event = None    # last lock_tentative / lock_confirmed {kind, score, t}
         self.loc_prior = None         # last operator prior {text, t}
+        self.used_wh = 0.0            # energy taken from the battery since the GUI started (its % says nothing: husky.py)
 
     # ------------------------------------------------------------------ inputs
     def latlon(self, x, y):
@@ -635,6 +759,10 @@ class NavModel(object):
     def on_gnss(self, lat, lon, sigma):
         with self.lock:
             self.gnss = (lat, lon, sigma, self.clock())
+
+    def on_gnss_fix(self, status, sigma):
+        with self.lock:
+            self.gnss_fix = (status, sigma, self.clock())
 
     def on_mission(self, st):
         with self.lock:
@@ -706,9 +834,12 @@ class NavModel(object):
         """raw: husky.parse() of /status (or the demo's dict)."""
         from nav_gui import husky as HK
         with self.lock:
-            prev = self.husky or {}
+            prev, now = self.husky or {}, self.clock()
             sm = HK.summary(raw)
-            self.husky = dict(sm, t=self.clock(), raw={k: (round(v, 2) if isinstance(v, float) else v)
+            if prev and now - prev["t"] <= HUSKY_TIMEOUT_S:
+                self.used_wh += (sm["v"] or 0.0) * sum(sm["currents"]) * (now - prev["t"]) / 3600.0
+            sm["used_wh"] = round(self.used_wh)
+            self.husky = dict(sm, t=now, raw={k: (round(v, 2) if isinstance(v, float) else v)
                                                         for k, v in raw.items()})
             for k, on, off in (("e_stop", "Seta de emergencia PULSADA: motores sin corriente", "Seta de emergencia "
                                 "soltada"), ("lockout", "Controlador del Husky bloqueado (lockout)", "Lockout del "
@@ -744,6 +875,29 @@ class NavModel(object):
             return self.events.add("gui", text, level)
 
     # ------------------------------------------------------------------ payloads
+    def deadman_names(self):
+        """The trigger to hold, as the operator knows it: «L2», or «L2 o R2» when the gate has two speeds."""
+        two = ((self.gate or {}).get("deadman") or {}).get("two_speeds")
+        return "%s o %s" % (self.deadman_label, self.fast_label) if two else self.deadman_label
+
+    def gnss_quality(self, now):
+        """{q: rtk (fixed) | float | gps | none, sigma_m} of the last GNSS message, or None without messages."""
+        if self.gnss_fix is None or now - self.gnss_fix[2] > GNSS_TIMEOUT_S:
+            return None
+        st, sigma, _ = self.gnss_fix
+        if st < 0:
+            return {"q": "none", "sigma_m": None}
+        q = "gps" if st < 2 else "rtk" if sigma < RTK_FIXED_SIGMA_M else "float"
+        return {"q": q, "sigma_m": _r(sigma, 2 if sigma < 1.0 else 0)}
+
+    def session_state(self, now):
+        """The map session being recorded: {on, km, disabled (full disk)}, or None when its recorder is not running."""
+        lg = self.logger
+        if not lg or now - lg["t"] > 5.0:
+            return None
+        return {"on": bool(lg.get("recording")), "disabled": bool(lg.get("disabled")),
+                "km": _r((lg.get("run_path_m") or lg.get("path_m") or 0.0) / 1000.0, 2)}
+
     def fastlio_rate(self, now=None):
         now = self.clock() if now is None else now
         ts = [t for t in self.fastlio if now - t <= 5.0]
@@ -763,8 +917,10 @@ class NavModel(object):
             if self.husky and now - self.husky["t"] <= HUSKY_TIMEOUT_S else {}
         still = round(now - self.still_since, 1) if speed and self.still_since is not None else None
         return {"loc": loc, "mission": mi, "gate": gate, "joy": joy, "speed": speed, "husky": hk,
-                "nav_running": bool(mi) or bool(gate), "deadman_label": self.deadman_label, "still_s": still,
-                "robot_width_m": self.robot_width_m}
+                "nav_running": bool(mi) or bool(gate), "deadman_label": self.deadman_names(), "still_s": still,
+                "slow_label": self.deadman_label, "fast_label": self.fast_label, "robot_width_m": self.robot_width_m,
+                "triggers": triggers_text(gate, self.deadman_label, self.fast_label),
+                "gnss": self.gnss_quality(now), "rec": self.session_state(now)}
 
     def live(self, now=None):
         with self.lock:
@@ -788,14 +944,15 @@ class NavModel(object):
                                         "paused_by", "hold", "travelled_m", "reroutes", "map_version", "code",
                                         "error", "stuck", "reroute_in_s", "no_alternative", "final_yaw_deg",
                                         "narrow", "narrow_gap_m", "block_narrow", "door", "shaped",
-                                        "long_reroute", "detour_latlon", "warnings")} \
+                                        "long_reroute", "detour_latlon", "narrow_place", "warnings", "parking",
+                                        "park_note")} \
                 if mi else {}
             if mi.get("blockage"):
                 m["blockage_m"] = _r(mi["blockage"].get("dist_m"), 1)
             if mi:
                 s["mission"] = dict(mi, blockage_m=m.get("blockage_m"))
             g = {k: gate.get(k) for k in ("reason", "limit", "armed", "stop", "deadman", "cmd_in", "out",
-                                          "cmd_out", "max_speed")} if gate else {}
+                                          "cmd_out", "max_speed", "slow_speed")} if gate else {}
             if g.get("out"):
                 g["out"] = [_r(v) for v in g["out"]]
             loc = {k: s["loc"].get(k) for k in ("status", "reason", "sigma_xy", "sigma_yaw_deg", "lock", "segment",
@@ -807,7 +964,7 @@ class NavModel(object):
                     loc[k] = dict({a: b for a, b in e.items() if a != "t"}, age_s=round(now - e["t"]))
             return {"pose": pose, "loc": loc, "mission": m, "gate": g, "speed": s["speed"], "joy": s["joy"],
                     "husky": s["husky"] or None, "why": explain(now, s), "card": card(s, self.mode),
-                    "nav": s["nav_running"], "still_s": s["still_s"]}
+                    "nav": s["nav_running"], "still_s": s["still_s"], "vitals": vitals(s), "triggers": s["triggers"]}
 
     def route_payload(self):
         with self.lock:

@@ -6,9 +6,11 @@ Back-end interface (ros_backend.RosBackend, dummy_backend.DummyBackend):
   model (model.NavModel), map_root, map_version, web_meta (products/web/meta.json or None), config (dict for the page)
   tick(now)                         called by the emitter at 4 Hz (poll TF, mode state...)
   occ_payload()                     latest local occupancy payload (livemap.occupancy_payload) or None
+  set_lidar(on), lidar_payload()    optional: the 芦LiDAR禄 layer (livemap.lidar_payload), wanted / built only while
+                                    some page shows it
   health_extra()                    CPU per node, disks... (dict merged into the health payload)
   mode_status(), mode_start(mode), mode_stop()
-  router, enu                       the version's path graph (nav_bringup.route_core.GraphRouter, None until loaded)
+  router, enu                       the version's planner (nav_bringup.grid_router.load_router, None until loaded)
                                     and EnuFrame: destinations are snapped with it (goals.py) before planning
   plan(req), go(req)                req: {waypoints: [[lat, lon], ...] | route_geojson | edge_ids + map_version,
                                     allow_inferred}; -> {success, message, route (GeoJSON), length_m, ...}
@@ -18,7 +20,7 @@ the back end's own message as "detail". Every /api command is also appended to t
 
 Socket.IO events: full (on connect), live, route, trail, event, occ, health, control, mode, hb (every second: the
 page's stale-data watchdog), lastgo (the last route sent, for 芦Reintentar禄 in every browser), sync {what: pois |
-routes | refs} (another browser changed them: reload).
+routes | refs} (another browser changed them: reload), lidar (2 Hz, only to the pages that sent lidar {on: true}).
 
 Control ownership (control.py): the commands in CONTROLLED are accepted only from the browser that has the control
 (token in the X-Nav-Client header; the first command takes a free lease); the others get code "not_owner" until they
@@ -32,8 +34,9 @@ import time
 from urllib.parse import unquote
 
 from flask import Flask, Response, abort, g, jsonify, render_template, request, send_from_directory
-from flask_socketio import SocketIO
+from flask_socketio import SocketIO, join_room, leave_room
 
+from nav_bringup.grid_router import load_perimeter
 from nav_gui import basemap
 from nav_gui.apilog import ApiLog, summarize_body, summarize_response
 from nav_gui.control import ControlLease
@@ -89,9 +92,12 @@ class Emitter(object):
     """Background loop: emits live / route / trail / event / occ / health / mode to the connected browsers, only when
     they changed (live: at most live_hz, keepalive every keepalive_s)."""
 
-    def __init__(self, socketio, backend, live_hz=2.0, occ_hz=1.0, health_s=5.0, keepalive_s=5.0, hb_s=1.0):
+    def __init__(self, socketio, backend, live_hz=2.0, occ_hz=1.0, health_s=5.0, keepalive_s=5.0, hb_s=1.0, lidar_hz=2.0):
         self.sio, self.be = socketio, backend
         self.live_dt, self.occ_dt, self.health_dt, self.keepalive = 1.0 / live_hz, 1.0 / occ_hz, health_s, keepalive_s
+        self.lidar_dt = 1.0 / lidar_hz
+        self.lidar_sids = set()         # pages that show the 芦LiDAR禄 layer (Socket.IO room "lidar")
+        self.lidar_stamp = None
         self.clients = 0
         self.lock = threading.Lock()
         self.traffic = Traffic()
@@ -150,6 +156,10 @@ class Emitter(object):
             live = m.live()
             if self.changed("live", live, now, self.keepalive):
                 self.emit("live", live)
+        if hasattr(self.be, "near_payload"):
+            near = self.be.near_payload()
+            if self.changed("near", near, now):
+                self.emit("near", near)
         r = m.route_payload()
         if r["id"] != self.route_id:
             self.route_id = r["id"]
@@ -166,6 +176,12 @@ class Emitter(object):
             if occ is not None and occ.get("stamp") != self.occ_stamp:
                 self.occ_stamp = occ.get("stamp")
                 self.emit("occ", occ)
+        if self.lidar_sids and hasattr(self.be, "lidar_payload") and self.due("lidar", self.lidar_dt, now):
+            ld = self.be.lidar_payload()
+            if ld is not None and ld.get("stamp") != self.lidar_stamp:
+                self.lidar_stamp = ld.get("stamp")
+                self.sio.emit("lidar", clean(ld), to="lidar")
+                self.traffic.add("lidar", payload_size(ld) * len(self.lidar_sids))
         if self.due("health", self.health_dt, now):
             self.emit("health", self.health())
         if self.control is not None and self.due("control", 2.0, now):
@@ -186,7 +202,7 @@ class Emitter(object):
 CONTROLLED = ("/api/go", "/api/pause", "/api/resume", "/api/release", "/api/cancel", "/api/arm", "/api/arm_and",
               "/api/mode", "/api/relocalize", "/api/pois", "/api/routes", "/api/refroutes", "/api/sim/teleport",
               "/api/door_confirm", "/api/accept_reroute", "/api/finish")
-ROUTE_DRIVEN = ("FOLLOWING", "DETOUR", "ALIGNING", "DOOR_CROSSING")
+ROUTE_DRIVEN = ("FOLLOWING", "DETOUR", "ALIGNING", "DOOR_CROSSING", "PARKING", "LEAVING")
 
 
 def controlled(path, method):
@@ -294,8 +310,14 @@ def create_app(backend, routes_dir, title="Navegaci贸n", subtitle="Husky A200 鈥
     last_go = {}                       # the last route sent: 芦Reintentar禄 in every browser (event lastgo)
     m = backend.model
     m.robot_width_m = pois.robot_width_m
-    asset_v = str(int(max(os.path.getmtime(os.path.join(r, f)) for r, _, fs in os.walk(app.static_folder)
-                          for f in fs if f.endswith((".js", ".css"))))) if os.path.isdir(app.static_folder) else "0"
+
+    def asset_v():
+        """Newest script / style of the page, read at every page load: a browser never keeps a cached old one (they are
+        cached for an hour) after the files changed under a running GUI."""
+        if not os.path.isdir(app.static_folder):
+            return "0"
+        return str(int(max(os.path.getmtime(os.path.join(r, f)) for r, _, fs in os.walk(app.static_folder)
+                           for f in fs if f.endswith((".js", ".css")))))
 
     def ok(res, code=200):
         return jsonify(res), code
@@ -305,7 +327,8 @@ def create_app(backend, routes_dir, title="Navegaci贸n", subtitle="Husky A200 鈥
         if r is None:
             return None
         if dest_cache.get("router") is not r:
-            dest_cache.update(router=r, d=Destinations(r, backend.enu, snap_max_m))
+            dest_cache.update(router=r, d=Destinations(r, backend.enu, snap_max_m, load_perimeter(
+                os.path.join(backend.map_root, backend.map_version), backend.enu)))
         return dest_cache["d"]
 
     def robot_xy():
@@ -328,7 +351,7 @@ def create_app(backend, routes_dir, title="Navegaci贸n", subtitle="Husky A200 鈥
                    sim_teleport=bool(backend.config.get("sim")) and hasattr(backend, "sim_teleport"),
                    pnoa=basemap.cache_info(backend.map_root) or basemap.online_info(), hb_s=em.hb_s,
                    cover=(backend.web_meta or {}).get("cover"))
-        return render_template("index.html", title=title, subtitle=subtitle, config=json.dumps(cfg), v=asset_v)
+        return render_template("index.html", title=title, subtitle=subtitle, config=json.dumps(cfg), v=asset_v())
 
     @app.route("/basemap/pnoa/<int:z>/<int:x>/<int:y>.jpg")
     def pnoa_tile(z, x, y):
@@ -478,7 +501,7 @@ def create_app(backend, routes_dir, title="Navegaci贸n", subtitle="Husky A200 鈥
             return None, {"success": False, "code": "no_graph", "message": "Los caminos del mapa a煤n no est谩n cargados: "
                           "espera unos segundos"}
         prep = d.prepare(b, robot_xy())
-        base = {"points": prep["points"], "robot": prep["robot"], "notes": prep["notes"]}
+        base = {k: prep[k] for k in ("points", "robot", "notes", "line_off", "offer")}
         if not prep["ok"]:
             return None, dict(base, success=False, code=prep["code"], point=prep["point"], message=prep["message"])
         return prep, base
@@ -561,7 +584,7 @@ def create_app(backend, routes_dir, title="Navegaci贸n", subtitle="Husky A200 鈥
         b = body()
         then = b.get("then") or "none"
         ui = (b.get("request") or {}).pop("ui", None) if isinstance(b.get("request"), dict) else None
-        dl = backend.config.get("deadman_label", "el dead-man")
+        dl = m.deadman_names()
         if gate_latched():
             return command("arm", lambda: {"success": False, "message": "STOP latched"}, "Armar", armed=True)
         prep = None
@@ -622,7 +645,7 @@ def create_app(backend, routes_dir, title="Navegaci贸n", subtitle="Husky A200 鈥
     def api_arm():
         a = bool(body().get("armed"))
         return command("arm", backend.arm, "Armar" if a else "Desarmar", a, armed=a,
-                       deadman=backend.config.get("deadman_label", "el dead-man"))
+                       deadman=m.deadman_names())
 
     @app.route("/api/mode", methods=["GET", "POST"])
     def api_mode():
@@ -836,11 +859,30 @@ def create_app(backend, routes_dir, title="Navegaci贸n", subtitle="Husky A200 鈥
             sio.emit("occ", occ, to=request.sid)
         emit_control(False, request.sid)
 
+    def lidar_want(sid, on):
+        with em.lock:
+            had = bool(em.lidar_sids)
+            if on:
+                em.lidar_sids.add(sid)
+            else:
+                em.lidar_sids.discard(sid)
+            now_any = bool(em.lidar_sids)
+        if had != now_any and hasattr(backend, "set_lidar"):
+            backend.set_lidar(now_any)
+            em.lidar_stamp = None
+
+    @sio.on("lidar")
+    def on_lidar(d=None):
+        on = bool(d.get("on")) if isinstance(d, dict) else bool(d)
+        (join_room if on else leave_room)("lidar")
+        lidar_want(request.sid, on)
+
     @sio.on("disconnect")
     def on_disconnect(*a):
         with em.lock:
             em.clients = max(0, em.clients - 1)
         lease.disconnect(request.sid, time.monotonic())
+        lidar_want(request.sid, False)
 
     em.control = (lease, emit_control)
     app.extensions["nav_gui_emitter"] = em

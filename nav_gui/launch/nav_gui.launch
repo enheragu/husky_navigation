@@ -23,6 +23,7 @@
        (allow_arm: arming from the GUI, still only with the dead-man; never armed:=true)"/>
   <arg name="osm_online" default="true" doc="offer the online OSM tile layer (off by default in the page; needs internet)"/>
   <arg name="deadman_label" default="L2" doc="the autonomy dead-man as the operator knows it"/>
+  <arg name="deadman_fast_label" default="R2" doc="the second, faster dead-man, when the velocity gate has one"/>
   <arg name="sim" default="false"/>
 
   <node pkg="nav_gui" type="nav_gui_node" name="nav_gui" output="screen" respawn="true" respawn_delay="5">
@@ -39,6 +40,7 @@
     <rosparam param="mode_args" subst_value="true">{nav: "$(arg nav_args)"}</rosparam>
     <param name="osm_online" value="$(arg osm_online)"/>
     <param name="deadman_label" value="$(arg deadman_label)"/>
+    <param name="deadman_fast_label" value="$(arg deadman_fast_label)"/>
     <param name="sim" value="$(arg sim)"/>
     <rosparam param="disks">{datos: /media/administrator/data, sistema: /}</rosparam>
     <env name="OMP_NUM_THREADS" value="1"/>
