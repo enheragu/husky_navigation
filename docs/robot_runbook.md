@@ -20,14 +20,15 @@ B=/media/administrator/data/bench; mkdir -p $B          # results of the bench /
   husky_base, sensors, localization) stay on. Ctrl-C stops all of it; driving with the controller always keeps working (twist_mux,
   priority 10).
 - The controller (DS4 through ds4drv, `xpad_wireless` layout measured in the 2026-11-30 bags: 15 buttons, 6 axes):
-  **L1** (button 4) = teleop enable, R1 (5) = turbo, left stick = drive. **Autonomy dead-man = L2** (axis 2: +1
-  released, -1 pressed; robot.launch `deadman_axis:=2`): the whole safety control is on the left hand (L2 held = the
-  autonomy advances; L1 + stick = take over) and the right hand stays free for the phone with the GUI. Check it before
-  anything else with `rostopic echo /joy_teleop/joy`: L2 takes `axes[2]` from 1.0 to -1.0; if not, pass the right index
-  (`deadman_axis:=N` or `deadman_button:=N`). Full table and measurements:
+  **L1** (button 4) = teleop enable, R1 (5) = turbo, left stick = drive. **Autonomy dead-men: L2 = slow** (axis 2,
+  `deadman_axis:=2`, up to `slow_speed` 0.3 m/s) and **R2 = fast** (axis 5, `deadman_fast_axis:=5`, up to `max_speed`
+  0.7 m/s); both held = slow, none = stop. Near people, obstacles, narrow places and doors both go at the same reduced
+  speed. With L2 the whole safety control is on the left hand (L1 + stick = take over) and the right hand stays free for
+  the phone with the GUI. Check them before anything else with `rostopic echo /joy_teleop/joy`: L2 takes `axes[2]` and R2
+  `axes[5]` from 1.0 to -1.0; if not, pass the right indices. Full table and measurements:
   [nav_gui.md, joystick mapping](nav_gui.md#joystick-mapping-measured-to-verify-on-the-robot).
 - Semantics (GUI and controller): releasing L2 = the robot stops and the route is **held**; pressing L2 again = it
-  continues. L1 + stick = the controller commands and the route is **paused**: it continues on **releasing and pressing
+  continues (the same with R2). L1 + stick = the controller commands and the route is **paused**: it continues on **releasing and pressing
   L2 again** (or «Reanudar» in the GUI); keeping L2 pressed while releasing L1 does NOT restart it. **STOP** (red button
   of the GUI) = latched stop: only «Reanudar» releases it, L2 does not. A controller that stops publishing (switched
   off, flat battery, out of range) = stop ~0.5 s after its last message (when a lost controller stops publishing is
@@ -153,8 +154,8 @@ rosrun tf tf_echo map base_link
 ```
 Expected: first lock in 1-2 s (Scan Context, also indoors) or ~2 s with a GNSS fix; `OK` once confirmed (~8-10 s and
 5 m of motion); σxy (in the status `values`) ~5 cm. Tests: drive through the known map;
-`rosservice call /localization/relocalize` (LOST -> new lock in ~1-2 s); leave the map by more than 15 m (OUT_OF_MAP)
-and come back (OK on re-entry). Record: the SLAM bag with `/localization/*` (or the small bag of 1.2). Note the places with long LOST or
+`rosservice call /localization/relocalize` (LOST -> new lock in ~1-2 s); leave the map by more than 15 m
+(with RTK fixed it stays OK, reason `outside the map: RTK`; without it, DEGRADED and then OUT_OF_MAP) and come back (OK). Record: the SLAM bag with `/localization/*` (or the small bag of 1.2). Note the places with long LOST or
 DEGRADED (time, place). `check_robot.sh --mode localize` during the test: `map -> odom only from /lidar_localization`.
 
 ### 1.4 CPU with the multispectral capture running
@@ -204,7 +205,7 @@ rostopic echo /nav/cmd_gate/state             # limit and reason (deadman_releas
 ```
 
 **Step 0b (lab, WHEELS IN THE AIR, emergency stop within reach): dead-man and controller, before any armed test.**
-`roslaunch husky_nav_robot robot.launch mode:=nav armed:=true max_speed:=0.2` (dead-man L2 by default) and the GUI
+`roslaunch husky_nav_robot robot.launch mode:=nav armed:=true slow_speed:=0.2` (dead-men L2 and R2 by default) and the GUI
 open in the view «Avanzado» (section «Detalles»: chips «dead-man …», «mando …», «limitador …» and the list of reasons
 why it stops). A short route sent from the GUI (the robot "drives" with the wheels in the air; the localization must
 be OK with the robot still in the map). For each case, measure the time until the wheels stop (stopwatch, or
@@ -214,6 +215,7 @@ be OK with the robot still in the map). For each case, measure the time until th
 |---|---|
 | L2 not pressed | wheels still; GUI chip «dead-man suelto», card «Mantén pulsado L2» |
 | press L2 | they turn; release L2 -> they stop within ~0.1 s; the route is HELD; press again -> they continue |
+| press R2 alone; then L2 too; then release R2 | faster than with L2; slow with both; still slow, without stopping in between |
 | switch the controller off (PS button held 10 s) with L2 pressed | they stop within ~0.5 s; GUI chip «mando sin datos» |
 | walk away with the controller until the Bluetooth link is lost, with L2 pressed | they stop within ~0.5 s of losing the link; **measure how long it takes** (if ds4drv / BlueZ take more than 1 s to declare the controller lost, see husky_manager_integration.md item 7 before going on) |
 | L1 + stick with L2 pressed; release L1 keeping L2 | the route is PAUSED and does NOT restart; release and press L2 again -> it continues |
@@ -233,19 +235,35 @@ route of the square stretch; the operator drives along the route with the contro
 ground or the tree crowns.
 
 **Step 2 (controller chain, robot on the ground, still)**:
-`roslaunch husky_nav_robot robot.launch mode:=nav armed:=true max_speed:=0.2 armed_topic:=/nav/cmd_vel` (dead-man L2),
+`roslaunch husky_nav_robot robot.launch mode:=nav armed:=true slow_speed:=0.2 armed_topic:=/nav/cmd_vel` (dead-man L2),
 or from the GUI: «Navegar» and then «Armar». Without a route: `/nav/cmd_vel` silent. A 5 m route from the GUI: the robot
 does NOT move until L2 is pressed; on release it stops in < 0.1 s and continues on the next press; L1 with the stick
 centered -> twist_mux picks the joystick, the robot stops, the mission goes to PAUSED; releasing L1 with L2 pressed does
 NOT start it; release and press L2 again -> it continues from where it is (it does not go back). Repeat the GUI STOP
 (latched, «Reanudar»).
 
-**Step 3 (first meters)**: same command, 20-30 m straight along the wide path at 0.2 m/s, the operator next to the
-robot with the controller (L2 pressed) and another person as a lookout; the routes are sent from the GUI (tap the
-destination or «Ir a», check the proposed route, «ENVIAR RUTA»; «ARMAR Y ENVIAR» if the gate is not armed yet). Then
-`max_speed:=0.35`, and `max_speed:=0.5` for the whole 140 m route (start -> end).
+**Step 2b (lab, parking; robot in its gap, L2)**: a 10 m route from the GUI: the card says «Saliendo del aparcamiento»
+and the robot drives straight forwards out of the gap (1.1 m, 0.1 m/s), then follows the route. «Volver al lab»: at
+1.1 m in front of the gap it turns in place and backs in at 0.1 m/s; «Ruta completada y aparcado», within 3 cm of the
+usual place. Release L2 halfway: it stops and goes on with the next press. Take L1 + stick halfway: it stops and the
+card says «Ruta completada sin aparcar … tomaste el mando». Abort (L1) if it comes closer than ~5 cm to the furniture. Measure
+the gap with a tape first (20 and 60 cm high, back and opening): the bags of 2026-12-16 suggest it narrows to
+0.78 m at the back, 3.5-6.5 cm a side.
+Localization in the gap: it locks by itself a few seconds after start-up («Localización degradada», then «Localizado»
+about 8 s later). If it still says «Localización perdida» after 10 s, use «Relocalizar en el mapa» (tap the real
+position, then where it faces): from the gap it locks in about 10 s. If that fails too, drive it straight out by
+joystick, without turning, 0.3-0.5 m towards the lab, and stop: within 30 s it localizes (still lost after a minute:
+1.5-2 m out). Once localized, tracking holds back in the gap. (Until 2026-12-18 the global search could stay lost in
+the gap and both GUI buttons were refused there: replay of 2026-12-16, slam_eval/dev_results/localization/lab_lost_20261218.)
 
-**Step 4 (behaviors, `max_speed:=0.5`)**: (a) a person walks parallel to the robot at ~2 m: `speed_limit` drops to 0.3
+**Step 3 (first meters)**: same command, 20-30 m straight along the wide path at 0.2 m/s (L2 only), the operator next to
+the robot with the controller and another person as a lookout; the routes are sent from the GUI (tap the
+destination or «Ir a», check the proposed route, «ENVIAR RUTA»; «ARMAR Y ENVIAR» if the gate is not armed yet). Then
+the default speeds (or the autonomy service): L2 at 0.3 m/s and, once that looks right, R2 for the whole 140 m route
+(start -> end). **To go fast, walk behind the robot**: anyone within 3 m ahead or beside it, the operator too, means
+0.3 m/s.
+
+**Step 4 (behaviors, first with L2, then with R2)**: (a) a person walks parallel to the robot at ~2 m: `speed_limit` drops to 0.3
 in `/nav/route_manager/status` and `unexpected_obstacle_m` ~1.5-2.5 (speed cap near unexplained obstacles);
 (b) a person steps onto the path 6-8 m ahead and stays: detour inside the corridor or stop; (c) a person crosses: it
 brakes / stops and continues; (d) `rosservice call /localization/relocalize`: LOST -> it stops, continues 3 s after OK;

@@ -116,12 +116,13 @@ Arguments: `map_root`, `map_version` (LATEST), `sessions_root`, `logger`, `sessi
 /ouster/points deskewed with FAST-LIO, all points with reflectivity in the os_sensor frame like the sessions of the
 current map; `fastlio_body`: FAST-LIO's own scan, every 4th point, no reflectivity, less CPU; FAST-LIO then publishes
 `/fastlio/cloud_registered_body`), `transform_tolerance`,
-`max_speed` (0.2), `near_speed` (0.3) / `near_slow_m` (3.0), `armed` (false), `armed_topic` (`/cmd_vel`; the autonomy
-unit: `/nav/cmd_vel`, its own twist_mux input), `deadman_axis` (**2 = the DS4's L2 trigger**, held = autonomy;
-`deadman_axis_threshold` -0.5), `deadman_button` (-1), `no_deadman`, `allow_arm` (false: arm / disarm at run time from
+`max_speed` (0.7: with R2), `slow_speed` (0.3: with L2), `near_speed` (0.3) / `near_slow_m` (3.0), `armed` (false), `armed_topic` (`/cmd_vel`; the autonomy
+unit: `/nav/cmd_vel`, its own twist_mux input), `deadman_axis` (**2 = the DS4's L2 trigger**, held = autonomy, slow),
+`deadman_fast_axis` (**5 = R2**, held = autonomy, fast; -1: L2 drives up to `max_speed`), `deadman_axis_threshold` (-0.5), `deadman_button` (-1), `no_deadman`, `allow_arm` (false: arm / disarm at run time from
 the GUI), `stop_button` / `resume_button` (-1; proposal 14 = d-pad down / 13 = d-pad up held 1 s, after verifying the
 layout), `shadow` (false: the gate publishes `/nav/cmd_vel_shadow` and the joystick is ignored, to compare with the
-operator's driving), `live_*`, `blackbox` (true), `blackbox_root` (`/media/administrator/data/blackbox`),
+operator's driving), `live_*`, `fine_min_width` (0: narrow places under 0.95 m always to the joystick; 0.80 lets the
+robot measure and cross those indoors, once tried on the robot), `near_costmap` (false), `blackbox` (true), `blackbox_root` (`/media/administrator/data/blackbox`),
 `incident_button` (-1; a `/joy_teleop/joy` button held 1 s saves a black-box incident).
 - **Dry run by default**: `cmd_gate` publishes `/nav/cmd_vel_dryrun`, which nothing subscribes to.
   `armed:=true` (or arming at run time) needs an autonomy dead-man (`deadman_axis` >= 0, the default L2, or
@@ -193,9 +194,11 @@ A starved run is INCONC whatever its findings. Measured costs and the choice of 
 
 ## Verification status
 
-Not yet installed on the robot. Checked in a container with the robot's system (Ubuntu 20.04, GCC 9, PCL 1.10, Python
-3.8, numpy 1.17.4, the apt packages of `install_robot.sh`, no network) and its layout: the clone, a base workspace with
-husky_manager, `wheel_odom_fix` and the message stub of the Ouster driver, and map v0006.
+Installed on the robot on 2026-12-11 (`push_to_robot.sh` with map v0007, `install_robot.sh --tests`: 0 errors) and
+used for localization and recording on 2026-12-16; the autonomy has not driven the robot yet. Before that, checked in
+a container with the robot's system (Ubuntu 20.04, GCC 9, PCL 1.10, Python 3.8, numpy 1.17.4, the apt packages of
+`install_robot.sh`, no network) and its layout: the clone, a base workspace with husky_manager, `wheel_odom_fix` and
+the message stub of the Ouster driver, and map v0006.
 - `push_to_robot.sh --local` (without the map) and `install_robot.sh`: the dry run asks for `wheel_odom_fix` in the base
   workspace and prints the line that fixes it; the install builds everything, FAST-LIO included, a second run changes
   nothing but the incremental build, and the unit tests of the 7 packages pass (`--tests`).

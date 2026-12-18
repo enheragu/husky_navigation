@@ -11,7 +11,8 @@ destination or a route on a web map, and the robot plans along known paths and a
    `map->odom` publisher), and a divergence guard (jumps, impossible speeds, vertical runaway, data gaps) that restarts
    FAST-LIO and relocalizes. The robot's robot_localization EKF smooths `odom->base_link` and carries the pose while
    FAST-LIO restarts. Contract: `/localization/status` OK / DEGRADED / OUT_OF_MAP / LOST; the navigation stops on
-   LOST and OUT_OF_MAP and slows down on DEGRADED.
+   LOST and OUT_OF_MAP and slows down on DEGRADED. Outside the map the position goes on with RTK and odometry, and OUT_OF_MAP
+   means that it is no longer good enough.
 3. **Map** (`map_session_logger` + `umh_map_builder`): every run stores compact keyframes (downsampled scans, poses,
    GNSS, time; ~30 MB/km at 0.2 m voxels, ~11 at 0.3 m, ~5 at 0.5 m); a FAST-LIO restart closes the session and starts
    a new one. Sessions can also be generated offline from bags and from the multispectral captures
@@ -37,7 +38,7 @@ destination or a route on a web map, and the robot plans along known paths and a
    `/cmd_vel` in a robot.launch by hand unless `armed_topic:=/nav/cmd_vel`
    ([husky_manager_integration.md](husky_manager_integration.md)). The gate also
    holds the STOP latch (GUI or optional joystick button; released only explicitly: «Reanudar» in the GUI, its
-   service or the optional resume button) and the run-time arming. Dead-man = L2 held with fresh `/joy` messages (a
+   service or the optional resume button) and the run-time arming. Dead-man = L2 (slow) or R2 (fast) held with fresh `/joy` messages (a
    controller silent for more than 0.5 s counts as released); L2 released = route HELD, it continues on the next
    press; joystick takeover (L1 + stick) = route PAUSED, it continues on a fresh L2 press or «Reanudar»; every resume
    rejoins the route ahead. See [nav_bringup.md](nav_bringup.md).
@@ -91,7 +92,7 @@ published. FAST-LIO's other outputs are in `/fastlio/`. Bags recorded before 202
   FAST-LIO `/odometry/fastlio` is the os_imu (body) pose at its own stamp (offset 0, measured); trajectory time offsets
   stay a per-source parameter (KISS-ICP poses need one). FAST-LIO is the only odometry; the kiss-icp library is used only for its ICP
   registration (relocalization, map builder).
-- GNSS antenna lever arm from os_sensor, in base_link axes (URDF): (+0.519, 0, -0.329) m; apply it when comparing with
+- GNSS antenna lever arm from os_sensor, in base_link axes (URDF, checked with RTK): (+0.359, 0, -0.474) m; apply it when comparing with
   or fusing GNSS. NavSatFix covariance 13-676 m² (σ ≈ 5 m, no RTK); no fix during the first 5-6 min of a cold start.
   Do not use raw GNSS altitude (σ_up 16-32 m): the map builder uses it only with a vertical bias per session and GNSS
   group anchored on the reference DTM (the 2026 receiver comes out -1 to +0.2 m, the 2024 RTK 28-31 m high;
@@ -112,7 +113,8 @@ published. FAST-LIO's other outputs are in `/fastlio/`. Bags recorded before 202
 - Wheel speed scale 0.944 (`wheel_odom_fix` `speed_scale`: the wheels over-read ~6 %, measured against the LiDAR
   odometry on straight segments).
 - Autonomy velocity path: move_base_flex publishes on `/cmd_vel` by default (= twist_mux `external`, priority 1): it
-  is remapped (`/nav/cmd_vel_raw`) so that only `nav_bringup`'s velocity gate reaches twist_mux (through its own input
+  is remapped (`/nav/cmd_vel_raw`, where the route manager also drives the parking maneuvers) so that only
+  `nav_bringup`'s velocity gate reaches twist_mux (through its own input
   `nav/cmd_vel` in the autonomy unit). The robot's twist_mux: joystick 10 (enable button 4, turbo 5), keyboard 9,
   interactive marker 8, `nav/cmd_vel` 5 (husky_manager), `cmd_vel` 1, `e_stop` lock 255. Never run husky_manager's old
   `nav.launch` together with nav_bringup (its move_base also publishes `/cmd_vel`). The gate rejects a configured
@@ -121,7 +123,7 @@ published. FAST-LIO's other outputs are in `/fastlio/`. Bags recorded before 202
   stale `map->odom`).
 - Never publish `/e_stop` for an autonomy stop (it also locks out the joystick). Joystick (DS4 via ds4drv
   `xpad_wireless`, `/joy_teleop/joy`): L1 = button 4 (teleop enable), R1 = 5 (turbo), left stick axes 0/1, L2 = axis 2,
-  R2 = axis 5 (triggers rest at +1); the dead-man rule needs joy_node's autorepeat (20 Hz measured).
+  R2 = axis 5 (triggers rest at +1; L2 slow / R2 fast autonomy); the dead-man rule needs joy_node's autorepeat (20 Hz measured).
 - Sensor metadata identity (for maps and sessions): `calib_sha256`, the hash of the calibration keys of
   `ouster_metadata.json` (beam angles, transforms, mode, serial, firmware; UDP ports, hostname and status are
   ignored; `map_session_logger.sensor`).
@@ -130,8 +132,8 @@ published. FAST-LIO's other outputs are in `/fastlio/`. Bags recorded before 202
   variance is too small for that bias); the Ouster gyro z has a -0.0067 to -0.0089 rad/s bias (≈ -0.43 °/s): never
   fuse `/ouster/imu` yaw rate in a plain EKF; the Ouster accelerometer has a ~0.24 m/s² horizontal bias
   (≈ 1.4° of fake tilt; the map builder estimates it per session). The map has ghost ground layers at range and
-  mirror floors indoors (polished floors, 0.5-2.6 m below); base_link sits 0.074 m above the mapped ground (the URDF
-  says 0.132 m).
+  mirror floors indoors (polished floors, 0.5-2.6 m below). In the maps up to v0008 base_link sits 0.074 m above the
+  mapped ground instead of 0.132 m: their sessions have the LiDAR 5.5 cm too high in the URDF (corrected 2026-12-16).
 - The robot's services, their launch lines and sudo rules are in `test_utils` and `husky_manager`; how this stack fits in
   them, and what is still to change on the robot: [husky_manager_integration.md](husky_manager_integration.md).
 

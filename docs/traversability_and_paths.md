@@ -1,10 +1,11 @@
-# Traversability, path graph and global routes (umh_map_builder products)
+# Traversability, navigation grid, path graph and global routes (umh_map_builder products)
 
 Per map version, `umh_map_build.py products` turns the multi-session UMH map into what the planners use: 2.5D
 elevation tiles, a traversability layer (geometry + an experimental surface class), a whole-map global costmap for
-move_base_flex, and a path graph (centerlines of the walkable paved network) with a minimal global route planner.
+move_base_flex, the navigation grid (how sure it is that the robot can drive each cell: what the global planner uses) and
+a path graph (centerlines of the walkable paved network: the baseline planner) with a minimal global route planner.
 Everything is plain Python 3.8 / 3.12 (numpy, scipy, PyYAML, Pillow, matplotlib for renders) and ROS-free; the
-algorithms (`elevation.py`, `traversability.py`, `pathgraph.py`, `routing.py`) know nothing about map versions, so the
+algorithms (`elevation.py`, `traversability.py`, `navgrid.py`, `pathgraph.py`, `routing.py`) know nothing about map versions, so the
 same code runs online on a rolling window of live scans ([Online use](#online-use)).
 
 ## Usage
@@ -14,6 +15,7 @@ B=umh_map_builder/scripts/umh_map_build.py
 python $B products --map-root <map_root> [<version>] \
     [--config umh_map_builder/config/products.yaml]      # default LATEST; 3-5 min, ~2.3 GB RSS for the campus
 python $B products --map-root <map_root> <version> --graph-only   # only the path graph (+ web map) from the existing tiles (20-40 s)
+python $B products --map-root <map_root> <version> --navgrid-only # only the navigation grid (+ web map) from the existing tiles (~2 min)
 python $B products --map-root <map_root> <version> --web-only     # only products/web (the GUI's map)
 python $B add --map-root <map_root> <session> --products          # build / add can chain the products of the new version
 
@@ -35,11 +37,12 @@ version other than LATEST, `--graph` a `path_graph.yaml` elsewhere, `--config` r
 | `traversability/index.yaml`, `trav_<ix>_<iy>.npz` | traversability layers per tile |
 | `costmap/global_costmap.png` + `.yaml` | whole map, map_server `mode: raw` (values below) |
 | `costmap/global_occupancy.png` + `.yaml` | trinary fallback (black lethal, white traversable, gray 205 unknown) |
+| `navgrid/navgrid.npz` + `.yaml` | [navigation grid](#navigation-grid-navgridpy): confidence, kind, clearance and free width of every cell of the map |
 | `path_graph/path_graph.geojson` | WGS84 lon/lat (RFC 7946) edges (LineString) + nodes (Point) with all attributes; foreign member `umh_path_graph` holds version, georef, sessions |
 | `path_graph/path_graph.yaml` | the same in the map frame (`edges[].points` = [x, y, z] along the centerline from u to v) for ROS |
 | `cover.geojson`, `zones.yaml` | with `cover.enable`: covered / interior areas (polygons, lon/lat) and the fine-map zones (map frame: covered areas + annotated `home` / `handover` / `puerta` points; read by the session logger and lidar_localization) |
 | `driven_conflicts.json` / `.png` | with `conflicts.enable`: driven edges whose swept path (centerline +- 0.335 m) holds lethal cells (graph and costmap disagree) |
-| `web/` | the navigation GUI's map (`webmap.py`, [nav_gui.md](nav_gui.md)): XYZ tiles z16-19 `base/` (map view) and `trav/` (classes), `path_graph.geojson` (edges simplified to 0.1 m), `osm.geojson` (offline OSM layer from `<map_root>/cache/osm_overpass.json`: buildings, footways with their coverage by the graph, building goals on the nearest driven edge), `meta.json`; v0002: 1.1 MB, 7 s; rebuilt alone with `products --web-only` |
+| `web/` | the navigation GUI's map (`webmap.py`, [nav_gui.md](nav_gui.md)): XYZ tiles z16-19 `base/` (map view), `trav/` (classes) and `conf/` (confidence, green -> yellow -> red), `path_graph.geojson` (edges simplified to 0.1 m), `osm.geojson` (offline OSM layer from `<map_root>/cache/osm_overpass.json`: buildings, footways with their coverage by the navigation grid, [building goals](#building-goals)), `perimeter.geojson` (limits of the campus), `meta.json`; v0002: 1.1 MB, 7 s; rebuilt alone with `products --web-only` |
 | `top_traversability.png`, `top_elevation.png` | renders |
 
 Tiles are `numpy.savez_compressed` archives; arrays are (250, 250) at 0.2 m, row j = y (north), column i = x (east),
@@ -214,7 +217,65 @@ them: door thresholds, ground-layer artifacts on driven paths). `conflicts.enabl
 `driven_conflicts.json` / `.png`: every driven edge whose swept path (centerline +- 0.335 m) holds lethal cells,
 with reasons and positions.
 
+### Navigation grid (`navgrid.py`)
+
+One array per layer for the whole map (uint8, row 0 = south, the 0.2 m cells of the tiles), plus `x0`, `y0`, `res`:
+
+| layer | meaning |
+|---|---|
+| `conf` | 0: the robot does not use the cell (lethal, unknown, it does not fit, or outside the campus); 1-100: confidence that it can drive with its **centre** there; 100: it drove it |
+| `kind` | 0 none, 1 driven, 2 known (beside the driven ground, the same ground), 3 seen (never driven, looks like the driven ground), 4 doubtful |
+| `clear` | distance to the nearest non-traversable cell, dm. Non-traversable = lethal or unknown, and no pass drove it |
+| `width` | diameter of the largest free disc that contains the cell, dm. Exact up to 2 m; in a wall much thinner than the opening the disc comes out of it, so a thin door reads wider than it is |
+
+`navgrid.yaml` holds the two thresholds: a cell with `conf` >= `known_min` (60) needs no permission; below `use_min` (36)
+the robot never goes; in between it needs the operator's permission for seen, never driven paths (`allow_inferred`).
+
+**Driven ground.** The cells under the robot's footprint in some pass, where its centre fits (0.385 m to the nearest
+non-traversable cell), and always the cells its centre went over, also where the classifier says lethal. The passes are
+followed in time: a session that starts within 30 s and 6 m of the end of the previous one (a restart of the odometry) is
+the same drive, so the driven ground has no gap there.
+
+**Confidence** = 100 x *looks* x (`seen_level` + (1 - `seen_level`) x *near*):
+
+- *near* falls with the distance to the driven ground, measured along the ground, to 1/e in 5 m. A metre across a change
+  of reflectivity, texture or height counts as up to 21, so it falls within a metre there. The limits of a change are
+  the 95 % of the driven ground (nothing below) and the median edge of a lawn or a bed (full).
+- *looks* is the evidence that the ground is of the kind the robot drives on. It adds log-odds: the LiDAR's (with
+  close-range data: texture, reflectivity, steps and roughness; elsewhere the reflectivity and slope of the voxels,
+  which say little), being near, and what the orthophoto and OpenStreetMap say. It does not depend on the distance, so
+  a path that was seen and never driven keeps its confidence however far it goes, at most 100 x `seen_level` = 55.
+- The weakest ground on the way caps what lies beyond it, and nothing spreads through lethal or unknown cells. Hence the
+  cells above any threshold are always joined to the driven ground.
+- The confidence of a cell is that of the worst ground under the robot's body.
+
+Indoors (cover class *interior*) reflectivity and texture do not count, as in the surface rule
+(`traversability.no_surface_test`).
+
+**Orthophoto and OpenStreetMap** (`aerial.py`, optional: `<map_root>/cache/reference` and the OSM cache; without them the
+grid is built from the LiDAR alone). Far from the passes the LiDAR does not tell a path from a lawn or bare soil; the
+photo and OSM do. The photo is classified by a logistic regression (colour, texture and surroundings, 15 features and
+their products) that is fitted at every build to the map's own ground: the driven cells against the lawns and beds seen
+from close by and the OSM gardens. It says nothing under crowns and roofs or in the shadow. OSM gives footways, service roads
+and paved areas (full evidence within 1.5 m of the line, none from 3.5 m), gardens and grass, and stairs. As OSM is often
+drawn on the photo, the two are one source: the pair of classes is looked up in a table of shares of path (`table`),
+measured on ground whose nature was known. They move the confidence of ground that is geometrically fine, and only that:
+they never open an obstacle or unknown ground and never lift a cell over `known_min`. Each source has its own offset
+against the map (`photo_shift_m`, `osm_shift_m`), because public references differ by about a metre.
+
+**Limits of the campus** (`perimeter_limit`, default true). With `<map_root>/cache/reference/perimeter.geojson` (ETRS89)
+`conf` is 0 outside the polygon and within 1.5 m of it (`perimeter_margin_m`), driven ground included; `kind` stays 1
+where the robot drove. Without the file there is no limit; `navgrid.yaml` says which (`perimeter`).
+
+#### Building goals
+
+`osm.geojson` gives every named building a `goal`: the ground nearest to its outline that the robot reaches without
+permission, if it is within 40 m (`goal_max_m`), else the nearest ground it reaches over seen paths
+(`allow_inferred: true`). A few metres more are accepted for 1 m of clearance and better confidence.
+
 ### Path graph (`pathgraph.build_graph`)
+
+The graph is the baseline planner (`planner: graph`); the grid above replaces it.
 
 1. walkable = known, non-lethal ground that is paved (or driven), plus every driven cell (trusted even where the
    classifier disagrees: edges carry `conflict_frac`); closing, holes <= 2 m² filled, components without a driven
@@ -236,16 +297,25 @@ with reasons and positions.
    short link between two driven edges can stay under 60 % although the robot drove across it: a chain of not-driven
    edges of <= 20 m and p10 width >= 0.91 m between two driven edges is driven if a stretch of one session's track
    passes from one to the other within 6 m of the chain, with only walkable cells on the straight line to it (the same
-   open area), and comes within 6 m of every chain cell (`bridge_max_m`, `bridge_offset_m`);
+   open area), and comes within 6 m of every chain cell (`bridge_max_m`, `bridge_offset_m`). A link with an object under
+   the robot body (an obstacle, step, slope or rough cell that no footprint covered, within 0.335 m of its centerline)
+   stays inferred: the robot passed beside it;
 5. **detours around what the filled holes hide** (`detour_enable`): filling keeps a bin or a tree from splitting a
    centerline but leaves it on top of the object. The stretches where the robot does not fit (0.385 m to non-walkable
    cells and to the lethal cells of filled holes; driven tracks always fit) are replaced by the cheapest way around:
-   gaps >= 0.77 m, clearance up to 1 m, driven cells preferred, at most 4 m longer, nodes moved to the nearest free cell. Nodes, edges
-   and the sessions that drove them do not change; the widths of a detour count the object. Not filling those holes
-   instead adds a loop around each object (v0006: 709 -> 1324 edges). On v0006 the edges whose centerline crosses an
-   object >= 0.3 m high go from 39 to 5 (driven) and from 48 to 28 (inferred); the rest have no room around or a junction
-   on the object. Of 275 trips over driven edges, those that cross such an object go from 251 to 15, 0.7 m longer on
-   average. 17 inferred edges that the planner refused (minimum width < 0.3 m: the centerline crossed a tree) are usable;
+   gaps >= 0.77 m, clearance up to 1 m, driven cells preferred, at most 4 m longer. The straight lines where the pixel
+   chain jumps (junctions, merged nodes) are checked too. A junction without room moves up to 2 m, to the nearest driven
+   cell, the nearest free cell or the first free cell of its driven edges, with 1 m of clearance if possible and only
+   where all its driven edges can follow it. The number of nodes and edges and the sessions that drove them do not change;
+   the widths of a detour count the object. Not filling those holes instead adds a loop around each object (v0006: 709 ->
+   1324 edges). On v0006 the edges whose centerline crosses an object >= 0.3 m high go from 39 to 5 (driven) and from 48
+   to 28 (inferred). Of 275 trips over driven edges, those that cross such an object go from 251 to 15, 0.7 m longer on
+   average. 17 inferred edges that the planner refused (minimum width < 0.3 m: the centerline crossed a tree) are usable.
+   On v0007 the check of the links (point 4), the jumps and the junctions take the driven edges with an object under the
+   body from 35 to 11 and those where the route manager finds the way blocked from 22 to 5. Ten links (50 m) are no longer
+   driven, and every place they reached stays within 6 m of a driven edge. What is left: passages as narrow as the
+   robot, a line of steps whose way around is more than 4 m longer, two posts at a dead end, and one to three cells
+   grazed in other edges;
 6. attributes per edge: `length_m`, `width_min_m` / `width_p10_m` / `width_median_m` (2 x distance to non-walkable),
    `clearance_min_m` (distance to lethal), `slope_p95_deg`, `grade_max_pct` (ground z over 1 m), `surface` (paved /
    mixed / uncertain by paved fraction), `driven`, `inferred`, `sessions`, `session_names`, `conflict_frac`,
@@ -260,8 +330,9 @@ slope_p95 / 15 deg + 0.5 [p10 width < 1.5 m] + 4 [inferred and p10 width < 0.91 
 edges with a minimum width < 0.3 m (a centerline across a filled obstacle) are never used; `driven_only` restricts to
 driven edges. Output: a nav_msgs/Path-like dict (`header.frame_id: map`, poses every 0.25 m with yaw from a +-1 m
 window, `corridor_width_m` per pose = the p10 width of the edge it lies on), lengths driven / inferred, and the graph
-segments used; GeoJSON of the route for the frontend. On the robot, nav_bringup's route manager plans with it and then
-shapes the route ([nav_bringup.md](nav_bringup.md)).
+segments used; GeoJSON of the route for the frontend. On the robot, nav_bringup's route manager plans with it, shapes the
+route and goes round, or stops before, the places with less than 0.95 m between obstacles, also on driven edges
+([nav_bringup.md](nav_bringup.md), «Narrow places»).
 
 ### Online use
 
@@ -419,6 +490,8 @@ Python 3.8 and 3.12.
 | `.../traversability.py` | slope / step / roughness, surface layer (local + close-range rule), semi-static driven cells, classes and costs, footprint sweeps |
 | `.../surface_map.py` | close-range surface cells of a version (`surface/`: per-session g(r) refit, map frame) and their rasterization |
 | `.../covered.py` | covered / interior layer, edge cover classes, cover GeoJSON, fine-map zones |
+| `.../navgrid.py` | navigation grid: passes, evidence, confidence, free width, files |
+| `.../aerial.py` | orthophoto classifier, OSM layer and their joint table; limits of the campus |
 | `.../pathgraph.py` | walkable mask, thinning, graph extraction, attributes, GeoJSON / YAML export and load |
 | `.../routing.py` | route planner (errors: `RouteError` with code `snap` / `disconnected`) |
 | `.../annotations.py` | map annotations (`<map_root>/annotations/pois.json`: GUI marked points with keyframe anchors, re-projection onto other versions, merge of robot / PC copies; `test/test_annotations.py`) |

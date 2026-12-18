@@ -14,8 +14,9 @@ which it never modifies.
 </p>
 
 **Status:** developed and tested offline against recorded bags and in closed-loop simulation with the real stack;
-not yet run on the robot. Autonomy starts in dry run (commands go nowhere) and moves the robot only when armed and
-with the operator's dead-man trigger held.
+installed on the robot since 2026-12-11 and used there for localization and map recording (outings of 2026-12-16);
+the autonomy has not yet driven the robot. Autonomy starts in dry run (commands go nowhere) and moves the robot only
+when armed and with the operator's dead-man trigger held.
 
 | Package | Description | On the robot |
 |---------|-------------|:---:|
@@ -60,7 +61,7 @@ flowchart TB
     LIVE --> MBF
     MBF ==> GATE
     GUI -->|"STOP · arm"| GATE
-    JOY -->|"L2 held"| GATE
+    JOY -->|"L2 or R2 held"| GATE
     GATE ==>|"/nav/cmd_vel, armed"| MUX
     JOY ==>|"teleop has priority"| MUX
     LL ~~~ GUI
@@ -86,7 +87,7 @@ which records the navigation topics and saves one folder per incident.
 
 Every autonomy command leaves through `cmd_gate`, the only place where commands are capped and zeroed;
 `move_base_flex` is remapped so it never reaches `twist_mux` directly. In `twist_mux` the joystick keeps priority over
-autonomy, and its L2 trigger is the dead-man: released, the gate outputs zero. `lidar_localization` is the only
+autonomy, and its triggers are the dead-man (L2 slow, R2 fast): released, the gate outputs zero. `lidar_localization` is the only
 publisher of `map -> odom`.
 
 ## Workflow: from outings to autonomous routes
@@ -156,14 +157,14 @@ husky_nav_setup                                                          # this 
 roslaunch husky_nav_robot robot.launch mode:=record                      # odometry + one map session per run
 roslaunch husky_nav_robot robot.launch mode:=localize                    # + localization in the map + black box
 roslaunch husky_nav_robot robot.launch mode:=nav                         # + navigation, dry run
-roslaunch husky_nav_robot robot.launch mode:=nav armed:=true max_speed:=0.2   # moves while L2 is held
+roslaunch husky_nav_robot robot.launch mode:=nav armed:=true      # moves while L2 (slow) or R2 (fast) is held
 roslaunch nav_gui nav_gui.launch                                         # GUI on http://<robot>:5053/
 ```
 
 ### Safety
 
 The GUI is not a safety device: missions continue if the browser disconnects. The safety devices are the joystick and
-the hardware e-stop. L2 held is the autonomy dead-man (released or a silent controller for 0.5 s: zero at once, the
+the hardware e-stop. L2 (slow) or R2 (fast) held is the autonomy dead-man (released or a silent controller for 0.5 s: zero at once, the
 route is held); L1 + stick takes over (the route pauses); the GUI's STOP latches the gate until «Reanudar». Autonomy
 never exceeds 0.79 m/s. Details: [docs/nav_gui.md](docs/nav_gui.md#safety-design-read-first) and
 [docs/nav_bringup.md](docs/nav_bringup.md).

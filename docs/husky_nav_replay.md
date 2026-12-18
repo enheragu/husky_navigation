@@ -117,8 +117,8 @@ ouster_ros 0.5.2 / sdk a12011a:
 - Ring order: the per-ring median elevation of far returns (> 15 m, seen from the os_lidar origin) is monotonic in
   every scan and matches `beam_altitude_angles` within 0.014° (median 0.005°).
 - Ground plane: the densest level of returns 2–10 m away is at z = −0.93 m in os_sensor (10th percentile −0.95 m).
-  Flat ground is expected at −0.957 m (URDF os_sensor 0.825 m above base_link, base_link 0.132 m above the ground),
-  so this agrees within a few centimeters. This also confirms the 180° yaw + 36.18 mm `lidar_to_sensor_transform`
+  Flat ground is expected at −0.902 m (URDF os_sensor 0.770 m above base_link, base_link 0.132 m above the ground),
+  so this agrees within 3 cm. This also confirms the 180° yaw + 36.18 mm `lidar_to_sensor_transform`
   (z up).
 - Decoding cost: ~40–45 ms per scan on one core, enough for 1× replay.
 

@@ -8,7 +8,8 @@ operation, not deep debugging (that stays rosbag + RViz). Port **5053** (`http:/
 Flask + Flask-SocketIO (`async_mode='threading'`), `theme.css` / `ui-core.js` / the Socket.IO 4.0.1 client copied from
 it, dark theme by default, a demo back end without ROS and headless-Chrome smoke tests.
 
-Status: tested on the PC with the demo back end (unit and smoke tests, both views at phone and desktop size) and against
+Status: tested on the PC with the demo back end (unit and smoke tests, both views at phone and desktop size, a touch
+tablet sideways and upright) and against
 the closed-loop simulation with the real stack. Not yet run on the robot.
 
 ## Safety design (read first)
@@ -19,16 +20,17 @@ page resynchronizes its whole state when it reconnects. The safety devices are t
 | control (DS4 via ds4drv, left hand) | effect | how it continues |
 |---|---|---|
 | **L2 held** (dead-man, `/joy_teleop/joy` axis 2 <= -0.5) | autonomy may move (gate `deadman_axis`) | |
-| L2 released | the gate outputs zero at the next /joy message (no wait); the route is **HELD** (stays active, no stall or re-route) | press L2 again: it continues by itself |
+| **R2 held** (second dead-man, gate `deadman_fast_axis`; robot.launch sets it) | the same, up to `max_speed`; L2 then drives at `slow_speed` at most, and with both held, slow | |
+| L2 (or R2) released | the gate outputs zero at the next /joy message (no wait); the route is **HELD** (stays active, no stall or re-route) | press L2 again: it continues by itself |
 | controller silent (off, battery, Bluetooth drop, ds4drv or joy_node dead) | no fresh /joy for 0.5 s = released | as above, once /joy is back and L2 is pressed |
 | **L1 + left stick** (the Husky teleop enable + drive) | twist_mux gives the joystick priority 10 > autonomy 1; the route **PAUSES** | a **fresh** L2 press after the takeover ended (release L2, press it again), or «Reanudar»; keeping L2 held while releasing L1 does **not** restart it |
-| **STOP** (big red button in the map's bottom-left corner, always on screen, in every browser, also without the control; `Esc` on a laptop; optional joystick STOP button) | the velocity gate latches: zero at once, the route **PAUSES**; the joystick still works (it is NOT twist_mux's `e_stop` lock, priority 255, which would lock the joystick too) | only «Reanudar» (GUI) or the optional joystick resume button held 1 s; L2 never releases it; new routes are refused while it is latched |
+| **STOP** (big red button in the map's bottom-left corner, always on screen, in every browser, also without the control; `Esc` on a laptop with nothing open, see [Keyboard](#keyboard-phone-language); optional joystick STOP button) | the velocity gate latches: zero at once, the route **PAUSES**; the joystick still works (it is NOT twist_mux's `e_stop` lock, priority 255, which would lock the joystick too) | only «Reanudar» (GUI) or the optional joystick resume button held 1 s; L2 never releases it; new routes are refused while it is latched |
 | «Pausa» (GUI) | the route pauses | «Reanudar» (or the joystick resume button) |
 | hardware e-stop (mushroom, «seta») | motors off; the GUI shows it (`/status` e_stop: red «SETA» chip, card «Seta de emergencia pulsada») | turn the mushroom to release it |
 
 Every resume after a pause or takeover continues from the nearest route point **ahead** of the progress (never back to
-where it stopped). If the operator drove the robot more than 2 m off the route, a connector on the path graph is
-planned to that point and spliced in; when the graph has no way back, the route stays paused with that message. The
+where it stopped). If the operator drove the robot more than 2 m off the route, a connector is
+planned to that point and spliced in; when there is no way back, the route stays paused with that message. The
 dead-man, STOP latch and arming live in the velocity gate, HELD / PAUSED and the rejoin in the route manager:
 [nav_bringup.md](nav_bringup.md) (sections "Route manager" and "Velocity gate").
 
@@ -56,8 +58,8 @@ up held 1 s = release STOP / resume).
 
 Verify on the robot (robot still): `rostopic echo /joy_teleop/joy` and press, one at a time, L2 (axes[2] goes from 1.0
 to -1.0), R2 (axes[5]), L1 (buttons[4]), d-pad down / up (buttons[14] / [13]); if the layout differs, pass the indices
-to robot.launch (`deadman_axis:=N` or `deadman_button:=N`). The GUI shows «dead-man pulsado» / «dead-man suelto» live
-(«Detalles», Avanzado).
+to robot.launch (`deadman_axis:=N` or `deadman_button:=N`). The GUI shows the trigger held live: in
+the strip over the card, in both views («L2 · máx. 0.30»), and in «Detalles» («R2 pulsado (rápido)»).
 
 **Message rate (fresh-message rule)**: with the state unchanged, the robot's joy_node republishes every **0.050 s**
 (20 Hz autorepeat; median 0.045-0.050 s, max 0.060 s, no gap > 0.1 s in 180 000 messages); while things change,
@@ -79,84 +81,154 @@ walk out of range) is measured in the runbook test with the wheels in the air be
 
 The page is built around **one action card** that always says what to do next, with one big button; everything else
 is folded away. In a normal state the operator sees the status line, the map with its toolbar, STOP, «⚑ Incidencia»,
-the card and the folded sections.
+the strip with the speed, the card and the folded sections.
 
 ### Views: «Operación» and «Avanzado»
 
-Two views, switched in the header on a desktop and in the «?» panel on a phone, remembered per browser
+Two views, switched in the header on a desktop and at the foot of the side panel on a phone, remembered per browser
 (`localStorage.navView`; default «Operación» on a phone or touch screen, «Avanzado» on a desktop):
 
 - **«Operación»**: what the field operator needs: the status line, the map following the robot, STOP, «⚑ Incidencia»,
-  the toolbar («📍 Ir a» / «🏠 Volver al lab» / «✚ Marcar» / search), the card and the section «Rutas guardadas y
-  puntos» (load, go). Routes use driven paths only and the configured speed.
-- **«Avanzado»** adds the developer's tools: robot.launch modes and «Parar todo», arming in «Robot», «Relocalización
-  global», «Mapa cargado», «Detalles», «Depuración», the analysis layers, saving routes, guide routes,
-  «permitir tramos no recorridos» and the speed limit, «+ parada», «✚ Marcar punto o puerta» in the options, the
-  simulation tools, the control block, the map version in the subtitle and the footer.
+  the toolbar («📍 Ir a» / «🏠 Volver al lab» / «✚ Marcar» / search), the strip, the card and the sections «Rutas y
+  puntos» (load, go) and «Robot» (relocalize). Routes use driven paths only and the configured speed.
+- **«Avanzado»** adds the developer's tools: «Arranque» (robot.launch modes and «Parar todo»), arming and the control in
+  «Robot», «Relocalización global», «Detalles», «Depuración», the analysis layers, saving routes, guide routes,
+  «permitir caminos no recorridos» and the speed limit, «+ parada», the simulation tools, the map version in the
+  subtitle and the footer.
 
 Hidden controls are only hidden (CSS class `adv-only`): the server and its rules are the same in both views.
 
 ### Status line (header)
 
-`● Localizado · EN SECO · 🔋 25.6 V · 80 %`, always visible:
+`● Localizado · EN SECO · 🔋 25.6 V`, always visible:
 
-- localization: «Localizado», «Localización degradada», «Fuera del mapa», «Localización perdida», «Sin localización»;
+- localization: «Localizado», «Explorando» (outside the map, position still good), «Localización degradada», «Fuera del
+  mapa» (outside and too uncertain: stopped), «Localización perdida», «Sin localización»;
 - the velocity gate: «ARMADO» (red: the autonomy reaches the robot), «EN SECO» (disarmed, dry run on
   `/nav/cmd_vel_dryrun`), «SIN AUTONOMÍA» (no gate running);
-- the Husky's battery «🔋 V · %» (see [Husky status](#husky-status)) and a red «SETA» chip while the hardware e-stop is
+- the Husky's battery in volts, not in % (see [Husky status](#husky-status)) and a red «SETA» chip while the hardware e-stop is
   pressed;
 - the control chip: «Tienes el control», «Solo vista: X manda» or «Nadie tiene el control» (in «Operación» only when
-  this browser is view-only);
+  this browser is view-only, and on a phone or a touch screen in both views);
 - the connection only when it is lost (red «Sin conexión» chip and a banner);
 - stale data: the server emits a heartbeat `hb` every 1 s; 3 s without any message from the server (12 s before the
   first heartbeat arrives), or a dropped socket, turns the status chips and the card gray and shows «Sin datos · N s».
 
-The subtitle shows «· mapa vXXXX» in «Avanzado». «?» opens the joystick help (L2, L1 + stick, STOP, controller off),
-the keyboard shortcuts and, on a phone, the view switch. On a phone the chips are compacted to one line (title hidden).
+The subtitle shows «· mapa vXXXX» in «Avanzado». On a phone (and a touch tablet upright) the chips are compacted to one
+line (title hidden), and the view switch and the theme go to the foot of the side panel; on a phone held sideways the
+chips stay in the header without the logo and title.
+
+### Strip over the card
+
+`Velocidad 0.28 m/s (R2 · máx. 0.30) | Quedan 91 m (~5 min) | GNSS RTK fijo (± 2 cm) | Mapa Grabando (1.24 km)`, in both
+views and in every state, so that whoever walks behind the robot needs to open nothing (`model.vitals()`, in each `live`
+message; everything comes from topics the GUI already read):
+
+| cell | content | source |
+|---|---|---|
+| «Velocidad» | real speed; below, the trigger held and the limit now | `/odometry/wheel_fixed`, `/nav/cmd_gate/state` (`limit`, `deadman`) |
+| «Quedan» | meters left and time at the limit now: length / (max(limit, 0.3 m/s) x 0.85) | `/nav/route_manager/status` |
+| «GNSS» | «RTK fijo», «RTK flotante», «Sin RTK», «Sin señal» and the declared error. NavSatFix gives RTK fixed and float the same status: below 0.1 m of sigma it is fixed, the limit that tells apart the 3112 RTK fixes of the 2026-12-16 outing | `/gnss/fix` |
+| «Mapa» | whether the map session is being recorded, and its length (not the cameras: their state does not reach this GUI) | `/map_session_logger/status` |
+| line below, only when something lowers the limit | «Máx. 0.30 m/s: persona u obstáculo a 1.1 m». Also: the slow trigger, something in front, a door, a narrow passage, ground never driven, localization degraded, «límite de la ruta» | gate `reason`; route manager `front_clearance_m`, `unexpected_obstacle_m`, `narrow`, `door`, `current_ground` |
+
+The route manager does not say which of its rules sets the limit: the line names the one or two that apply, the most specific
+first.
+
+### Explanations and boxes
 
 **Every control explains itself.** All the Spanish texts of the controls are in ONE table, `static/js/strings_es.js`
 (`help` per control, `act` = label + help of the card's buttons, `off` = why something is not available, `ask` =
-confirmations, `info` = the ⓘ texts). A desktop shows them as tooltips; a phone on a long press (550 ms; the tap that
-follows is swallowed) or with the ⓘ buttons of the «Robot» groups. A control that does not apply now is grayed
-(`aria-disabled`) but still tappable: it says why instead of acting («Ya está en este modo.», «El STOP está activo:
+confirmations, `info` = the ⓘ texts). The explanation of a control is one or two short sentences (the tests refuse more than
+160 characters), always in the same box and never in a native tooltip:
+
+- **mouse**: after resting 0.6 s on the control (or on reaching it with Tab). The box appears beside the control, or beside
+  the whole menu or panel it belongs to, inside the window and never over STOP; it goes when the pointer leaves, on a
+  click, a key or a scroll, and when its control disappears;
+- **finger**: a long press (550 ms; it does not act). It stays until its ✕ or the next tap outside it, which on the
+  map only closes it;
+- **ⓘ** (groups of the side panel): a longer text, which stays beside its button until it is closed or the button is
+  scrolled out of view.
+
+STOP is the exception: held down with a finger it is a STOP, not its explanation. A control that does not apply now is grayed
+(`aria-disabled`) but still tappable: it says why instead of acting («Ya está así.», «El STOP está activo:
 pulsa «Reanudar» antes de armar.», «Solo vista: … tiene el control»).
+
+**«?»** opens the joystick help (what each trigger does, with the gate's speeds; L1 + stick; STOP; controller off) and the
+keys. It is drawn over the map below the toolbar, never over STOP, «⚑ Incidencia» or the card. The same rule holds for
+the «Capas» panel and the toolbar's menus (they scroll instead), and the line under the toolbar (what to tap now) and the
+edit banner start below the toolbar however many rows it takes (`placeBoxes`); while a point is marked on a desktop, the
+banner alone says the step.
+
+**One rule closes whatever is open** (the «?» box, an ⓘ, a menu, «Capas»): its button again, its «✕», a click or tap anywhere else (which
+still does what it does, except on the map, where it only closes) and `Esc`, which then is not a STOP (`nav.js`, `BOXES` and `closeBoxes`).
 
 ### Map and layers («Capas»)
 
-Leaflet 1.9.4 (vendored). **The robot's usable paths dominate**: driven edges of the main connected component solid
-green with a dark casing; driven edges not connected to it gray-green dashed (legend «recorrido pero sin conexión con
-el resto (no se puede ir)»); inferred edges thin, faint amber dotted (stronger only with «permitir tramos no
-recorridos»). OSM ways are thin solid gray (steps thin magenta), context only, dimmed while picking. Texts say «caminos
-recorridos», never «grafo». In «Avanzado» on a desktop, hovering an edge shows a tooltip.
+Leaflet 1.9.4 (vendored). **Where the robot can go dominates**: the map version's confidence map (`web/conf/` tiles of
+the navgrid the routes are planned on), from green (driven, and the same ground around it) through yellow (seen, never
+driven: used only with «permitir caminos vistos pero no recorridos») to red (doubtful: not used); nothing where the robot
+does not go. A map version without that layer shows its path graph instead (driven edges solid green, inferred ones
+dotted amber). OSM ways are thin solid gray (steps thin magenta), context only, dimmed while picking. Texts say «zona
+conocida» and «caminos no recorridos», never «grafo». In «Avanzado» on a desktop, hovering an edge shows a tooltip.
 
-Always drawn, no checkbox: the robot arrow (color = localization) with its 2σ circle, the active route (blue, the done
+Always drawn, no checkbox: the limits of the campus (red line, `web/perimeter.geojson`, when the map has it), the robot arrow (color = localization) with its 2σ circle, the active route (blue, the done
 part gray; a finished route stays grayed and dashed), the route preview (violet dashed), the live obstacles near
 the robot (magenta: only obstacles the static map does not explain, the route manager's rule
 `route_core.explained_by_static`) and the active route's marks: narrow stretches (amber dashed) and doors (cyan rings,
 dashed for glass doors; tooltip) from the route GeoJSON's `narrow_m` / `doors`. In orange: the detour being driven
 around an obstacle (solid; `detour_latlon`, up to where it rejoins the route) or a long re-route waiting for the
-operator (dashed; `long_reroute.path_latlon`).
+operator (dashed; `long_reroute.path_latlon`). In white: the controller's local plan. From zoom 20 on, the robot's body at
+its real size. The map zooms in to level 24; the tiles end at level 19 (20 for the photo) and are enlarged from there.
 
 **«Capas»** (one button, top right; preferences in `localStorage.navLayers3`):
 
 - **«Fondo»**: ONE of «Mapa del robot» (the map version's tiles), «Foto aérea (PNOA)», «OSM» (online OSM tiles, only
   when the GUI runs with `osm_online`) or «Ninguno». With any background but «Ninguno», the offline OSM layer
   (`osm.geojson`: footways and buildings) is drawn on top.
-- **«Caminos del robot»** (on by default): the path graph described above. Turning it off only clears the drawing;
-  destinations still snap to the paths and routes still follow them.
+- **«Por dónde puede ir»** (on by default): the confidence map described above. Turning it off only clears the drawing;
+  destinations still snap to it and routes still follow it.
+- **«Caminos supuestos desde el aire»** (when the map version has the layer `air`), in blue: paths of the whole campus known only
+  from above (aerial photo, aerial LiDAR, OSM). Over the confirmed map it shows only where that one has no way; alone, all
+  of them, to compare. Routes use them only when the route manager runs with `planner: air`, and with the permission for
+  ground not driven.
 - **«Puntos marcados»**: one toggle; in «Avanzado» also per-kind filters («Laboratorio», «Entradas», «Puertas»,
-  «Obstáculos», «Pasos estrechos», «Otros puntos»).
+  «Obstáculos», «Otros puntos»).
+- **«LiDAR (alrededor del robot)»** (off by default): what the live layer's near zone holds now within 5 m of the robot
+  (`/nav/live_traversability/near`, [nav_bringup.md](nav_bringup.md#live-traversability-layer-live_traversability_node-live_layerpy)),
+  as a 10 x 10 m image of 5 cm pixels, each coloured by the height of the lowest point there: below 0.3 m, 0.3-0.6,
+  0.6-0.9, above 0.9 m (what the robot would meet first: a box under a table shows as the box), each point grown by a
+  pixel with a dark rim (at the closest zoom a pixel is half a screen pixel: a single wall would fade into the map). It
+  includes the low objects seen while approaching that the sensor no longer sees beside the robot. The server subscribes to the topic and
+  sends the image (2 Hz, ~3 kB) only while some page shows the layer (Socket.IO `lidar` {on}).
 - **«Análisis (Avanzado)»**, «Avanzado» only: «Transitabilidad», «Cobertura de OSM» (OSM walkable ways colored
   driven / inferred / not driven, from `driven_cover` / `graph_cover`), «Ocupación local (completa)» (the whole live
   grid), «Rastro recorrido» (on by default), «Cubierto / interior» (`products/cover.geojson`), «Entradas de OSM»,
   «Rutas guía» (on by default).
 - **«Leyenda»**: lists exactly what is drawn (with the traversability classes when that layer is on).
 
+**Drawing a route** («Ir a ▾ → ✏️ Dibujar la ruta»): paint a line on the map with the mouse or a finger, in one or more
+strokes. The line (yellow) is a guide, not the route: the planner fits it to usable ground, keeps its order and goes
+round what is in the way ([nav_bringup.md](nav_bringup.md#route-manager-route_manager_node-grid_routerpy-route_corepy-missionpy));
+the route is the purple line, and the pieces of the drawing away from usable ground are drawn in red (the card says how
+many metres). Each stroke continues from the end of the line (the yellow dot); a stroke begun more than 40 px (60 px with a
+finger) away from it is joined to it by a straight dashed segment, which the card points out («Deshacer trazo» removes it).
+While drawing, the map moves with two fingers or the right mouse button, and the wheel zooms. Card while drawing:
+«ENVIAR RUTA», «Listo» (stop drawing, keep the route), «Deshacer trazo», «Borrar el dibujo» (and keep drawing); before
+the first stroke, «Cancelar». After «Listo»: «Seguir dibujando», **«Editar como paradas»** and «Descartar ruta».
+«Editar como paradas» turns the fitted route (not the raw strokes) into stops: its corners (Douglas-Peucker, 3 m; at most
+15 stops, the tolerance grows) and its end. From there it is a route with stops like any other (drag, insert on the line,
+remove, save); re-planned through them it moved at most 0.8-3.6 m from the fitted route on five test drawings of 52-357 m
+(measured 2026-12-18). «Deshacer» goes back to the drawing. When the permission for ground not driven would help, the card
+offers it. Leaving drawing: «Listo», «Cancelar» / «Descartar ruta», «Ir a» pressed again, or `Esc`.
+
 **PNOA aerial photo**: IGN WMS `https://www.ign.es/wms-inspire/pnoa-ma`, layer `OI.OrthoimageCoverage`, CC BY 4.0,
 attribution «PNOA cedido por © Instituto Geográfico Nacional de España». The GUI serves an offline cache
 `<map_root>/cache/pnoa/<z>/<x>/<y>.jpg` + `meta.json` at `/basemap/pnoa/{z}/{x}/{y}.jpg`; without a cache the browser
 asks the WMS itself (needs internet on the phone or laptop). Fetch or refresh it on a PC with internet (one request at
-a time, at least 1.2 s apart, generic client name, resumable: existing tiles are skipped; `basemap.py`):
+a time, at least 1.2 s apart, generic client name, resumable: existing tiles are skipped; `basemap.py`). It covers what the map
+version has and the limits of the campus. When the map has `web/perimeter.geojson`, the page shows the photo only inside the
+limits, and outside them the outlines of the cadastre (`web/parcels.geojson`):
 
 ```bash
 python3 -m nav_gui.basemap fetch --map-root <map_root> [--version <version>] [--pad-m 60] [--zmin 16] [--zmax 20] [--rate-s 1.2]
@@ -173,8 +245,11 @@ pan, zoom, search or preview pauses it; it comes back after 8 s unless the opera
 
 The card comes from the live state (`model.card()` on the server), unless the operator is in the middle of a step and
 the state is not urgent. While the operator prepares something else during a route, a one-line strip keeps the route's
-state and «Pausa» on screen. «⚑ Incidencia» is never in a card (it is always on screen). A view-only browser also gets
-«Tomar el control». Long texts are clamped to two lines on a phone, with «Más…».
+state and «Pausa» on screen. An urgent card that hides the operator's step says so («Tenías a medias: «X»…») and keeps
+that step's way out («Descartar el punto» and, with a name, «Guardar el punto»; «Descartar la ruta preparada»; «Dejar de
+dibujar»; «Dejar de elegir destino»); the step comes back when the urgent card goes. «Nuevo destino» pressed in an urgent
+card (narrow place) lets the picking take the card while that card stays the same. «⚑ Incidencia» is never in a card (it is always on screen). A view-only browser also gets
+«Tomar el control». Long texts are clamped to two lines on a phone (upright or sideways), with «Más…».
 
 | state | card | main button (others) |
 |---|---|---|
@@ -183,33 +258,37 @@ state and «Pausa» on screen. «⚑ Incidencia» is never in a card (it is alwa
 | hardware e-stop or lockout (`/status`), route running (urgent) | «Seta de emergencia pulsada» / «Bloqueo del controlador (lockout)»: motors unpowered, the route does not advance; turn the mushroom | «Pausa» (Cancelar ruta) |
 | the same with no route (not urgent: routes can be prepared) | «Seta de emergencia pulsada» | |
 | localization LOST / OUT_OF_MAP (urgent) | «Localización perdida» / «Fuera del mapa»: stopped, continues by itself when it is back | «Relocalizar» = map tool (Relocalización global, Cancelar ruta) |
-| navigation not running (urgent) | «Navegación no arrancada» | «Arrancar navegación» (confirm; only with mode control) |
+| navigation not running (not urgent since 2026-12-18: a point can be marked meanwhile) | «Navegación no arrancada» | «Arrancar navegación» (confirm; only with mode control) |
 | no localization data (urgent) | «Sin datos de localización» | (Relocalización global) |
 | joystick in use (urgent) | «El mando tiene el control» | (Cancelar ruta) |
-| dead-man released, route HELD (urgent) | «Mantén pulsado L2» | (Pausa, Cancelar ruta) |
+| dead-man released, route HELD (urgent) | «Mantén pulsado L2»; with two speeds «Mantén pulsado L2 o R2»: «L2 = despacio (0,3 m/s) · R2 = rápido (0,7 m/s)» with the gate's values | (Pausa, Cancelar ruta) |
 | other gate hold | «Retenida: <reason>», for example «Retenida: capa de obstáculos sin datos» | (Cancelar ruta) |
 | paused after a takeover, by «Pausa» or off the route | «Pausada: usaste el mando» / «Ruta en pausa» / «Robot fuera de la ruta» | «Reanudar» (confirm) (Cancelar ruta) |
-| blocked or no progress | «Bloqueado a N m: busco otra ruta en N s» / «Sin avance: busco otra ruta en N s» (countdown to the re-route on the graph, mission `reroute_in_s`) | (Pausa, Cancelar ruta) |
+| blocked or no progress | «Bloqueado a N m: busco otra ruta en N s» / «Sin avance: busco otra ruta en N s» (countdown to the re-route, mission `reroute_in_s`) | (Pausa, Cancelar ruta) |
 | stuck or no alternative **< 5 m from the goal** (the route manager's `reroute_min_remaining_m`, code `near_goal`) | «A N m del destino: ¿terminar aquí?» | «Terminar aquí» (`/api/finish` = cancel, logged as finished there) («Aceptar rodeo (N m)» when one waits, Pausa, Cancelar ruta) |
 | something on the destination itself, no re-route (code `goal_blocked`) | «Algo ocupa el destino (a N m)» | «Terminar aquí» (Pausa, Cancelar ruta) |
 | blocked, no re-route left (`blocked_no_alternative: wait`) | «Sin alternativa: toma el mando o cancela» / «Sin alternativa: el único camino al destino está bloqueado» (code `dest_blocked`): pass it with the joystick and press L2 again, pick another destination, or cancel; continues by itself if it clears | (Nuevo destino, Pausa, Cancelar ruta) |
 | blocked, the re-route found is much longer than what was left (> max(3 x remaining, remaining + 150 m); `no_alternative: long_reroute`) | «Rodeo muy largo (N m): ¿aceptar?» (urgent): the robot waits stopped, the re-route is drawn; accept it, pass with the joystick and press L2 again, or cancel; continues on the old route if it clears | «Aceptar rodeo» (Pausa, Cancelar ruta) |
+| stopped before a narrow place (`no_alternative: narrow_place`, urgent) | «Paso estrecho de N m a N m: crúzalo con el mando», the words of the preview: pass it with the joystick and press L2 again | «Terminar aquí» < 5 m from the goal (Nuevo destino, Pausa, Cancelar ruta) |
 | turning in place to the final heading | «Orientándose al rumbo final» | «Pausa» (Cancelar ruta) |
+| parking at the end of the route / leaving the spot first (mission PARKING / LEAVING) | «Aparcando en «X»» / «Saliendo del aparcamiento de «X»»: turns in front of the gap and backs in slowly; the joystick ends it | «Pausa» (Cancelar ruta) |
+| ended parked / not parked | «Ruta completada y aparcado» / «Ruta completada sin aparcar» + why («algo en medio de la maniobra», «localización poco precisa para el hueco» …): finish with the joystick | |
 | narrow-passage mode (route manager `narrow`) | «Modo estrecho» (+ «: parado» / «: rodeando dentro del paso»): along the center of the gap, slowly, no detours out of it; side clearance as «holgura N m a cada lado» or «muy justo: el robot apenas cabe» | «Pausa» (Cancelar ruta) |
 | narrow passage blocked (`block_narrow`) | «Modo estrecho: paso bloqueado a N m»: waits for it to clear, then another route; else the joystick or cancel | (Pausa, Cancelar ruta) |
 | stopped before a door (DOOR_WAIT) | «Esperando la puerta «X»»: distance, automatic / manual / glass, seconds waited; glass: the LiDAR may not see it | (Puerta abierta: cruzar, Pausa, Cancelar ruta) |
 | door not open after 30 s, or a glass door that is not automatic (urgent) | «La puerta «X» no se abre» / «Puerta «X»: confírmame que está abierta»: open it or check it and confirm (or release L2 and press it again) | «Puerta abierta: cruzar» (confirm) (Pausa, Cancelar ruta) |
 | crossing a door (DOOR_CROSSING) | «Cruzando la puerta «X»»: slowly and straight, no detours | «Pausa» (Cancelar ruta) |
 | waiting for localization | «Esperando localización para empezar» / «Parado: esperando localización» | (Pausa, Cancelar ruta) |
-| following or detour | «En marcha» / «Rodeando un obstáculo»: «45 / 136 m · quedan ~3 min · 0.48 m/s», progress bar; lines for dry run, a person near, an obstacle in front, degraded localization, the next door (and its width warning) | «Pausa» (Cancelar ruta) |
+| following or detour | «En marcha» / «Rodeando un obstáculo»: progress bar; lines for dry run and the next door (and its width warning). Speed, limit, its reason and what is left: the strip | «Pausa» (Cancelar ruta) |
 | armed and following but still for >= 3 s | «Parado: obstáculo delante» / «Parado: no avanza» (amber) | «Pausa» (Cancelar ruta) |
 | following in dry run | the same + an «EN SECO» line | «Pausa» («Armar (pausa y sigue)», Cancelar ruta) |
 | done | «Ruta completada» (+ «Rumbo final no aplicado: no hay sitio para girar en el sitio.» when the turn was skipped); stopped within 1.5 m of the end (code `goal_reached_near`): «Ruta completada (cerca del destino)» | |
 | failed or refused | «Ruta fallida: <reason>» / «Ruta rechazada: <reason>», and plainly what to do | «Reintentar» (the same route re-planned from where the robot is, as a preview) (Nuevo destino) |
 | canceled | «Ruta cancelada» | |
-| idle | «Listo»: «Toca el mapa donde quieras ir (mejor sobre un camino verde) o busca un edificio.» (+ battery line) | |
+| idle | «Listo»: «Toca el mapa donde quieras ir (mejor sobre la zona verde) o busca un edificio.» (+ battery line) | |
 | (operator) picking | «Toca el destino en el mapa» / «Ruta con paradas: toca las paradas en orden» | (Ruta con paradas or Deshacer, Cancelar) |
-| (operator) preview | «Ruta a X» / «Ruta con N paradas» / «Ruta guardada «X»»: «136 m · ~5 min · todo por caminos recorridos» (or «incluye N m por tramos no recorridos»); why this destination, adjusted points, «Hay una ruta en marcha: enviar esta la sustituye.», «Al llegar gira en el sitio hacia la flecha, si hay sitio.», doors and narrow stretches with their widths; the **stop list** (below) | armed: «ENVIAR RUTA»; disarmed: «ARMAR Y ENVIAR» (red, one confirmation) and «Enviar en seco» (Cambiar destino, + parada, Deshacer, Guardar, Descartar ruta) |
+| (operator) drawing, before the first stroke / with a line | «Dibuja la ruta sobre el mapa» (how to move the map) / «Ruta dibujada» (as a preview) | (Cancelar) / «ENVIAR RUTA» (Listo, Deshacer trazo, Borrar el dibujo) |
+| (operator) preview | «Ruta a X» / «Ruta con N paradas» / «Ruta guardada «X»»: «136 m · ~4 min con R2, ~9 min con L2 · todo por zona conocida» (one time with one speed; or «incluye N m por caminos no recorridos»); why this destination, adjusted points, «Hay una ruta en marcha: enviar esta la sustituye.», «Al llegar gira en el sitio hacia la flecha, si hay sitio.», doors and narrow stretches with their widths; the **stop list** (below) | armed: «ENVIAR RUTA»; disarmed: «ARMAR Y ENVIAR» (red, one confirmation) and «Enviar en seco» (Cambiar destino, + parada, Deshacer, Guardar, Descartar ruta) |
 | (operator) a place chosen while a multi-stop route is being built | «¿Añadir «X» a la ruta o ir solo ahí?» | «Añadir como parada» («Ir solo aquí (sustituye la ruta)», Cancelar) |
 | (operator) relocalizing | «Relocalizar: toca dónde está el robot» → «Ahora toca hacia dónde mira el robot» → «Posición y rumbo marcados» | «Enviar pose» (Sin rumbo, Cancelar) |
 | (operator) marking or editing a point | «Nuevo: <kind>» / «Editar «X»»: name, kind, door type and glass, building, door width (+ warning) | «Guardar punto» (Borrar, Cancelar) |
@@ -217,31 +296,37 @@ state and «Pausa» on screen. «⚑ Incidencia» is never in a card (it is alwa
 
 In the simulation, «Avanzado» also offers «Recolocar robot aquí (simulación)» in the failed, no-alternative, blocked
 and no-progress cards. With a critical battery (red), the idle card says «Batería crítica: carga el robot antes de
-salir» and a running route «Batería crítica (V): vuelve al laboratorio.»; both cards then offer «Volver al lab». The ETA is
-the remaining length / (max(limit, 0.3 m/s) x 0.85); speeds below 0.03 m/s show 0.00.
+salir» and a running route «Batería crítica (V): vuelve al laboratorio.»; both cards then offer «Volver al lab». Speeds
+below 0.03 m/s show 0.00.
 
 ### Destinations and routes
 
 **Destinations never fail silently.** Every point (tap, stop, building entrance, marked point) is snapped by the
-server to the usable path graph with the planner's own rule (`route_core.GraphRouter.snap` =
-`routing.RoutePlanner.snap`: driven edges only, or driven + inferred with the option; main component). The map shows
-the snapped point (colored circle on the path, thin dashed connector from the tap, distance label from 3 m):
+server to the usable ground with the planner's own rule (the router's `snap`: known ground only, or also the ground seen
+but never driven with the option; connected to the driven ground). The map shows
+the snapped point (colored circle on it, thin dashed connector from the tap, distance label from 3 m):
 
 - up to `max_snap_m` (15 m, the route manager's own limit): silently;
-- up to `snap_max_m` (100 m, launch arg): adjusted and flagged in the card («Parada 2: la marcaste a 61 m del camino
-  recorrido más cercano; se ajusta a ese punto»), so the operator sends it or drags the marker;
-- farther: refused, naming the point («… demasiado lejos. Ponla más cerca de un camino verde…»).
+- up to `snap_max_m` (100 m, launch arg): adjusted and flagged in the card («Parada 2: la marcaste a 61 m de la
+  zona conocida; se ajusta al punto más cercano»), so the operator sends it or drags the marker;
+- farther: refused, naming the point («… demasiado lejos. Ponla más cerca de la zona verde…»);
+- outside the limits of the campus (the red line): refused, even next to known ground («… está fuera del límite de la
+  universidad…»). The autonomy does not leave them; by joystick the robot can, and it has to come back in to plan again.
 
-The robot is checked too («El robot está a 23 m del camino recorrido más cercano (máx. 15 m): acércalo con el mando (L1
-+ stick) o relocalízalo si su posición en el mapa está mal.»). The route manager receives the snapped points; its own
+The robot is checked too («El robot está a 23 m de la zona conocida (máx. 15 m): acércalo con el mando (L1
++ stick) o relocalízalo si su posición en el mapa está mal.»), also when it is near but would have to cross ground the map
+does not let it drive («… en medio hay suelo por donde el mapa no deja pasar…»). The route manager receives the snapped points; its own
 errors also name the point (structured `routing.RouteError` code and point, mission feedback `code` / `error`). On a
 desktop, hovering while picking previews the snapped point (`/api/snap`).
 
 **Toolbar**:
 
-- **«📍 Ir a»** = one destination; its «▾» menu: «📍 Un destino», «〰 Ruta con paradas» (each tap adds a numbered,
-  draggable stop in order, the preview updates after each), «🏢 Edificio o punto…» (the search box), «⭐ Ruta
-  guardada…».
+- **«📍 Ir a»** = one destination (pressed again, it leaves picking or drawing); its «▾» menu: «📍 Un destino», «〰 Ruta
+  con paradas» (each tap adds a numbered, draggable stop in order, the preview updates after each), «✏️ Dibujar la ruta»
+  (above), «🏢 Edificio o punto…» (the search box, in the toolbar, with the cursor in it), «⭐ Ruta guardada ▸» (the saved
+  routes open right there, under it, with their length; choosing one loads it as «Cargar» does; «No hay rutas guardadas
+  todavía» when there are none; «Ver o borrar en «Rutas y puntos»…»). The menus scroll before they would cover STOP or
+  «⚑ Incidencia».
 - **Tap in idle = destination**: a tap on the map with nothing in progress starts a one-destination preview (not when
   it opens or closes a popup). A tap during a one-destination preview does not move it: «Cambiar destino» or drag the
   marker.
@@ -256,8 +341,8 @@ desktop, hovering while picking previews the snapped point (`/api/snap`).
 **Buildings** («Ir a este edificio» in a building's popup, or the search): the destination is the building's entrance
 when there is one (a marked `entrada` of that building first, then an OSM entrance node, main first, emergency and exit
 entrances skipped; the card says «Destino: entrada marcada «X»» / «Destino: entrada principal (OSM)» / «Destino:
-entrada (OSM)»). Otherwise it is the nearest point of a driven edge to the building outline: within 40 m «Destino: el
-camino recorrido junto al edificio (a N m).»; from 40 m to `snap_max_m` the title says «Lo más cerca posible: a N m de
+entrada (OSM)»). Otherwise it is the nearest point of the known ground to the building outline: within 40 m «Destino:
+junto al edificio (a N m).»; from 40 m to `snap_max_m` the title says «Lo más cerca posible: a N m de
 X»; farther, the building is refused. The entrance itself is snapped like any point.
 
 **Route editing**: the card lists the stops (number, label, «ajustada N m»; ↑ ↓ to reorder, drag on a desktop, ✕ to
@@ -272,13 +357,16 @@ in the stop list removes it). It travels as `final_yaw_deg` in the route GeoJSON
 place to it when the footprint swept by the turn is free in the live layer and the static map, else it skips it and
 says so ([nav_bringup.md](nav_bringup.md), mission ALIGNING). Saved routes carry no final heading.
 
-**Route options** («Opciones de ruta», «Avanzado»): «permitir tramos no recorridos» (inferred edges) and «Velocidad
-máx.» («la configurada», 0.2, 0.3, 0.4 m/s; sent as the goal's `max_speed`). «Operación» always sends driven paths only
+**Route options** («Rutas y puntos», «Avanzado»): «Permitir caminos no recorridos» (ground seen but never driven) and «Velocidad
+máx.» («la configurada», 0.2, 0.3, 0.4, 0.5 m/s; sent as the goal's `max_speed`). «Operación» always sends driven paths only
 and the configured speed.
 
 **Saved routes** (`<routes_dir>/<name>.json`, format `nav_gui_route/1`): the stops (lat/lon, as snapped), the planned
 line (lat/lon), the map version, length and `allow_inferred`. Loading re-plans the stops from where the robot is, on
-any map version; a file without stops falls back to its line, map-matched by the route manager. Edge ids are not
+any map version. It is then like any other plan: its stops are dragged, added («Editar paradas»: a tap on the map adds one at the
+end, a tap on the drawn line puts it in between) and removed, and «Guardar» with the same name replaces the file. While a
+route runs, «Cambiar la ruta» loads the stops that are left to edit them; the robot goes on with the old one until the new
+one is sent. A file without stops falls back to its line, map-matched by the route manager. Edge ids are not
 stored: they cannot hold partial edges (a stop inside an edge would read as a full traversal); older files with
 `edge_ids` still load by their stops. Saving («Guardar» in the preview) is «Avanzado» only; the list in the folded
 section offers «Cargar» and «🗑» in both views.
@@ -290,7 +378,7 @@ confirmation explaining it) with «Enviar en seco» beside it. While a dry-run r
 sigue)» in the card, or «Robot») takes one confirmation; then the server pauses the route, arms (retrying every 0.25 s
 while the gate still sees the route driven, up to 4 s) and resumes it, all in one request (`/api/arm_and`); if arming
 fails, the route goes on in dry run as it was. Sending asks for confirmation only for long routes (> 500 m) or routes
-with not-yet-driven edges.
+over ground not driven yet.
 
 The server keeps the last route sent (request, the page's description of it, who and when; Socket.IO event `lastgo`),
 so «Reintentar» works after a reload and in any browser.
@@ -309,13 +397,16 @@ security (no authentication).
 ### Husky status
 
 `/status` (husky_msgs/HuskyStatus at 1 Hz from husky_base, read as raw bytes: husky_msgs is not needed). Battery in the
-header «🔋 25.6 V · 80 %»: low (amber) when the MCU's charge estimate is < 30 % or the voltage < 24.0 V; critical (red,
+header in volts, «🔋 25.6 V»: low (amber) when the MCU's charge estimate is < 30 % or the voltage < 24.0 V; critical (red,
 blinking; see the card lines above) when < 20 % or < 23.2 V. Sources: Clearpath husky_base `husky_diagnostics.cpp`
 (LOWPOWER_WARN 0.3, LOWPOWER_ERROR 0.2; its UNDERVOLT_WARN 19 V / ERROR 18 V are the MCU's protection, far too late for
 the way back) and 24 V lead-acid resting-voltage tables (12.0 V per block ≈ 25-30 %, 11.6 V ≈ empty; under load it
 sags a few tenths, so the limits are conservative). Measured on 2026-11-30: 27.1 V (100 %) at the start, 26.2 V after
-30 min of driving, 25.2 V (61 %) at the end of the night outing. The hardware e-stop is a red «SETA» chip and a card.
-«Detalles → Husky (/status)» lists battery, e-stop / lockout, driver and motor temperatures (warning 50 / 65 °C,
+30 min of driving, 25.2 V (61 %) at the end of the night outing. The percentage is not shown to the operator because it does
+not measure the charge: it follows the voltage and is already 100 % at 26 V (2026-12-04: 213 Wh taken out of 480, and still
+100 %), so the warnings may come late. «Detalles» gives it as not reliable, with the energy taken since the GUI started
+(volts x the three currents). The hardware e-stop is a red «SETA» chip and a card.
+«Detalles → Husky» lists battery, e-stop / lockout, driver and motor temperatures (warning 50 / 65 °C,
 critical 60 / 80 °C, husky_base), currents and the faults (lockout, current limit = critical; timeout, ROS pause, no
 battery = warning). Thresholds: `husky.py`.
 
@@ -324,21 +415,22 @@ battery = warning). Thresholds: `husky.py`.
 State remembered per browser (`localStorage.navSections`). Anything that matters now is in the card even when its
 section is folded.
 
-- **«Opciones de ruta»** (title «Rutas guardadas y puntos» in «Operación»): route options, saved routes, guide routes,
-  marked points with go / edit / delete.
-- **«Robot»**: «Modo actual» (for example «Navegar · en seco»), the modes «Grabar mapa» / «Localizar» / «Navegar» /
-  «Parar todo», arming, «🎯 Relocalizar en el mapa», «Relocalización global», «Mapa cargado», the simulation tools,
-  «Control de esta página»; ⓘ per group. «Operación» shows only «🎯 Relocalizar en el mapa».
-- **«Detalles»** («Avanzado»): «Orden» / «Real» / «Límite» speeds, «σ pos.», chips for the dead-man, the joystick and
-  the gate («limitador: …», its reason taken from the route's state), every "why" reason, a «Localización» block (σ
-  xy / yaw, map distance, registrations ok / failed, last lock with its score, last prior, a 60 s σ xy sparkline) and
-  «Husky (/status)».
-- **«Depuración»** («Avanzado»): FAST-LIO, localization, map session, host CPU, disks, traffic, «CPU por nodo»,
-  «Copiar diagnóstico», «Guardar incidencia», «Descargar» and the raw event log («Eventos», English ROS event lines).
+- **«Rutas y puntos»**: saved routes, and marked points with go / edit / delete; in «Avanzado» also the route options and
+  the guide routes.
+- **«Robot»**: «🎯 Relocalizar en el mapa»; in «Avanzado» also «Relocalización global», the simulation tools, arming («En seco o
+  armado») and the control («Quién manda»); ⓘ per group.
+- **«Detalles»** («Avanzado»): a table with the speeds (ordered, real, limit of the configured one), the map loaded and the
+  localization (σ xy / yaw, map distance, registrations ok / failed, last lock with its score, last prior, a 60 s σ xy
+  sparkline), chips for the trigger, the joystick and the gate («limitador: …», its reason taken from the route's state),
+  every "why" reason, and «Husky».
+- **«Arranque»** («Avanzado»): «Modo actual» and the modes «Grabar mapa» / «Localizar» / «Navegar», with «Parar todo» apart.
+  Their confirmations warn when a route is running, and the section is always folded when the page loads.
+- **«Depuración»** («Avanzado»): FAST-LIO, map session, host CPU, disks, traffic, «CPU por nodo», «Copiar
+  diagnóstico», «Descargar» and the raw event log («Eventos», English ROS event lines).
 
 ### Guide routes
 
-«Rutas guía (conducción manual)» (called reference routes in the code and files): lines drawn to drive BY HAND with the
+«Rutas guía (para conducir tú)» (called reference routes in the code and files): lines drawn to drive BY HAND with the
 joystick, for example through paths not mapped yet while recording; the robot never follows them (they are never sent
 to the planner). GeoJSON lines (lat/lon) in `<map_root>/annotations/reference_routes/*.geojson` (next to the marked
 points, shared by all versions, at most 2 MB each; `deploy/push_to_robot.sh` copies new and newer files both ways) or
@@ -354,19 +446,37 @@ puts the simulated robot where you tap (then its heading) through the simulator'
 
 ### Keyboard, phone, language
 
-- **Keyboard** (desktop): `Esc` = STOP, always, except inside text fields (in the point form's fields Esc cancels the
-  edit); `Ctrl+Z` = undo a route edit; `Supr` = remove the selected or last stop.
-- **Phone** (<= 760 px): map on top (at least 54 % of the height), the panel as a bottom sheet starting with the card
-  (primary button visible without scrolling), STOP in the map's corner (never over another control), 44 px touch
-  targets, toasts at the top; the zoom buttons, the edit banner and the header view switch are hidden.
+- **Keyboard** (desktop): `Esc` closes whatever is open over the page (the boxes above, a popup of the map), then leaves
+  the step on the map (marking a point: discarded, asking first when it has unsaved changes, and «Cancelar» there keeps it
+  and is no STOP; choosing a destination or stops, drawing: out, a route already previewed stays; relocalizing), then a
+  text field; with nothing of that it is STOP, whatever has the focus. After closing something while a route runs, the page
+  says «Pulsa Esc otra vez para el STOP». An explanation under the mouse does not count as open. `Ctrl+Z` = undo a route
+  edit; `Supr` = remove the selected or last stop.
+- **Mouse**: the left button drags the map (draws, while drawing); the right button always moves the map and opens no
+  menu; it marks nothing (2026-12-18; points only from «✚ Marcar ▾»).
+- **Phone** (<= 760 px) **and a touch tablet held upright** (up to 1100 px wide): map on top (at least 54 % of the
+  height), the panel as a bottom sheet starting with the card (primary button visible without scrolling: on a phone it
+  comes right under the card's title, before its lines, stops and other buttons; a point's form stays before
+  «Guardar»), STOP in the map's corner (never over another control), 44 px touch targets, toasts at the top; the zoom
+  buttons and the edit banner are hidden.
+- **Touch screen held sideways** (tablet, or a phone wider than 760 px; 2026-12-18): the desktop layout, map left and
+  the side panel with the card right (the card never covers the map; its main button right under its title, as on a
+  phone), with every tap target of 44 px (zoom buttons included), the search box behind 🔍 so the toolbar keeps one
+  row, the «Capas» panel below the toolbar's rows and the menus clear of STOP, «⚑ Incidencia», «Seguir robot», the
+  scale and the map credits; map popups open clear of the toolbar (on any touch screen). A phone sideways also hides
+  the logo and the zoom buttons, shows «Lab» and clamps long card texts behind «Más…». Chosen by CSS media queries on
+  `(pointer: coarse)` (a finger as the main pointer) and the orientation, so a laptop with a mouse keeps the desktop
+  layout, even with a touch screen.
+  Measured in headless Chrome with touch emulation at 1180x820, 1024x768, 1366x1024, 1280x720, 960x540, 820x1180,
+  768x1024 and 844x390; not yet on a real tablet.
 - **Spanish only** for the operator: the card and the "why" list come from codes (`model.card()`, `explain()`, mission
   `code` / `stuck` / `error`, gate reasons); command results are worded in Spanish by `app.wording()`, with the stack's
   own (English) service message kept as `detail` (API log, «Depuración»).
 
 ### Marked points (POIs): stored with the map
 
-Entrances, doors (for example automatic glass doors), the lab and anything else are marked from the GUI («✚ Marcar ▾»,
-«✚ Marcar punto o puerta», right click or long press on the map) and **remembered in the map for everyone**:
+Entrances, doors (for example automatic glass doors), the lab and anything else are marked from the GUI («✚ Marcar ▾»;
+not with the right button or a long press on the map since 2026-12-18) and **remembered in the map for everyone**:
 `<map_root>/annotations/pois.json` (`umh_map_builder/annotations.py`, format `umh_annotations/1`, atomic writes,
 shared by all map versions; launch arg `annotations_dir`). Each point: stable `id` (`lab_arvc`, `p_<time>_<hex>`),
 `name`, `kind`, `lat` / `lon`, `map_version`, `x` / `y` (that version's map frame), optional `yaw_deg`, **`anchors`** =
@@ -378,9 +488,9 @@ within 60 m: `session`, `stamp`, `dx` / `dy` in the keyframe's frame, `kf_yaw_de
 |---|---|---|
 | `entrada` | «Entrada» | a building's entrance: preferred destination for that building |
 | `puerta` | «Puerta» | a door: the route manager stops ~1.2 m before it, waits for it to open and crosses slowly and perpendicular ([nav_bringup.md](nav_bringup.md)) |
-| `estrecho` | «Paso estrecho» | narrow zone, `radius_m` 0.5-50 (default 5), amber dashed circle: routes through it run in the route manager's narrow-passage mode |
 | `obstaculo` | «Obstáculo» | drawn in red for everyone; the planner does not use it |
-| `home` | «Laboratorio» | the lab's parking spot: where «Volver al lab» goes |
+| `home` | «Laboratorio» | the lab's parking spot: where «Volver al lab» goes; with its heading (`yaw_deg`) the route manager parks there and leaves it by itself ([nav_bringup.md](nav_bringup.md), Parking) |
+| `aparcamiento` | «Aparcamiento» | another parking spot (`yaw_deg` needed; marking it from the GUI is not there yet). Editing a parking spot from the form keeps its heading |
 | `punto` | «Punto» | any other place |
 
 **Doors**: `lat` / `lon` = the doorway center; `ends` [[lat, lon], [lat, lon]] = its two sides, `width_m`,
@@ -401,7 +511,8 @@ in both views.
 
 **Editing** is an explicit mode: a banner over the map «✎ Editando: «X» · sin guardar — …» (or «✚ Nuevo: <kind>»)
 with «Guardar» / «Cancelar», the saved position as a dashed orange ring, the edited marker pulsing. Leaving with
-unsaved changes (another tool, another point) asks «¿Descartar los cambios de «X»?»; Esc in its name field cancels.
+unsaved changes (another tool, another point, `Esc`) asks ««X» tiene cambios sin guardar. ¿Descartarlos? Aceptar: se
+descartan. Cancelar: sigues editándolo.»; without changes, `Esc` cancels at once.
 
 **Across map versions**: the GUI reads only the shared `<map_root>/annotations/pois.json` and places each point on its
 own map version at display time: a point marked on another version is re-projected through its keyframe anchors
@@ -433,8 +544,7 @@ failed requests) are POSTed to `/api/client_log` and logged the same way (a line
 snapshot, recent events, the last 60 API log lines and the page's own state (card, preview, client errors) from
 `/api/diagnostics`.
 
-**«⚑ Incidencia»** (always on screen above STOP, and «Guardar incidencia» in «Depuración»; any browser, no control
-needed): one tap saves at once and the toast offers «Añadir nota» for 10 s (`/api/incident_note` {id, note}). The same
+**«⚑ Incidencia»** (always on screen above STOP; any browser, no control needed): one tap saves at once and the toast offers «Añadir nota» for 10 s (`/api/incident_note` {id, note}). The same
 snapshot goes to `<log_dir>/incident_<YYYYmmdd_HHMMSS>.json`, then to the black box ([nav_blackbox.md](nav_blackbox.md)):
 with a note, a std_msgs/String on `/blackbox/mark` (a manual incident whose summary carries the note; param
 `~incident_mark_topic`); without one (or with nobody listening), its service `/blackbox/save_incident`
@@ -448,8 +558,8 @@ browser ── HTTP: page, /static (vendored JS/CSS, 1 h cache), /map/<version>/
    │             immutable per version build), /basemap/pnoa/..., /api/* (REST, JSON {success, message (Spanish), [code], ...})
    └─ Socket.IO (threading; websocket or long polling; ping 5 s / timeout 5 s; emitted only while a browser is connected)
 nav_gui_node (rospy) = app.py (Flask app, Emitter, command wording, API log, control checks, arm orchestration) +
-   ros_backend.py (topics, services, action, TF, the version's path graph) + model.py (state, "why", card, payloads) +
-   goals.py (destinations snapped to the graph) + pois.py (marked points, umh_map_builder.annotations) + control.py
+   ros_backend.py (topics, services, action, TF, the route manager's planner) + model.py (state, "why", card, payloads) +
+   goals.py (destinations snapped to the usable ground) + pois.py (marked points, umh_map_builder.annotations) + control.py
    (control ownership) + husky.py (/status) + refroutes.py (guide routes) + apilog.py + livemap.py (occupancy PNG)
    + routes_store.py + modes.py (robot.launch) + health.py (CPU, disks) + basemap.py (PNOA cache)
 ```
@@ -458,8 +568,8 @@ nav_gui_node (rospy) = app.py (Flask app, Emitter, command wording, API log, con
 |---|---|
 | `nodes/nav_gui_node` | entry point: ROS back end, or `--dummy` (demo without ROS); uses the system Flask, else the overlay's `pydeps_gui` ([deployment.md](deployment.md)) |
 | `src/nav_gui/app.py` | Flask + Socket.IO app, map files, REST, Spanish wording of the command results, API log hooks, `Emitter` (diffing, rates, traffic counter) |
-| `src/nav_gui/model.py` | `NavModel` (inputs -> payloads), `explain()` (the why list), `card()` (the action card of the live state), trail, event log, `clean()` (JSON-safe) |
-| `src/nav_gui/goals.py` | `Destinations`: points snapped with `route_core.GraphRouter.snap`, adjusted / refused / robot checks, Spanish notes |
+| `src/nav_gui/model.py` | `NavModel` (inputs -> payloads), `explain()` (the why list), `card()` (the action card of the live state), `vitals()` (the strip over it), trail, event log, `clean()` (JSON-safe) |
+| `src/nav_gui/goals.py` | `Destinations`: points snapped with the planner's own rule (`grid_router.load_router(...).snap`), campus limits, adjusted / refused / robot checks, Spanish notes |
 | `src/nav_gui/pois.py` | marked points on `<map_root>/annotations/pois.json` (anchors, re-projection, lab seeds, tombstones, door type / glass / width check) |
 | `src/nav_gui/control.py` | `ControlLease`: which browser has the control (token, take / release / activity, timeout and grace) |
 | `src/nav_gui/husky.py` | husky_msgs/HuskyStatus parse / serialize (no husky_msgs needed), levels and thresholds, `HuskyStatusMsg` (minimal genpy class for the simulator) |
@@ -470,7 +580,7 @@ nav_gui_node (rospy) = app.py (Flask app, Emitter, command wording, API log, con
 | `src/nav_gui/basemap.py` | PNOA aerial photo: tile maths, the offline cache `<map_root>/cache/pnoa/` (fetch CLI), what the page is told |
 | `src/nav_gui/modes.py` | robot.launch start / stop: `process` (no sudo), `systemd` (proposal), `none` |
 | `src/nav_gui/health.py` | CPU per ROS node (also used by `lidar_localization/tools/cpu_monitor.py`), disks |
-| `src/nav_gui/ros_backend.py`, `dummy_backend.py` | back ends (the demo scripts takeovers, dead-man, localization, navigation off, robot position) |
+| `src/nav_gui/ros_backend.py`, `dummy_backend.py` | back ends (the demo scripts takeovers, the trigger held, localization, GNSS, navigation off, robot position) |
 | `templates/index.html`, `static/js/nav.js`, `static/css/nav.css` | the page (ES5, no build step) |
 | `static/js/strings_es.js` | **every Spanish text of the controls** (help, labels, why unavailable, confirmations, ⓘ): review and edit them here |
 | `static/css/theme.css`, `static/js/ui-core.js`, `static/js/socket.io.min.js`, `static/arvc_logo.png` | copies from `multispectral_acquire_gui` (husky_backport f3c9650; keep in sync by hand; not edited here) |
@@ -482,14 +592,14 @@ nav_gui_node (rospy) = app.py (Flask app, Emitter, command wording, API log, con
 **Map files**: the GUI serves one map version's `<version>/products/web/` (built by `umh_map_build.py products`, or
 alone with `products --web-only`; contents in [traversability_and_paths.md](traversability_and_paths.md), outputs
 table): XYZ tiles z16-19 (palette PNG, unknown transparent; zooming out keeps the highest-priority class in each pixel
-so obstacles survive), `path_graph.geojson`, `osm.geojson` (buildings with their goal on the nearest driven edge,
-footways with their coverage by the graph, `entrance` nodes with the building whose outline is within 3 m) and
+so obstacles survive), `path_graph.geojson`, `osm.geojson` (buildings with their goal on the nearest known ground,
+footways with how much of them the robot knows, `entrance` nodes with the building whose outline is within 3 m) and
 `meta.json`. Tiles are served as immutable, GeoJSON gzipped from memory, `meta.json` uncached, and a missing tile as an
 empty PNG. A version without `products/web` shows a warning and no background. OSM is display and goal picking only:
-routes always come from the path graph.
+routes always come from the confidence map (`products/navgrid`), or from the path graph in a version without it.
 
-**Map version**: the GUI shows ONE map version (launch arg `map_version`, default `LATEST`; «Robot → Mapa cargado»,
-subtitle and footer in «Avanzado»). To use another, restart the GUI with `map_version:=<version>` (and the navigation
+**Map version**: the GUI shows ONE map version (launch arg `map_version`, default `LATEST`; subtitle and «Detalles» in
+«Avanzado»). To use another, restart the GUI with `map_version:=<version>` (and the navigation
 with the same version). A mismatch with the route manager's version is reported in the event log («El gestor de rutas
 usa el mapa X (GUI: Y)»). No switching at run time.
 
@@ -497,7 +607,7 @@ usa el mapa X (GUI: Y)»). No switching at run time.
 
 | | |
 |---|---|
-| subscribed | `/localization/status`, `/localization/pose` (σ; also the pose when there is no TF), `/localization/events`, TF `map -> base_link` (4 Hz polling) and `map -> <grid frame>`, `/gnss/fix` (pose in `mode:=record`), `/nav/route_manager/status` (with `code`, `error`, `stuck`), `route_geojson`, `events`, `/nav/cmd_gate/state`, `/nav/live_traversability/grid`, `/joy_teleop/joy`, `/joy_teleop/cmd_vel`, `/odometry/wheel_fixed`, `/odometry/fastlio` (FAST-LIO rate), `/map_session_logger/status`, `/status` (husky_msgs/HuskyStatus, subscribed as `rospy.AnyMsg` and parsed by `husky.py`; param `~husky_status_topic`); param `/nav/route_manager/routing` (the same snapping and usability rules) |
+| subscribed | `/localization/status`, `/localization/pose` (σ; also the pose when there is no TF), `/localization/events`, TF `map -> base_link` (4 Hz polling) and `map -> <grid frame>`, `/gnss/fix` (its quality; the pose in `mode:=record`), `/nav/route_manager/status` (with `code`, `error`, `stuck`), `route_geojson`, `events`, `/nav/cmd_gate/state`, `/nav/live_traversability/grid`, `/nav/live_traversability/near` (only while a page shows «LiDAR»; param `~near_topic`), `/joy_teleop/joy`, `/joy_teleop/cmd_vel`, `/odometry/wheel_fixed`, `/odometry/fastlio` (FAST-LIO rate), `/map_session_logger/status`, `/status` (husky_msgs/HuskyStatus, subscribed as `rospy.AnyMsg` and parsed by `husky.py`; param `~husky_status_topic`); param `/nav/route_manager/routing` (the same snapping and usability rules) |
 | services / action | `/nav/route_manager/plan_route`, `door_confirm`, `accept_reroute`, `pause`, `resume`, `follow_route` (action; an immediate refusal is reported back; cancel = an empty GoalID on its cancel topic, which also cancels a goal of an earlier GUI; a final heading goes as the route GeoJSON's `final_yaw_deg`, the speed option as the goal's `max_speed`); `/nav/cmd_gate/set_stop`, `set_armed` (SetBool); `/localization/relocalize`; `/blackbox/save_incident` (when running) |
 | published | `/initialpose` (relocalization prior, σ 3 m / 20°: params `~prior_sigma_m`, `~prior_sigma_yaw_deg`), `/blackbox/mark` (incident with a note); simulation only (`sim:=true`): `/sim/command` `{"teleport": ...}` |
 
@@ -525,7 +635,7 @@ never does.
 | `door_confirm` | POST: the door the robot waits for is open | yes |
 | `accept_reroute` | POST: take the long re-route the route waits for | yes |
 | `sim/teleport` | POST {lat, lon, yaw_deg}; simulation only | yes |
-| `incident` | POST {note, card}: «Guardar incidencia» | |
+| `incident` | POST {note, card}: «⚑ Incidencia» | |
 | `incident_note` | POST {id, note} | |
 | `control` | GET state; POST {action: take \| release \| ping} | |
 | `diagnostics` | GET | |
@@ -535,7 +645,8 @@ never does.
 connected): `full` (on every (re)connection), `live` (with the card; at most 2 Hz while something changes, keepalive
 5 s), `route`, `trail`, `event`, `occ` (1 Hz), `health` (every 5 s), `mode` (on change), `control` and `control_lost`,
 `hb` (1 s heartbeat for the page's stale watchdog), `lastgo` (the last route sent, for «Reintentar» in any browser),
-`sync` {what: pois \| routes \| refs} (reload that list).
+`sync` {what: pois \| routes \| refs} (reload that list), `lidar` (2 Hz, only to the pages that sent `lidar`
+{on: true}: the «LiDAR» layer, `livemap.lidar_payload`).
 
 **Modes and arming.** On the robot (`nav_gui.service`, `mode_control:=systemd`) the GUI uses the services of the web
 manager: «Localizar» = `slam`, «Navegar» = `slam` + `autonomy`, «Parar todo» stops both; going back from «Navegar» to
@@ -569,7 +680,7 @@ husky_nav_setup && roslaunch nav_gui nav_gui.launch
 | `mode_log_dir` | `/home/administrator/nav_ws/logs` | robot.launch logs (`process`) |
 | `nav_args` | `allow_arm:=true` | extra robot.launch args for `mode:=nav` |
 | `osm_online` | `true` | offer the online OSM background |
-| `deadman_label` | `L2` | the dead-man's name in the texts |
+| `deadman_label` / `deadman_fast_label` | `L2` / `R2` | the names of the dead-men in the texts (the second one only when the gate has it) |
 | `sim` | `false` | simulation tools |
 
 The node respawns and runs with `OMP_NUM_THREADS=1`. It needs nothing else running (it shows what is there and can
@@ -620,13 +731,13 @@ python3 nav_gui/nodes/nav_gui_node --dummy --map-root <map_root> [--map-version 
 socket paths go there):
 
 ```bash
-python -m unittest discover -s nav_gui/test -p 'test_*.py'        # 25 unit tests (py3.8 and py3.12)
-python nav_gui/test/smoke_test_gui.py Demo                          # 19 smoke tests, demo back end + real use in Chrome
+python -m unittest discover -s nav_gui/test -p 'test_*.py'        # 40 unit tests (py3.8 and py3.12)
+python nav_gui/test/smoke_test_gui.py Demo                          # 24 smoke tests, demo back end + real use in Chrome
 NAV_GUI_SIM=http://127.0.0.1:5153 GUI_SMOKE_SHOTS=<dir> python nav_gui/test/smoke_test_gui.py Sim   # 10, against sim_run.sh
 python -m unittest discover -s umh_map_builder/test -p 'test_annotations.py'     # marked points (annotations)
 ```
 
-The demo smoke tests drive both views at phone and desktop size: help texts present for every visible control in
+The demo smoke tests drive both views at phone and desktop size, and a touch tablet sideways and upright: help texts present for every visible control in
 several states, layers, door A-B marking, obstacle, «⚑ Incidencia» + note, «Volver al lab», «Terminar aquí», the stale
 watchdog, sync between browsers, route editing, arming, control, Husky status, point edit mode, guide routes, failed
 route, narrow passages and doors, and STOP never overlapping another control (bounding boxes).
@@ -638,6 +749,8 @@ Closed-loop simulation on a PC:
 - **Traffic of one browser while driving**: 5.9 kB/s (the `live` event with the card and the Husky's status, ~1.5 kB at
   up to 2 Hz while something changes; `occ` PNG 120 x 120 palette, ~0.17 kB at 1 Hz in the simulation, estimated
   2-5 kB with a real live layer; `trail`, `health`); less with the robot still (`live` only on changes, keepalive 5 s).
+  The «LiDAR» layer adds ~6-7 kB/s while shown (2.9-3.6 kB per image on the near zones of the lab bags of
+  2026-12-16, 20 000-37 000 points; 8 ms of CPU per image).
   Several browsers each get the same broadcast. Target < 50 kB/s: met by ~8x.
 - **One-time per browser**: page + JS/CSS ~0.4 MB (logo 125 kB, Leaflet 150 kB, cached 1 h), the map tiles of the
   viewed zooms (~1.1 MB for the whole campus, cached for good), the graph and OSM GeoJSON (sent gzipped, tens of kB).
@@ -649,7 +762,7 @@ Closed-loop simulation on a PC:
 - **Not run on the robot**: WiFi behavior (the Socket.IO client falls back to long polling if websockets fail), the
   phone in sunlight, the real joystick layout (verify above), the dead-man stop latency when the controller is
   switched off or out of range (runbook test), long press, ⓘ and the bottom sheet on real phones (iOS Safari:
-  `100dvh`, long press = marking a point; only headless Chrome so far), two operators with the control lease over the
+  `100dvh`; only headless Chrome so far), two operators with the control lease over the
   robot's WiFi.
 - **To verify on the robot**: the HuskyStatus fields and thresholds (battery under load, the e-stop flag and the 5.7 V
   driver voltage with the mushroom pressed), the final turn in place with the real TEB (`TebAlign`; validated only in
@@ -657,7 +770,11 @@ Closed-loop simulation on a PC:
 - **Narrow-passage mode and doors** are validated only in the kinematic simulation; how close to the parking spot
   «Volver al lab» gets waits for a robot test. A glass door that is not automatic always needs the operator («Puerta
   abierta: cruzar» or a fresh L2 press).
-- **Esc** stays STOP everywhere (safety first); only in the point form's text fields does Esc cancel the edit.
+- **Tablet and phone with a finger** (2026-12-18): their layouts are measured only in headless Chrome with touch
+  emulation, not on a real tablet; a phone sideways (390 px tall) leaves a short map, the menus scroll there.
+- **Esc** is STOP with nothing open and no step under way on the map; otherwise it closes or leaves that first (2026-12-17:
+  a «?» box closed with Esc latched a STOP, and after ticking a box or using a list Esc did nothing at all; 2026-12-18: Esc
+  while marking a point latched a STOP and left the point there).
 - **Camera thumbnail** not available: the cameras GUI (`multispectral_acquire_gui`) only exposes continuous MJPEG
   streams (`/stream/<name>`, up to 800x600 at the camera rate), no single-frame snapshot endpoint; a
   `/snapshot/<name>` (last JPEG) there would make a cheap thumbnail possible.

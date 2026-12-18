@@ -15,7 +15,7 @@ python $B add --map-root <map_root> <session dir> [...] [--parent <version>] [--
 python $B info --map-root <map_root>                                   # versions, parents, sessions, summaries
 python $B anchor --map-root <map_root> [<version>] [--out t.json]      # T_etrs89_map of an existing version (read-only)
 # planner products of a version (default LATEST), see traversability_and_paths.md
-python $B products --map-root <map_root> [<version>] [--config <products yaml>] [--graph-only | --web-only]
+python $B products --map-root <map_root> [<version>] [--config <products yaml>] [--graph-only | --navgrid-only | --web-only]
 ```
 
 | option | |
@@ -27,6 +27,7 @@ python $B products --map-root <map_root> [<version>] [--config <products yaml>] 
 | `--products`, `--products-config <yaml>` | `build` / `add`: also build the products of the new version |
 | `--reuse-loops <version>` | `build`: re-use the verified loops of that version among identical sessions (same fingerprint), no candidate verification; for rebuilding with other graph parameters |
 | `--graph-only` | `products`: only rebuild the path graph (and the web map) from the existing product tiles |
+| `--navgrid-only` | `products`: only rebuild the navigation grid (and the web map) from the existing product tiles |
 | `--web-only` | `products`: only rebuild `products/web` (navigation GUI map, OSM layer) |
 
 Exit codes: 0 done; 2 no version written (`add` rejected, or nothing built); `anchor` 3 when the estimate is not
@@ -62,16 +63,18 @@ builds at idle priority (`chrt -i 0 nice -n 19 ionice -c3 python $B ...`).
      every jump of the RTK solution (fix minus odometry antenna moving > 0.3 m + 1 % of the distance between
      consecutive fixes, or a gap > 120 s: the 2024 O2 run has "fixed" fixes jumping 1.8-4 m with sigma 1.4 cm) ->
      `rtk0`, `rtk1`, ... Sigma from the NavSatFix covariance, floor 1 m (`gnss_sigma_floor_m`; RTK:
-     `gnss_rtk_sigma_floor_m` / `_up_m`, also 1 m, see below); status < 0 ignored; Huber kernel; at most one fix per
+     `gnss_rtk_sigma_floor_m` 0.1 m horizontal, `_up_m` 1 m, see below); status < 0 ignored; Huber kernel; at most one fix per
      5 s (30 s when standing) because receiver errors are correlated over tens of seconds (treating 1 Hz fixes as
-     independent would over-weight them ~5x). **RTK floor**: the reported 1-2 cm is not usable on the 2024 runs:
+     independent would over-weight them ~5x). **RTK floor**: the robot's network RTK agrees with the LiDAR odometry to 2.5-3 cm rms in 30-60 s windows,
+     hence 0.1 m; the 2024 runs need 1 m (`graph.gnss_rtk_sigma_floor_m: 1.0` in `--config`):
      after removing the group biases their RTK still disagrees with the loop-consistent trajectories by 0.12-0.16 m
      median / 0.3 m p95 (time stamps of the lab bags, assumed lever arm), so a small floor pulls each run onto its own
      RTK shape against the loops. O1-O3 built alone with floors 0.01 / 0.1 / 0.2 / 0.5 / 1.0 m: O loop residual median
      0.13-0.19 / 0.07-0.10 / 0.03-0.04 / 0.014-0.016 / 0.009-0.011 m, driven cells blocked (mostly "step": ground
      layers of different runs at different heights) 42 / - / 29 / 8 / 2.2 %; the vertical part matters most:
-     horizontal 0.1 / 0.3 m with vertical 1 m give 0.04-0.05 / 0.014-0.019 m and 4.3 / 2.8 %. Lower the floors for
-     runs with verified time sync once their `gnss_residual_bias_removed` (report) is at the cm level;
+     horizontal 0.1 / 0.3 m with vertical 1 m give 0.04-0.05 / 0.014-0.019 m and 4.3 / 2.8 %. Check a new
+     receiver or correction source with `gnss_residual_bias_removed` (report): the floor fits it when that is at the cm
+     level;
    - **bias priors**: horizontal 0 +- 2.5 m (`std`) / 5 m x sqrt(number of RTK segments) (`rtk`: base position
      unknown; the segment factor keeps a hopping session from weighing more); vertical from the reference DTM where
      the group has at least 3 observations on good DTM cells: altitude - (DTM + geoid N + antenna height above the
@@ -176,7 +179,10 @@ stay as they are.
   `umh_reference/1`): building footprints of the PNOA-LiDAR 3rd coverage (flight 2023-08, 0.5 m grid, from the LAZ
   tiles with `tools/aerial_buildings.py`), the ground DTM of the same flight (1 m, orthometric) with the geoid
   undulation (EGM2008 50.61 m), and PNOA-MA orthophoto tiles (flight 2024-06, 0.2 m); all CC BY 4.0 IGN. Each one is
-  optional; without the folder the build runs without `T_etrs89_map` and without DTM priors.
+  optional; without the folder the build runs without `T_etrs89_map` and without DTM priors. Two more files are for the
+  products only: the same orthophoto is evidence for the navigation grid and `perimeter.geojson` (the Catastro parcel
+  of the campus, one polygon in ETRS89 lat/lon) its limits
+  ([traversability_and_paths.md](traversability_and_paths.md#navigation-grid-navgridpy)).
 - **Horizontal**: the map's facade cells (0.4 m cells with static voxels over >= 1.5 m of height, 2.5-8 m above the
   ground, on a line with their neighbours, within 30 m of a trajectory; at least 400) scored by their distance to the
   building outlines (Gaussian, sigma 0.7 m) over shifts of +-8 m (0.4 m, then 0.1 m) and yaws of +-1.5 deg (0.25 deg),
@@ -186,7 +192,8 @@ stay as they are.
   (every 0.5 m, no voxel of the map more than 2.5 m above the ground within 1.1 m; at least 500) by the orthophoto's
   path contrast (brightness at 0.4 m against its 6 m surroundings). It is weak along the dominant path direction
   (east-west on the campus), so with footprints its shift is only reported (`checks.orthophoto`).
-- **Vertical** (`dz`): DTM + N - map ground (base_link - 0.074 m) under the open-sky points.
+- **Vertical** (`dz`): DTM + N - map ground (base_link - 0.132 m; maps whose sessions have the LiDAR 5.5 cm too high in
+  the URDF, up to v0008: `anchoring.base_height_m: 0.074`) under the open-sky points.
 - **Acceptance**: the peak beats the best score more than 2 m away by >= 10 %, and every session (>= 150
   facade cells, or >= 300 points) of the main component finds its own shift within 1.5 m of T. Components not linked by
   loops are fitted and reported
@@ -373,7 +380,8 @@ other). In a full build of the five sessions, the overlap consistency between th
   placement through loops alone (Scan Context global search) is not implemented.
 - The map frame of incremental versions is anchored to the first version's GNSS solution; a periodic full `build`
   re-estimates it with all GNSS data (report field `reanchor_to_parent` shows how much it would move).
-- Elevation / traversability tiles, the global costmap and the path graph are built by `umh_map_build.py products`
+- Elevation / traversability tiles, the global costmap, the navigation grid and the path graph are built by
+  `umh_map_build.py products`
   ([traversability_and_paths.md](traversability_and_paths.md)). They expose map-level issues: ghost ground layers
   below the floor (attitude errors at range, rarely re-observed), mirror images under polished indoor floors, and a
   single-session area (x ~ -101, y ~ 38) with two ground layers 0.3 m apart.
@@ -391,5 +399,5 @@ other). In a full build of the five sessions, the overlap consistency between th
   would settle the horizontal offset. Roof overhangs and buildings newer than the flight are not
   modelled; a map without facades falls back to the orthophoto, which the rules
   reject on these maps.
-- **RTK weight**: the reported RTK covariance cannot be used on the 2024 runs (see the RTK floor in the pipeline);
-  the floors are 1 m until a run with verified time sync shows cm-level debiased residuals.
+- **RTK weight**: the 0.1 m horizontal floor holds for the robot's own receiver with network corrections. The 2024 runs
+  need 1 m (see the RTK floor in the pipeline), and a build that mixes both has only one value for all its sessions.

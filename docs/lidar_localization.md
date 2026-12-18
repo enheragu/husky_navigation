@@ -64,7 +64,8 @@ registrations only correct across. Innovations beyond χ²(6) 99.9 % are rejecte
 covariance at base_link (ROS order x y z rx ry rz).
 
 **Global (re)localization** (`relocalization.py`) runs while there is no lock: every 2 s, backing off to 20 s, and only
-after 1.5 m of motion, 30 s or a new prior. The query is the local submap (0.3 m voxels, ≤ 15 000 points), the gravity
+after 1.5 m of motion, 30 s or a new prior. A request of the operator (`/initialpose` or `~relocalize`: «Relocalizar en
+el mapa» and «Relocalización global» in the GUI) tries at once, also standing still, and restarts the back-off. The query is the local submap (0.3 m voxels, ≤ 15 000 points), the gravity
 direction (accelerometer averaged in the FAST-LIO frame over ~20 s, horizontal bias 0.24 m/s² removed) and a Scan
 Context descriptor of the last 1 s of scans, computed exactly like the map's (64 × 360 range image -> leveled
 points -> 20 × 60). Hypotheses come from at most one kind of prior (the first available in this order) and from
@@ -78,7 +79,9 @@ Scan Context:
   TF / URDF): a bird's-eye correlation of the vertical structure (0.5 m grid, 3 deg steps over 360 deg,
   ±min(3σ + 3 m, 25 m)) around the fix; the 4 best distinct peaks.
 - **Scan Context**: inside the prior region when there is a prior, else the ring-key top-25 of the whole map
-  (distance ≤ 0.30); up to 6 keyframes, each refined by a bird's-eye search (±8 deg, ±10 m) around it.
+  (distance ≤ 0.30); up to 6 keyframes, each refined by a bird's-eye search (±8 deg, ±10 m) around it. When its
+  registration overlaps but fails on the inliers, it is verified again from its pose turned by ±6 deg (at most 4 such
+  retries per attempt): in repetitive places the refinement can be ~8 deg off, and the ICP converges within ~6 deg.
 
 Up to 10 hypotheses per attempt are verified like a builder loop closure: ICP (1.5 -> 0.8 -> 0.4 m) of the query
 against the map within 50 m, then overlap ≥ 0.35, inliers ≥ 0.6, RMSE ≤ 0.10 m, the same on vertical structure only
@@ -89,7 +92,12 @@ against the map within 50 m, then overlap ≥ 0.35, inliers ≥ 0.6, RMSE ≤ 0.
   candidates are verified too, so that a prior pointing at a look-alike place cannot produce a lock; GNSS and bridge
   priors are measurements, so only alternatives inside their region compete;
 - a score ≥ 0.7, a bird's-eye peak at least 1.05 times the best peak more than 2 m away (prior hypotheses), and GNSS
-  consistency (antenna within 3σ + 10 m of a fix younger than 3 s; an operator prior overrides this gate);
+  consistency (antenna within 3σ + 10 m of a fix younger than 3 s; an operator prior overrides this gate). With an
+  operator prior a lower peak ratio is checked by verification instead: the lock is taken when the winner is inside the
+  operator's window (3σ of its pose: 9 m / 60 deg with the GUI's 3 m / 20 deg), nothing else fits, and each distinct
+  bird's-eye peak inside the window within 1.05 of the winner's (at most 8; more is refused) was verified and does not
+  fit. Peaks outside the window do not count: the operator ruled them out. GNSS, bridge and tracking priors keep the
+  peak test;
 - **confirmation**: the lock is tentative (`DEGRADED`) until 3 tracking registrations agree over 5 m of motion (or
   8 s standing still if no other place fitted at all); a failed or contradicting registration drops it.
 
@@ -114,8 +122,17 @@ reaction to each status is in [nav_bringup.md](nav_bringup.md) (route manager).
 |---|---|---|
 | `OK` | locked and confirmed, registrations good, σxy ≤ 0.5 m, σyaw ≤ 2 deg | go |
 | `DEGRADED` | tentative lock, registrations failing (4 in a row, or failing with none good for 15 s), odometry warnings, σ above the OK limits, GNSS disagreeing for 20 s | slow down, no new route |
-| `OUT_OF_MAP` | locked, but > 15 m from where the map was recorded (back below 10 m): odometry, plus registrations against the map edge while they pass | no map-based route |
+| `OUT_OF_MAP` | locked, > 15 m from where the map was recorded (back below 10 m) and too uncertain: σxy > 1 m or σyaw > 4 deg (`outside_max_sigma_*`) | stop |
 | `LOST` | not localized yet, FAST-LIO failure, lock dropped (σxy > 15 m) | stop |
+
+**Outside the map** (> `out_of_map_m` 15 m from its keyframes, until back within `in_map_m` 10 m) the robot may go on, to explore:
+- the pose follows the odometry, corrected by the RTK fixes (NavSatFix status 2 with σ ≤ `gnss_outside_sigma_m` 0.5 m; 1 Hz, the
+  antenna's position with its lever arm, as a measurement of 0.3 m at best) and by the registrations that still pass against
+  the edge of the map. RTK float and standalone fixes do not correct it;
+- the status is `OK` or `DEGRADED` by the same limits as inside, with the reason `outside the map: RTK` or `odometry`
+  (`in_map` and `map_distance` in the `values`). With RTK there is no limit of distance; on odometry alone the
+  uncertainty grows and it stops after some 80 m (`OUT_OF_MAP`);
+- `outside_max_sigma_xy_m: 0` brings back the former rule: always `OUT_OF_MAP` beyond 15 m.
 
 ## Interfaces
 
@@ -123,7 +140,7 @@ reaction to each status is in [nav_bringup.md](nav_bringup.md) (route manager).
 |---|---|
 | in | `/odometry/fastlio`, `/fastlio/cloud_registered` (`~cloud_in_world: true`; or `~cloud_topic: /fastlio/cloud_registered_body` with `~cloud_in_world: false`), `/ouster/imu`, `/odometry/wheel_fixed`, `/gnss/fix`, `/initialpose` (map frame), TF `odom -> base_link`, static `base_link -> os_imu`, `base_link -> gps_link` (URDF values as fallback parameters `~T_base_body`, `~antenna_in_base`) |
 | out | TF `map -> odom` (`~publish_tf`, default true); `/localization/pose` (`PoseWithCovarianceStamped`, base_link in map, at each FAST-LIO odometry message while locked, 10 Hz); `/odometry/global` (the same as `nav_msgs/Odometry`); `/localization/status` (latched, on every change and at least every 0.5 s); `/diagnostics` (≤ 1 Hz); `/localization/events` (`std_msgs/String`, JSON: locks, failures, restarts) |
-| services | `/localization/relocalize` (`std_srvs/Trigger`): drop the lock and relocalize |
+| services | `/localization/relocalize` (`std_srvs/Trigger`): drop the lock and relocalize at once, also standing still |
 | params | `~map_root`, `~map_version` (default `LATEST`), `~place_db` (default `<map_root>/cache/lidar_localization/<version>_placedb.npz`, built on first start from the builder's descriptor cache or the sessions), frames, topics (`~odometry_topic`, `~cloud_topic`, `~imu_topic`, `~wheel_topic`, `~gnss_topic`, `~initialpose_topic`), `~fastlio_node` (`/laserMapping`), `~restart_fastlio`, `~transform_tolerance`, `~icp_threads` (2), and every key of the module defaults (`LOC_DEFAULTS`, `RELOC_DEFAULTS`, `FILTER_DEFAULTS`, `GUARD_DEFAULTS`, `BUFFER_DEFAULTS`; `config/localization.yaml` repeats the ones that matter on the Husky) |
 
 ## Files
@@ -305,7 +322,7 @@ controller's odometry ([wheel_odom_fix.md](wheel_odom_fix.md)).
   (82 s in one cold start); a longer query submap along the passage would resolve some earlier.
 - A GNSS receiver biased beyond its reported σ prevents any lock while it stays consistent with itself; an operator
   prior overrides it. Multipath beyond 3σ + 10 m was not seen on these runs.
-- `OUT_OF_MAP` is geometric (distance to the map keyframes). Outside the map the covariance grows with the drift model
+- Outside the map on odometry alone the covariance grows with the drift model
   tuned on these runs (0.95 m reported against 2.1 m actual after 90 m without registrations: ~2σ).
 - A relocalization holds the GIL and the node lock for up to a few seconds (only while not localized; the frozen
   `map -> odom` keeps being published).

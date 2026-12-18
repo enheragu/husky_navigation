@@ -1,8 +1,8 @@
 # nav_bringup
 
 Planning and control on top of the localization layer: a **live local traversability layer** (Ouster scans -> costmap
-obstacles), **move_base_flex + TEB** on costmaps, a **route manager** (routes on the path graph, corridor, detours,
-re-routing, localization gating; ROS action / services / GeoJSON for the web GUI) and a **velocity gate** in front of the
+obstacles), **move_base_flex + TEB** on costmaps, a **route manager** (routes on the map's navigation grid, corridor,
+detours, re-routing, localization gating; ROS action / services / GeoJSON for the web GUI) and a **velocity gate** in front of the
 robot's twist_mux. Algorithms are plain Python 3.8+ modules (`src/nav_bringup/`, no ROS); the nodes are thin rospy
 wrappers. Status: validated offline on the 2026-11-30 bags (shadow mode) and in a kinematic closed-loop simulation;
 **not yet run on the robot** (see the [first robot test plan](#first-robot-test-plan)).
@@ -13,7 +13,7 @@ wrappers. Status: validated offline on the 2026-11-30 bags (shadow mode) and in 
 /imu/data ─────────┘       (umh_map_builder cores)  └─grid (OccupancyGrid, odom)──┐   live + inflation; local: live +
                                                                                   │   corridor wall + inflation)
 GUI / CLI ──FollowRoute action──> route_manager ──exe_path──> move_base_flex (TEB) ──/nav/cmd_vel_raw──> cmd_gate
-          <─status / GeoJSON──   (umh_map_builder.routing)        ^ corridor (OccupancyGrid)            │ /nav/cmd_vel
+          <─status / GeoJSON──   (navigation grid)                ^ corridor (OccupancyGrid)            │ /nav/cmd_vel
 /localization/status ──────────────> route_manager, cmd_gate                                           v
 /joy_teleop/cmd_vel ───────────────> route_manager (pause), cmd_gate (zero)               robot twist_mux (joy wins)
 ```
@@ -58,6 +58,30 @@ stairs down, the far side of a high curb). A ray that went below observed ground
 and is ignored; edges more than 6 m away are not marked, and the rule is suspended under a ceiling (overhang < 5 m
 above the robot).
 
+**Fine near zone** (`layer/near_*`, `nav_bringup/near_cloud.py`; `near_enable` true). Around the robot the same scans
+also go into 5 cm voxels (x and y the mean of their points): the body band, 0.10-1.25 m over the floor (the last
+classification's ground, else the plane of the robot's base), within `near_radius_m` (5 m), with the returns from
+`near_min_range_m` 0.3 m on instead of 0.5 m. Parked in its gap the sensor returns the wall behind at 0.52 m and the
+furniture at 0.37-0.6 m; driving outdoors nothing returns within 1 m, so the robot's body is invisible to it and only
+its footprint + 2 cm is cut (`near_self_box`; points there are of something the robot stands under). Every 2nd processed
+scan (`near_every`: 2.5 Hz, 1.7 Hz with robot.launch) adds its points; every scan runs the visibility test of the 0.2 m
+voxels on the voxels it did not hit, with a 0.1 m margin instead of 0.3 m (someone who stood close to a wall would
+stay); with the test every 2nd scan too, the lowest voxels of a person who left 2 m ahead fell below the lowest beam
+before their second miss. Voxels under the robot's footprint are dropped (it stands there). A voxel hit by 2 scans or
+more (`near_min_scans`: single-scan noise, mixed pixels at edges) is published on `~near` (PointCloud2 in `odom`, x y
+and the height over the floor as z, with the classification: 2.5 Hz). It keeps the low objects the robot saw while
+approaching and then lost below its view (lower than ~0.7 m beside the robot). Measurements on the cloud
+(`near_cloud.py`, ROS-free): `free_width` across a line or a straight motion, `widths_along` a path, `clearance` of the
+footprint along poses, and the same with the robot's outline by height (`PROFILE`: the whole footprint up to 0.5 m, the
+top plate being at 0.42 m; above it a 0.5 x 0.4 m mast with the sensors, an estimate to be measured on the robot). Desk
+tops 0.7 m high reach within 3 cm of the chassis where the robot parks: with the whole footprint at every height that
+gap would measure 0.72 m.
+
+Measured on the 2026-12-16 bags (offline, `tools/live_layer_offline.py --near-out`): 20 000-37 000 voxels in the lab;
+the robot's own parking gap from inside 0.78 m at its back (low band, 0.37 m and 0.40 m from the robot's axis) and
+0.88 m towards the opening, the same 0.89 m at the opening from 3 m away while approaching. CPU: 0.09-0.10 core on
+the development PC at nav.launch's rates, ~0.06 at robot.launch's ([CPU](#cpu)).
+
 **Close-range surface option** (`layer/surface_close`, default false). Per processed scan the node also reads the
 full-resolution ground rows of the organized cloud (beams that reach the ground within 6.5 m), deskews them per column
 and feeds `map_session_logger.surface.scan_cells` (the session logger's code: range-normalized reflectivity and ring
@@ -75,7 +99,11 @@ close-range layers (two sessions pooled) within 8 m: of the live unpaved cells 6
 static close-range unpaved cells (one pass, >= 8 observations needed). Off by default: not yet tested on the robot.
 
 **Outputs and why standard costmap_2d layers.** `~obstacles` (PointCloud2 in base_link, stamped at the scan end: 4
-points per lethal 0.2 m cell, so a 0.1 m costmap is covered) and `~clearing` (one point per known traversable cell)
+points per lethal 0.2 m cell, so a 0.1 m costmap is covered; with `~near_costmap`, a cell within 4.7 m whose only reason
+is a body-band obstacle and that holds near points gives those points instead, one per 5 cm column: the obstacle's
+surface rather than points at +-5 cm of the cell centre; steps, slopes and drops keep their cells; on the lab bags
+14 ms per classification and 2.3 x the points; in the simulator's lab drive the same path and clearance; off by
+default: not driven on the robot) and `~clearing` (one point per known traversable cell)
 feed a stock `costmap_2d::ObstacleLayer` (marking / ray-trace clearing, `sensor_frame: base_link`) in both costmaps;
 `~grid` (OccupancyGrid in odom: 0 free, 100 lethal, -1 unknown) feeds the route manager; `~stats` (String JSON) holds
 the timings. No C++ plugin: all 3D reasoning happens in the node, the clouds are small (a few thousand points),
@@ -87,7 +115,7 @@ costmap to the message.
 ## move_base_flex, TEB, costmaps (`config/`)
 
 - `mbf_costmap_nav` (`config/mbf.yaml`): controller TEB, planner `global_planner` (only for get_path / move_base; routes
-  come from the graph), no recovery behaviors (the route manager decides), `force_stop_on_cancel`. exe_path fails after
+  come from the route manager), no recovery behaviors (the route manager decides), `force_stop_on_cancel`. exe_path fails after
   `controller_patience` 3 s without a valid command (2 retries). A second controller, `TebAlign` (the same TEB
   parameters through a YAML anchor in `teb.yaml`, `yaw_goal_tolerance` 0.12 instead of 3.1), is used only for the final
   turn in place at the goal (route manager `~align_controller`); a third, `TebNarrow` (`min_obstacle_dist` 0.12 m
@@ -111,7 +139,7 @@ costmap to the message.
   keeps a clearance to the costmap obstacles with the exact rectangular footprint (polygon model, `min_obstacle_dist`
   0.2 m), which narrow corridors (p10 widths 0.9-1.3 m on driven edges) need; DWA samples velocities without a horizon
   and handles narrow passages and pivoting poorly. Homotopy-class planning is off (CPU; detours come from the route
-  manager). Max 0.5 m/s, 0.6 rad/s; odometry `/odometry/wheel_fixed` (right despite the encoder faults).
+  manager). Max `max_speed` (0.5 m/s; 0.7 on the robot), 0.6 rad/s; odometry `/odometry/wheel_fixed` (right despite the encoder faults).
 
 ## Launch (`launch/nav.launch`)
 
@@ -121,85 +149,136 @@ most of these ([deployment.md](deployment.md)).
 | argument | default | |
 |---|---|---|
 | `map_root`, `map_version` | `/home/administrator/maps/umh`, `LATEST` | the map version of the route manager |
+| `planner` | `""` | `grid` (the version's navigation grid), `air` (the same plus the paths known only from above) or `graph` (its path graph); empty: `config/route_manager.yaml` (`grid`) |
 | `cmd_vel_out` | `/cmd_vel` | the gate's output when armed (twist_mux "external", priority 1; proposal `/nav/cmd_vel`) |
 | `armed`, `cmd_vel_dryrun` | `true`, `/nav/cmd_vel_dryrun` | `armed:=false`: the gate publishes to the dry-run topic, which nothing listens to (robot.launch: `false`) |
 | `allow_arm`, `no_deadman` | `false`, `false` | arming at run time (`/nav/cmd_gate/set_armed`); run-time arming without a dead-man |
 | `shadow` | `false` | the gate publishes `/nav/cmd_vel_shadow`; the route manager and the gate ignore the joystick |
 | `deadman_button`, `deadman_axis`, `deadman_axis_threshold` | -1, -1, -0.5 | autonomy dead-man (-1: none; robot.launch: axis 2) |
+| `deadman_fast_button`, `deadman_fast_axis`, `slow_speed` | -1, -1, 0.3 | second dead-man, up to `max_speed`; the first one then drives at `slow_speed` at most (robot.launch: axis 5) |
 | `stop_button`, `resume_button` | -1, -1 | joystick STOP latch / resume held 1 s (-1: none) |
-| `max_speed` | 0.5 | route manager, TEB (`TebLocalPlannerROS`, `TebAlign`) and gate (robot.launch: 0.2) |
+| `max_speed` | 0.5 | route manager, TEB (`TebLocalPlannerROS`, `TebAlign`) and gate (robot.launch: 0.7) |
 | `near_speed`, `near_slow_m` | 0.3, 3.0 | speed cap near unexpected obstacles (0: off) |
 | `shape`, `narrow_mode`, `doors` | `true` | route shaping, narrow-passage mode, door behavior |
-| `annotations` | `""` | doors and narrow zones; empty: `<map_root>/annotations/pois.json` |
+| `fine_min_width` | 0.80 | indoor narrow places measured at least this wide by the live layer's near zone are crossed (0: none, as before; robot.launch: 0 until tried on the robot) |
+| `near_costmap` | `false` | near the robot the costmaps get the live layer's 5 cm points instead of its 0.2 m cells |
+| `local_costmap_res` | 0.1 | local costmap resolution |
+| `annotations` | `""` | doors; empty: `<map_root>/annotations/pois.json` |
 | `live_layer`, `mbf` | `true` | start the live layer / move_base_flex |
 | `odom_topic` | `/odometry/wheel_fixed` | TEB's odometry |
 | `live_process_every`, `live_update_every`, `live_window_m` | 2, 2, 24.0 | live layer load (robot.launch: 3, 2, 20) |
+| `low_priority` | `nice -n 5` | prefix of the live layer, the route manager and move_base_flex: when the CPU is short, the capture, the localization and `cmd_gate` go first (`cmd_gate` stops the robot when the commands or the live layer are late). `nice -n 0`: the same priority for all |
 
-## Route manager (`route_manager_node`, `route_core.py`, `mission.py`)
+## Route manager (`route_manager_node`, `grid_router.py`, `route_core.py`, `mission.py`)
 
-**Routes.** Always re-planned on the *current* version's path graph with `umh_map_builder.routing` (map coordinates
-move by a few meters between versions):
-- waypoints (lat/lon, map xy, GeoJSON points): leg by leg, each snapped to the nearest usable edge (<= 15 m; the
-  refusal names the point: `no route: waypoint 2 is 61.1 m from the graph (max 15.0)` / `the robot is ...`); the GUI
-  snaps clicks with the same rule beforehand (`GraphRouter.snap`; points up to 100 m away are moved onto the graph and
-  flagged, [nav_gui.md](nav_gui.md)) and sends points on the graph. Map xy waypoints are taken in the current
-  version's frame;
-- a line (GeoJSON LineString drawn on the OSM map, or the geometry of an edge sequence recorded with another version):
-  map matching = cheapest route whose edges stay near the line (edge factor x (1 + (mean distance / 3 m)^2), edges
-  farther than 20 m on average excluded);
-- an edge sequence of the current version: followed as is.
+**Routes.** Always re-planned on the *current* map version (map coordinates move by a few meters between versions):
+- waypoints (lat/lon, map xy, GeoJSON points): leg by leg, each moved to the nearest usable ground (<= 15 m; the
+  refusal names the point: `no route: waypoint 2 is 61.1 m from the usable ground (max 15.0)` / `the robot is ...`); the
+  GUI snaps clicks with the same rule beforehand (`GridRouter.snap`; points up to 100 m away are moved onto that ground
+  and flagged, [nav_gui.md](nav_gui.md)) and sends points on it. A point on usable ground stays where it is, unless the
+  robot would touch something there with some heading: then it moves to where it has 0.7 m all round (`goal_room_m`), if
+  that is at most 1.2 m away (`goal_room_reach_m`). Map xy
+  waypoints are taken in the current version's frame;
+- a line (GeoJSON LineString drawn on the OSM map, or the geometry of an edge sequence of the path graph, recorded with
+  this or another version): map matching = cheapest route that stays near the line (cost x (1 + (distance / 3 m)^2),
+  never farther than 20 m);
+- a line drawn by hand in the GUI (the same GeoJSON with the property `drawn`): **orientative**. It becomes a stop every
+  40 m (`line_piece_m`) on the usable ground next to it, kept in the order of the drawing, and between two stops the
+  route prefers to stay near the line (free up to 1.5 m, at most 6 m away, 20 m when there is no other way). Where the
+  line crosses something the route goes round it; a stop that a closed zone took, or that only leads into a dead end,
+  is dropped.
 
-Inferred (not-yet-driven) edges are refused unless `allow_inferred` (routing `driven_only`). Edges narrower than 0.91 m
-(p10 width, robot + 2 x 0.12 m; driven ones too) cost about 5.5 times their length (routing `min_width_m`, `w_tight`): a
-route takes such a squeeze only when there is no reasonable way round.
+**Planner** (`grid_router.py`; costs in `GRID_DEFAULTS`, route_manager.yaml `routing:`). The version's navigation grid
+(`products/navgrid`, [umh_map_builder.md](umh_map_builder.md)) gives every 0.2 m cell the confidence (0-100) that the
+robot can drive with its center there. A route uses cells from `known_min` on, or from `use_min` on when ground that was
+seen but not driven is allowed (`allow_inferred`); below `use_min`, never.
+- *Two scales.* Whether the robot fits is decided on the cells. A coarse node is a connected component of usable cells
+  inside a block of 4 x 4 cells, and two nodes are linked when two of their cells touch. So a gap one cell wide keeps
+  its own node, the two sides of a wall never share one, and two cells are joined on the coarse graph exactly when they
+  are joined cell by cell. The route is searched from both ends on the coarse graph; the nodes that lie on routes at
+  most 5 % + 4 m costlier than the best one are the band in which it is searched again cell by cell, in 16 directions.
+- *Cost* per meter: 1 + what the ground lacks. Confidence: up to 0.15 at `known_min` (small, so that routes do not repeat
+  the passes the robot drove), 0.65 to 1.65 on ground seen but not driven. Clearance: up to 2.0 closer than 1.2 m to
+  non-traversable ground. A passage with less than about 1.1 m of free width: 4.0, so that a route takes such a squeeze only
+  when there is no reasonable way round. Slope: 0.5 per 15 deg.
+- *Smooth.* The cell path is pulled straight where the straight line is not costlier, and its corners are rounded.
+- *Limits of the campus.* The grid holds confidence 0 outside the perimeter and up to 1.5 m inside it. Routes, their
+  shaping, the detours and the connectors stay on cells with confidence, and a robot that stands off them (for example on
+  the margin of a path) drives straight to them over at most 1.2 m (`approach_max_m`); farther away it is refused. So
+  nothing takes the robot across the limit, also when the joystick took it out. A waypoint outside the perimeter
+  (`products/web/perimeter.geojson`) is refused (error kind `outside`).
 
-**Shaping** (`path_shape.py`, route_manager.yaml `shape:`). The graph's edges are the skeleton of the walkable c-space
-with the driven tracks forced in, so a graph route zig-zags at junctions (the medial axis around tree pits on a plaza,
-for example at (-43, -52)) and follows the operator's own track. Every route (start, re-route, rejoin) is therefore
-shaped inside the version's **static c-space** (walkable = paved or driven ground, the graph's own rule, `walkable:
-paved`; read once at start-up with the static obstacle mask, 2-5 s):
+Loading takes about 3 s; the node uses about 1 GB (peak 1.4 GB) with v0008; a route, 0.1-0.5 s of one core of the development PC, plus its shaping. With
+`planner: graph` the node plans on the version's **path graph** (`route_core.GraphRouter`, the center lines of
+`umh_map_builder.routing`), the baseline the grid is compared with: waypoints are snapped to the nearest usable edge, and
+inferred (not-yet-driven) edges need the same permission as seen ground. A map version without a navigation grid is
+planned on its graph (warning at start-up; `~status` `planner`).
+
+`planner: air` (the default of the robot's `robot.launch`) plans on `products/navgrid_air`: the same grid plus the paths known only from above (aerial
+photo, aerial LiDAR and OSM), all over the campus. That ground is named `air`, needs the same permission as ground seen
+but not driven and is driven at the same reduced speed.
+
+**Closed zones.** What a route has to avoid besides the map is a zone: the live obstacle that blocks it (its cells and
+those joined to them by gaps the robot does not fit in, kept 0.6 m away), a place where the controller does not pass with
+nothing to see there (1.5 m), or the cut across a narrow place (below). Closing a zone takes its cells away and the route
+is planned again from the robot: in a wide place it passes beside the obstacle, in a corridor it goes another way. The
+zones of a mission stay closed until it ends (`~status` `closed_zones`). On the path graph a blockage closes its whole
+edge, and the robot goes back along it to the node behind.
+
+**Shaping** (`path_shape.py`, route_manager.yaml `shape:`). Every route (start, re-route, rejoin) is shaped inside the
+version's **static c-space** (read once at start-up with the static obstacle mask, 2-5 s). On the grid it has little left
+to do: centimeters of margin, the obstacles under a path the robot drove, the doors. On the graph it is what makes a route
+drivable: the edges are the skeleton of the walkable c-space with the driven tracks forced in, so a graph route zig-zags at
+junctions (the medial axis around tree pits on a plaza) and follows the operator's own track. Walkable ground is the
+planner's: on the grid, what the robot's body covers when its center is on usable cells; on the graph, paved or driven
+(`walkable: paved`). "The planned route" below is the planner's:
 - **elastic band**: contraction plus a push away from non-walkable ground and from every static obstacle (also those on
   driven cells) while closer than `clear_pref_m` (1.2 m); coarse 1 m knots, then the 0.25 m poses. Each point keeps
-  at least min(`clear_min_m` 0.7 m, the graph route's own clearance within 1 m) from non-walkable ground (in a narrow
+  at least min(`clear_min_m` 0.7 m, the planned route's own clearance within 1 m) from non-walkable ground (in a narrow
   passage at least the free-space centerline's clearance minus 6 cm, so the path is centered there instead of on the
   old track), never moves closer than `lethal_keep_m` (0.45 m) to a static obstacle unless it already was, and stays
-  within `band_m` (3 m) of the graph route. The last pass, contraction only, keeps the distance to static obstacles
+  within `band_m` (3 m) of the planned route. On the grid it also stays on cells whose confidence is at least the route's own
+  within 1 m (or `known_min`) and off the closed zones. The last pass, contraction only, keeps the distance to static obstacles
   that the push won, up to `clear_min_m`: where there is room, the path passes bins and trees at 0.6-0.7 m. Moves are at most 5 cm per step and every segment is checked, so the band
-  cannot jump an obstacle (the topology, that is the graph's edge sequence, is kept). Start, waypoints, goal and points
+  cannot jump an obstacle (the topology is kept). Start, waypoints, goal and points
   off the walkable ground (approach segments) stay put;
-- **escape**: where the graph route itself passes closer than `lethal_keep_m` to a static obstacle (a skeleton edge
-  over a small cluster of step or obstacle cells, which the band cannot push it off), the stretch is first moved
+- **escape**: where the planned route itself passes closer than `lethal_keep_m` to a static obstacle (a skeleton edge over
+  a small cluster of step or obstacle cells, or such cells under a path the robot drove, which the band cannot push it
+  off), the stretch is first moved
   sideways by the smallest offset (0.1 m to `band_m` - 0.5 m, either side, cosine ramps of `escape_ramp_m` 1.5 m) that
-  keeps `lethal_keep_m` there and a walkable clearance at least the graph route's (capped at `lethal_keep_m`), and
-  folds no corner (no turn more than 10° sharper than the graph route's, 30° always allowed). Never at the route's
+  keeps `lethal_keep_m` there and a walkable clearance at least the planned route's (capped at `lethal_keep_m`), and
+  folds no corner (no turn more than 10° sharper than the planned route's, 30° always allowed). Never at the route's
   ends or at waypoints; where no offset works (a threshold across a doorway, an obstacle filling the passage) the
   stretch is kept. Without it, the footprint check would block such a route at its start;
 - **validation**: a segment between two points that keep `lethal_keep_m` keeps it too (a coarse chord that would cut
   closer past an obstacle the route bends around shifts the poses with its knots instead), and the final dense check
-  covers static obstacles as well (>= `lethal_keep_m`, or the escaped graph route's own distance nearby, minus 6 cm).
-  Stretches that fail revert to the (escaped) graph route; if that keeps failing, the escaped graph route as is, else
-  the graph route.
+  covers static obstacles as well (>= `lethal_keep_m`, or the escaped planned route's own distance nearby, minus 6 cm).
+  Stretches that fail revert to the (escaped) planned route; if that keeps failing, the escaped planned route as is, else
+  the planned route.
 
-Shaping takes 0.2-1.4 s per route on the development PC (790 m: 1.0 s). `shape:=false` (nav.launch) follows the edges
-as they are. The same pass annotates each pose: clearance to non-walkable ground and to geometric obstacles, free space
+Shaping takes 0.2-1.4 s per route on the development PC (790 m: 1.0 s). `shape:=false` (nav.launch) drives the route as
+planned. The same pass annotates each pose: clearance to non-walkable ground and to geometric obstacles, free space
 left / right, **narrow** flags and the **doors** on the route (below). The route GeoJSON (`~route_geojson`,
 `~plan_route`, the action result) carries in its properties `map_version`, `mode`, `length_m`, `driven_length_m`,
-`inferred_length_m` (measured along this route: driven + inferred <= length, the rest is approach connectors), `edges`,
-`shaped`, `corridor_half_width_m` (every 4th pose), `narrow_m` ([[s0, s1], ...]), `narrow_stretches` ([{`s0_m`,
-`s1_m`, `free_width_min_m` (smallest static free width across the path there, None without the c-space), `latlon0`,
+`inferred_length_m` (measured along this route: ground that needs no permission + ground that does <= length, the rest is
+approach connectors), `ground_m` (on the grid: meters on `driven`, `known`, `seen` and `doubtful` ground), `edges` (empty on
+the grid), `shaped`, `corridor_half_width_m` (every 4th pose), `narrow_m` ([[s0, s1], ...]), `narrow_stretches` ([{`s0_m`,
+`s1_m`, `free_width_min_m` (smallest static free width across the path there, unknown ground as a wall; None without the
+c-space), `latlon0`,
 `latlon1`}]), `doors` ([{`name`, `id`, `s`, `glass`, `door`, `width_m` (stored), `need_m` (robot width + 2 x
 `door_width_margin_m` 0.08), `too_narrow`, `latlon`}]) and `warnings` (plan-time warnings, below).
 
-**Corridor.** The real free space instead of the edge's p10 width everywhere: walkable ground within
+**Corridor.** The real free space: walkable ground within
 `corridor_max_half_m` (4 m) of the route that is connected to it, plus `corridor_min_half_m` (0.75 m) around the route
-(`path_shape.corridor_interior_grid`; without the static c-space: discs of the edge's p10 width / 2 + 0.3 m). Published
+(`path_shape.corridor_interior_grid`; without the static c-space: discs of half the free width + 0.3 m). Published
 as a 0.4 m keep-out wall just outside it (a local crop of 40 x 40 m, map frame, re-published every 10 m) for the local
-costmap, so TEB cannot leave the corridor around an obstacle; the detours plan inside the same corridor.
+costmap, so TEB cannot leave the corridor around an obstacle; the detours plan inside the same corridor, on the grid with the
+robot's center on usable cells.
 
 **Narrow-passage mode.** A route pose is narrow where the free width across the path between geometric obstacles is
 below 1.3 m (`narrow_width_m`; each side's smallest free space within +-`narrow_window_m` 0.5 m along the path, so two
-obstacles staggered along it, one on each side, are a passage too), on graph edges with a p10 width below 0.95 m, in
-marked zones (map annotations of kind `estrecho` with `radius_m`, default 5 m) and within +-3 m of doors; the stretches
+obstacles staggered along it, one on each side, are a passage too), on edges of the path graph with a p10 width below 0.95 m and
+within +-3 m of doors; the stretches
 are padded by 1.5 m, and `narrow_cover_classes` can add edge `cover_class` values. There:
 - the path is the free-space centerline, shaped on the traversable ground (`shape/narrow_walkable: traversable`:
   known non-lethal or driven), so it is centered between the real walls and not inside the walkable strip (indoor
@@ -214,6 +293,50 @@ are padded by 1.5 m, and `narrow_cover_classes` can add edge `cover_class` value
 - the front slow-down ignores the passage's walls (only what is in front of the footprint + 8 cm counts);
 - detours stay inside the passage (<= 0.8 m from the path, obstacles inflated by half the width + 0.12 m); otherwise
   the robot stops and waits (BLOCKED with `block_narrow`), then the usual re-route.
+
+**Narrow places.** Where the free width across the route is below `min_free_width_m` (0.95 m; 0 = off), the autonomy does
+not enter (unless it measures it, below): of 55 simulations on v0007, none of the 7 whose route had such a place reached the goal. The width is the
+one above, at each pose, but only the obstacles of the static map are walls: unknown ground is not, nor cells the robot drove
+(`path_shape.narrow_places`). It always comes from the loaded map, so a new map opens or closes a passage by itself.
+Every plan and every re-route:
+- goes round each narrow place by itself if the way round has no other narrow place and all of them together stay within
+  the limit of a re-route, max(3 x the direct length, + 150 m); at most `narrow_round_max` (6) ways round are planned. The
+  zone closed is the cut across the place, from obstacle to obstacle, so both its sides are still reached. Warning: `goes
+  round a narrow place 0.85 m wide: 295 m instead of 117 m`;
+- otherwise keeps the route and warns: `narrow place 0.85 m wide at 80 m: cross it with the joystick`. The robot stops
+  with the front bumper `door_stop_m` (1.2 m) before it and waits (BLOCKED, `no_alternative: narrow_place`) with that
+  same text, without detours or re-routes, until the joystick has taken it past the end. Places less than 10 m apart are
+  one.
+
+**Measured narrow places** (`fine_min_width_m`: 0.80 m in route_manager.yaml and nav.launch `fine_min_width`; 0, the
+code default and robot.launch's until it is tried on the robot: none, as above). The width of a narrow place in the
+static map comes from 0.2 m cells: a place it gives as 0.8 m may be 0.95 m. Only indoors: the static map's `cover` layer
+is at least `fine_cover` (2, interior; 1 also roofed; 0 anywhere) under the whole place; outdoors a narrow place is
+mostly kerbs, grass or drops, which the near zone does not see, and a version without the layer has no measured places.
+From `fine_measure_m` (3 m) before one, with all of it within 4.5 m of the robot, the route manager measures it every
+tick on the live layer's near zone (`~near`): at each route pose of the place the robot's width + the room left + the
+room right with its outline by height (`near_cloud.profile_widths_along`, sides up to 1 m), the smallest over the place,
+with at least 70 % of its floor seen in the 0.2 m live grid and obstacles within 1 m on both sides at that narrowest
+pose (a side open there means the static map narrows it with something out of the body band). At least
+`fine_min_width_m`: the place is crossed at `fine_speed` (0.15 m/s) with the controller `TebTight` (`teb.yaml`: 3 cm of
+clearance, 0.15 m/s, via-points every 0.25 m), and inside it the 0.2 m cells, which overlap its walls, no longer block
+the route (TEB still sees them in its costmap, up to 0.15 m into the passage a side: try it with `near_costmap:=true`,
+which gives TEB the 5 cm points instead): the measurement, repeated every tick, does (narrower than `fine_min_width_m` -
+3 cm, someone stepping in: the robot stops before it or where it is, as before the place, and goes on by itself when it
+measures wide enough again). Not measured or narrower: it stops before it and waits for the joystick, as above. The
+version's fine map (`tiles_fine/`, 0.1 m voxels, heights over the products' ground; `near_cloud.load_fine_map`, ~1 s at
+start-up) measures every such place at plan time (`fine_map_m` in the warning): one it gives at least `fine_min_width_m`
+wide is kept on the route instead of gone round; the robot measures it again before entering. v0008's fine map also
+holds the operator who walked beside the robot and other clutter (isolated points in the driven corridors): it gives
+places narrower than they are, which only keeps the old choice. Warnings: `narrow place 0.85 m wide at 80 m: the robot
+measures it before entering (it needs 0.80 m), else cross it with the joystick`. `~status`: `narrow_measured` (`s_m`,
+`width_m`, `why` when not measured: `no fine near zone`, `not all of it within 4.5 m`, `N % of its floor seen`, `open on
+a side`), `tight`. In the lab the parking gap measures 0.78 m from inside, and its cells are not interior in v0008 (the
+robot stood there): the autonomy does not drive into it (reversing into it is another manoeuvre).
+
+A marked door keeps its own rule (+-1.5 m of its line). A destination inside a narrow place gets the warning and the stop too;
+taken with the joystick to 1.5 m or less (`goal_stuck_tol_m`), it counts as arrived. A route that starts inside one
+drives out of it slowly, as in a doorway, and says so.
 
 **Doors** (map annotations of kind `puerta` within 2 m of the route: center, `heading_deg`, `door` auto / manual,
 `glass`; the file is re-read at each plan or start when it changed). Shaping makes the path cross the doorway straight and perpendicular over
@@ -244,31 +367,64 @@ operator decides.
 
 **Mission state machine** (5 Hz; `mission.py`, parameters `MISSION_DEFAULTS`, route_manager.yaml `mission:`). States:
 IDLE, WAIT_LOCALIZATION, FOLLOWING, DETOUR, BLOCKED, PAUSED, OVERRIDE (joystick), STOPPED_LOCALIZATION, HELD,
-DOOR_WAIT, DOOR_CROSSING, ALIGNING, and the terminal SUCCEEDED, FAILED, CANCELED, REFUSED.
+DOOR_WAIT, DOOR_CROSSING, ALIGNING, PARKING, LEAVING, and the terminal SUCCEEDED, FAILED, CANCELED, REFUSED.
 
 | condition | behavior |
 |---|---|
 | start | refused (code) if no route can be planned (`no_route`), the route needs inferred edges and they are not allowed (`needs_inferred`), the robot pose is unknown (`no_pose`) or, with `start_from_robot` false, the robot is more than 3 m from the route start (`far_from_start`); new goals are also refused while the gate's STOP is latched. Then waits until localization is `OK` (`DEGRADED` is not enough to start); FAILED (`loc_timeout`) after `wait_localization_s` (120 s) without it |
 | `DEGRADED` | speed limit 0.25 m/s |
+| on ground seen but never driven (`seen`, `doubtful` of the grid), from the robot's length before it | speed limit `seen_speed` 0.3 m/s: the live layer does not tell grass from paving there |
 | `LOST`, `OUT_OF_MAP`, status / pose stale (> 1.5 s / 1 s) | stop (cancel exe_path; mbf zero command; gate zero); resume after 3 s of `OK` or `DEGRADED` (`resume_ok_s`) |
 | joystick in use (`/joy_teleop/cmd_vel` within 0.5 s: L1 + stick) | stop and PAUSE (`paused_by: joystick`; the joystick wins in twist_mux anyway); resumes on `~resume` (GUI «Reanudar») or a **fresh dead-man press after the takeover ended** (the gate's press counter grew since the pause: keeping L2 held while releasing L1 does not restart the robot) |
 | the gate's autonomy STOP latched (`/nav/cmd_gate/stop_latched`) | PAUSE (`paused_by: stop`, also over a takeover pause); only the STOP's release resumes it; `~resume` and new goals are refused while latched |
 | the gate holds the output (dead-man released, `/e_stop`, live layer stale: `cmd_gate.HOLD_REASONS`, from `~state`) | HELD: the controller is stopped, no stall / oscillation failure / re-route however long; continues as soon as the hold ends (FOLLOWING at once if the route had started) |
-| any resume after a pause / takeover | continue from the nearest route point AHEAD of the progress (at most `rejoin_back_m` 1 m behind it) on the current leg (never past the next waypoint), never back to where the robot stopped; robot > `rejoin_max_offset_m` (2 m) off the route: a connector on the graph to that point is spliced in (none: stays PAUSED, `paused_by: offroute`); also when the resume first waits in HELD |
+| any resume after a pause / takeover | continue from the nearest route point AHEAD of the progress (at most `rejoin_back_m` 1 m behind it) on the current leg (never past the next waypoint), never back to where the robot stopped; robot > `rejoin_max_offset_m` (2 m) off the route, or beyond ground it may not cross: the route is planned again from where the robot is, through the waypoints it has left (a drawn line: joined ahead, not at its beginning). If that route is much longer than what was left, or the request was a sequence of edges or a line to follow as it is, a planned connector to that point is spliced in (none: stays PAUSED, `paused_by: offroute`); also when the resume first waits in HELD |
 | live obstacle inside the footprint swept along the next 6 m of the route (narrow passages: those protruding into the static free space within the footprint + 8 cm too; cells inside the robot's current footprint are ignored: it stands there) | detour: A* on the live grid inside the corridor (obstacles inflated 0.45 m, soft cost up to ~1 m from them, unknown cells +1 / m; in a narrow passage only inside it, above), from the robot to the first free route pose 2 m past the blockage, spliced into the path (<= 20 m longer). The detour must clear the whole blocked stretch: a blockage within the look-ahead after its rejoin point is planned past too (`detour_chain_max` 4), else no detour; without a detour, stop and wait. While it is driven, the detour itself is checked against the live layer and planned again when an obstacle appears on it (at most every `detour_retry_s`, 2 s). Within `detour_rejoin_reach_m` (1 m) of the rejoin point the progress continues from there, even when the detour ran back over an earlier stretch of the route |
 | the route turns back on itself by more than 120° (`fold_angle_deg`), for example out to a waypoint and back along the same path; at a waypoint, by more than 100° (`fold_anchor_angle_deg`) | driven leg by leg: the controller gets the path up to the fold, and the progress, the blockage check and the detours stay inside the current leg, so the waypoint is not skipped. The next leg starts with the robot within 0.5 m (`fold_reach_m`) of the fold, or stuck / blocked within `goal_stuck_tol_m` (1.5 m) of it |
-| still blocked after 10 s (`blocked_wait_s`) | re-route: back along the blocked edge to the node behind the robot, then the graph without that edge (max 3 re-routes). A blockage on a segment without an edge (the approach from an off-graph robot, a connector) excludes the nearest edge; blocked again on an edge already excluded = boxed in: no alternative (never the same re-route twice). A blockage found again within `block_reentry_s` (20 s) with less than `block_reentry_m` (3 m) of progress is the same blockage: its 10 s keep counting, so a detour around a first blockage that runs into a second, undetourable one cannot restart the wait; once the wait is over the re-route goes before another detour try. `~status` `reroute_in_s` counts down |
-| no re-route left | `blocked_no_alternative`: `fail` (code default: FAILED) or `wait` (route_manager.yaml: stays BLOCKED with `no_alternative` for the operator: joystick past it then a fresh L2 press, another route, or cancel; continues by itself if it clears). Code `dest_blocked` when the excluded edge was the only way to a waypoint (the destination): `route blocked at edge 86, the only way to waypoint 1 (without it the nearest path is 88 m from it)` |
+| still blocked after 10 s (`blocked_wait_s`) | re-route: the zone of the blockage is closed and the rest is planned again from the robot (max 3 re-routes; on the graph, back along the blocked edge to the node behind the robot, then without that edge; a blockage on a segment without an edge takes the nearest one). Blocked again where it is closed already = boxed in: no alternative (never the same re-route twice). A blockage found again within `block_reentry_s` (20 s) with less than `block_reentry_m` (3 m) of progress is the same blockage: its 10 s keep counting, so a detour around a first blockage that runs into a second, undetourable one cannot restart the wait; once the wait is over the re-route goes before another detour try. `~status` `reroute_in_s` counts down |
+| no re-route left | `blocked_no_alternative`: `fail` (code default: FAILED) or `wait` (route_manager.yaml: stays BLOCKED with `no_alternative` for the operator: joystick past it then a fresh L2 press, another route, or cancel; continues by itself if it clears). Code `dest_blocked` when the closed zone was the only way to a waypoint (the destination): `route blocked at (12.4, -30.1), the only way to waypoint 1 (without it the nearest path is 88 m from it)`; `blocked` when it is the robot that is left on the smaller part |
 | blocked with less than `reroute_min_remaining_m` (5 m) of the route left | no re-route (a detour of hundreds of meters for the last meters makes no sense): `no_alternative` / code `near_goal` (`route blocked 3 m before the goal: no re-route for the last metres`), handled as above (wait or fail) |
 | blocked, and the footprint at the route's end overlaps a live obstacle (the destination itself is occupied; only when the end is inside the live grid) | no re-route (every route ends there): `no_alternative` / code `goal_blocked` (`route blocked: an obstacle at the destination itself`), handled as above |
 | stuck within `goal_stuck_tol_m` (1.5 m) of the route's end: no progress for `stuck_s`, the controller failed after its retries, or blocked for `blocked_wait_s` | arrived: SUCCEEDED, code `goal_reached_near`, `goal reached 0.9 m short of the end (no progress for 30 s; 128 m travelled)` (no final heading turn) |
-| the re-route found is much longer than what was left: > max(3 x the remaining length, the remaining + 150 m) (`reroute_max_factor`, `reroute_max_extra_m`) | not taken silently: stays BLOCKED with `no_alternative: long_reroute` (nothing excluded yet; `~status` `long_reroute`: `length_m`, `remaining_m`, `cap_m`, `edge`, `path_latlon` = the offered route as [[lat, lon], ...], simplified to 0.5 m (<= 300 points), so the GUI can draw it before asking). GUI card «Rodeo muy largo (X m): ¿aceptar?», button «Aceptar rodeo» -> `~accept_reroute` re-plans it from the robot and takes it; or joystick past it, or cancel; continues on the old route if it clears |
+| the re-route found is much longer than what was left: > max(3 x the remaining length, the remaining + 150 m) (`reroute_max_factor`, `reroute_max_extra_m`) | not taken silently: stays BLOCKED with `no_alternative: long_reroute` (nothing closed yet; `~status` `long_reroute`: `length_m`, `remaining_m`, `cap_m`, `zone`, `path_latlon` = the offered route as [[lat, lon], ...], simplified to 0.5 m (<= 300 points), so the GUI can draw it before asking). GUI card «Rodeo muy largo (X m): ¿aceptar?», button «Aceptar rodeo» -> `~accept_reroute` re-plans it from the robot and takes it; or joystick past it, or cancel; continues on the old route if it clears |
 | controller failure (any exe_path result other than success and canceled) | resend the path (3 retries, `ctrl_retries`), then handled as a blockage at the robot with nothing to detour around: `stuck`, re-route after `blocked_wait_s`. An empty live layer does not clear it, since nothing there explains the failure. The failure count restarts after 2 m of progress (`ctrl_reset_m`); results arriving while stopped belong to a canceled goal and are ignored |
 | narrow passage / door ahead | narrow-passage mode, DOOR_WAIT / DOOR_CROSSING (above) |
+| narrow place ahead (free width < `min_free_width_m`) that the route could not go round | stops before it: BLOCKED with `no_alternative: narrow_place` until the joystick takes it past; then the route goes on as after any takeover (above) |
 | live obstacle that the static map does not explain (people, parked things) within 3 m of the footprint, ahead or to the sides (`near_*`) | speed limit 0.3 m/s, held 2 s after the last sighting (below) |
-| live obstacle in front closer than 2 m to the footprint (within 0.6 m of its sides) | speed limit scaled down to 0.15 m/s at 0.4 m (people stepping in: perception 2.5 Hz + controller latency) |
+| live obstacle in front closer than 2 m to the footprint (within 0.6 m of its sides) | speed limit scaled down to 0.15 m/s at 0.4 m (people stepping in: perception 2.5 Hz + controller latency). What the static map explains counts only where the robot would run into it (`narrow_margin_m`): a wall beside the path is not in front |
+| anything closer than `side_gap_hi_m` (0.35 m) beside the robot | speed limit scaled down to `side_speed` (0.25 m/s) at `side_gap_lo_m` (0.1 m); in narrow passages their own rule |
 | no progress along the route (>= 0.5 m) for 30 s while active (for example TEB cannot pass a pinch) | handled as blocked: stop, re-route, else no alternative (never hangs); the clock restarts on every return from a wait (pause, takeover, hold, localization) and on every re-route, so a long wait does not count as no progress |
 | end of route within 1 m, along the route and in a straight line | SUCCEEDED; with a final heading (`final_yaw_deg`, GeoJSON route property): ALIGNING = turn in place to it (an exe_path goal at the robot's position with that orientation, controller `TebAlign` = the same TEB with `yaw_goal_tolerance` 0.12, mbf angle tolerance 8°) when the footprint swept by the turn (+0.1 m) is free in the live layer and the undilated static obstacles (`route_core.turn_room`; cells already under the robot ignored); only the measured heading counts (±10°; the controller's own "reached" is not trusted); no room / controller failure / 25 s -> SUCCEEDED with code `goal_reached_no_turn` and `turn_note` |
+
+**Parking** (`parking.py`, mission `park_*`, route_manager.yaml `mission: parking:`). TEB keeps 12-20 cm from every
+obstacle, and the lab's parking spot leaves 12 cm on each side of the robot and 3-6 cm behind it (six outings measured
+on map v0008), so the route manager drives in and out of a parking spot itself, at walking pace, from the localization
+(2-3 cm in the lab): a turn in place and a straight line, its own commands on `/nav/cmd_vel_raw` at 10 Hz
+(`~maneuver_hz`), through the velocity gate like every other command (dead-man, STOP, speed caps; heartbeat active).
+
+- Parking spots: marked points of kind `aparcamiento`, or `home` (the lab), with a heading `yaw_deg` (the way the parked
+  robot faces), re-projected onto the map version like the doors; optional `depth_m` (1.2 m) and `reverse` (true: the
+  robot backs in, the approach point lies `depth_m` in front of the spot).
+- A route whose last stop lies within `park_snap_m` (0.6 m) of a spot (or GeoJSON `"park": "<id or name>"`; `false`:
+  never) ends at the spot's approach point; there, PARKING: to the approach point in a straight line if the route left
+  it farther than 4 cm, a turn in place to the parked heading, then the line into the spot at 0.1 m/s (backwards for a
+  reverse spot), slowing down over its last 7 cm. Before the turn, the footprint swept by it must be free in the
+  live layer (no margin: its 0.2 m cells already place obstacles up to 0.14 m nearer). The lab spot turns 1.1 m in front of
+  the gap (`depth_m` of the point: ~16 cm from the furniture of the gap and ~21 cm from the desk in front). SUCCEEDED, code
+  `parked`.
+- A route started with the robot parked in a spot (within 0.25 m and 10° of it) starts at its approach point: first
+  LEAVING, the same line the other way (forwards out of a reverse spot), then the route as usual.
+- It stops, and the route ends SUCCEEDED with code `goal_reached_no_park` (parking) or FAILED with code `leave_failed`
+  (leaving), with `park_note`: a live obstacle inside the robot's way to the end of the line (its footprint shrunk by
+  10 cm: the walls beside the spot do not count), off the line into the spot by more than 5 cm or 5° (after its first
+  15 cm), the localization's sigma above 12 cm for more than 5 s (it waits still meanwhile; in the lab the localizer
+  says 4-6 cm, up to 10 at times), not done in 60 s, no room for the turn, the route left the robot more than 1.5 m
+  from the approach point. The operator finishes with the joystick.
+- The gate's holds (dead-man released, STOP) and `~pause` stop it without ending it (its time limit stops too); it goes on
+  when they end (`~resume`). The joystick ends it: parking, as above; leaving, the route goes to OVERRIDE as anywhere
+  else.
+- `~status` `parking` (kind, spot, phase, leg, along / lateral on the line), `park_note`; the route GeoJSON `park` /
+  `leave` (the spot's name, lat / lon, approach point, heading).
 
 **Slow near the unexpected** (`route_core.unexpected_obstacles`, mission `near_*`, nav.launch / robot.launch arguments
 `near_speed`, `near_slow_m`). Without motion prediction the stack relies on people stepping aside, so near them it
@@ -287,7 +443,7 @@ mission computes the limit, the gate applies it.
 | | type | |
 |---|---|---|
 | `~follow_route` | action `nav_bringup/FollowRoute` | goal: `route_geojson` (LineString = follow, Points with property `order` = waypoints; may carry `final_yaw_deg`, `max_speed`, `allow_inferred`), or `waypoints_lat/lon`, or `waypoints_map` (map xy of the current version), or `edge_ids` (+ `map_version`; another version's edges are followed by geometry when that version's graph is on disk); `allow_inferred`, `max_speed` (never above the configured one), `start_from_robot` (always true with a single waypoint). Feedback: state, message, progress / remaining / length m, speed limit, cross-track, current edge, localization status. Result: outcome SUCCEEDED / FAILED / CANCELED / REFUSED, message, distance, duration, the last route as GeoJSON |
-| `~plan_route` | srv `nav_bringup/PlanRoute` | same inputs, plan only: ok, message (with the plan-time warnings), route GeoJSON (with corridor half widths, `narrow_stretches`, `doors`, `warnings`: above), lengths driven / inferred, edge ids, map version (GUI preview) |
+| `~plan_route` | srv `nav_bringup/PlanRoute` | same inputs, plan only: ok, message (with the plan-time warnings), route GeoJSON (with corridor half widths, `narrow_stretches`, `doors`, `warnings`: above), lengths driven / inferred, edge ids (graph), map version (GUI preview) |
 | `~get_path_graph` | srv `nav_bringup/GetPathGraph` | the version's `path_graph.geojson` (edges with all attributes, nodes) for the map layer |
 | `~pause`, `~resume` | `std_srvs/Trigger` | `~resume` refused while the gate's STOP is latched |
 | `~door_confirm` | `std_srvs/Trigger` | the operator says the door the robot waits for is open (refused when no door is waited for) |
@@ -301,26 +457,30 @@ mission computes the limit, the gate applies it.
 
 `~status` fields:
 - `state`, `message`, `progress_m`, `remaining_m`, `length_m`, `travelled_m`, `speed_limit`, `cross_track_m`,
-  `current_edge`, `excluded_edges`, `reroutes`, `blockage` (`s`, `cells`, `dist_m`), `front_clearance_m`,
-  `unexpected_obstacle_m`, `localization`, `map_version`, `shaped`;
+  `current_ground` (grid) or `current_edge` (graph), `closed_zones` ([{`kind` obstacle / stuck, `x`, `y`, `latlon`,
+  `keep_m`, `edge` (graph)}]), `excluded_edges` (their edges on the graph), `reroutes`, `blockage` (`s`, `cells`,
+  `dist_m`), `front_clearance_m`, `unexpected_obstacle_m`, `localization`, `map_version`, `planner`, `shaped`;
 - waits: `paused_by` (`request` / `stop` / `joystick` / `offroute`), `hold` (the gate's hold reason), `stop_latched`,
   `reroute_in_s` (BLOCKED: seconds to the re-route), `stuck` (BLOCKED by no progress or controller failures),
   `no_alternative` (BLOCKED waiting: `blocked` / `alternative_inferred` / `dest_blocked` / `long_reroute` /
-  `near_goal` / `goal_blocked`), `long_reroute` (`length_m`, `remaining_m`, `cap_m`, `edge`, `path_latlon`);
+  `near_goal` / `goal_blocked` / `narrow_place`), `long_reroute` (`length_m`, `remaining_m`, `cap_m`, `zone`,
+  `path_latlon`), `narrow_place` (the place waited for, as in `warnings`);
 - `detour_latlon` (DETOUR: the detour being driven, `[[lat, lon], ...]` from where it was planned to the rejoin point);
 - `code` (why it was refused, waits or ended: `no_route`, `needs_inferred`, `far_from_start`, `no_pose`,
   `loc_timeout`, `blocked`, `alternative_inferred`, `dest_blocked`, `long_reroute`, `near_goal`, `goal_blocked`,
-  `goal_reached`, `goal_reached_near`, `goal_reached_no_turn`, `canceled`, `internal_error`: an exception in the
+  `narrow_place`, `goal_reached`, `goal_reached_near`, `goal_reached_no_turn`, `canceled`, `internal_error`: an exception in the
   mission core, caught by the node: exe_path canceled, the route ends FAILED, the traceback in the log) and `error` (a
-  refused point: kind `snap` / `disconnected`, index 0 = the robot, name, distance);
+  refused point: kind `snap` / `disconnected` / `outside` (the campus), index 0 = the robot, name, distance, the `zone`
+  that cuts it off);
 - narrow passages and doors: `narrow` (narrow-passage mode now), `narrow_gap_m` (the free space beside the footprint on
   its tighter side that sets the narrow speed: the static map's side extent across the path over the next meters minus
   half the robot's width, or the live obstacles beside the robot, whichever is smaller; clamped at 0 = no room left
   beside the footprint, for example a route pose within 0.1 m of a mapped door frame; whether the robot passes is the
   blockage checks' decision, not this number's), `block_narrow`, `door` (`name`, `id`, `glass`, `type`, `phase`
   approach / wait / cross, `dist_m`, `waited_s`, `timeout`, `needs_confirm`, `seen_open`, `confirmed`, `width_m`);
-- `warnings` (plan-time warnings of the active route: [{`kind`: `door_narrow`, `name`, `id`, `width_m`, `need_m`,
-  `s_m`}]; empty once ended), `final_yaw_deg`, `turn_note`.
+- `warnings` (plan-time warnings of the active route: {`kind`: `door_narrow`, `name`, `id`, `width_m`, `need_m`,
+  `s_m`}, {`narrow_round`, `width_m`, `need_m`, `length_m`, `direct_m`} and {`narrow_place`, `width_m`, `need_m`, `s_m`,
+  `s1_m`, `at` (`start` / `goal` / `waypoint` / None)}; empty once ended), `final_yaw_deg`, `turn_note`.
 
 In: the gate's `~stop_latched` and `~state` (holds, dead-man press count) besides the inputs above. The navigation web
 GUI (`nav_gui`, [nav_gui.md](nav_gui.md)) uses this API: `~plan_route` for the preview, `~follow_route` to drive,
@@ -338,7 +498,8 @@ the route manager heartbeat is missing or inactive (reason `route_manager_inacti
 that drives, that is not FOLLOWING / DETOUR / DOOR_CROSSING / ALIGNING; a route can still be loaded and waiting, for
 example BLOCKED, DOOR_WAIT, PAUSED, HELD, WAIT_LOCALIZATION: the operator text comes from the route manager's `~status`
 state, not from this reason), the joystick is in use, `/e_stop` is true, or (optional) the autonomy dead-man is not
-held. When the controller stops publishing for 0.3 s, the gate sends one zero command, then stays silent (twist_mux
+held. With two dead-men (`deadman_fast_*`) the first one drives at `slow_speed` at most (reason `slow_trigger`), the second
+one up to `max_speed`, both together slow; every other limit is the same for both. When the controller stops publishing for 0.3 s, the gate sends one zero command, then stays silent (twist_mux
 times the input out).
 
 - **Dead-man** (`deadman_button` or `deadman_axis` + `deadman_axis_threshold`; robot.launch default `deadman_axis:=2`,
@@ -357,7 +518,7 @@ times the input out).
   latched or while a route is driven (route manager heartbeat active); disarming always works (one zero on the robot's
   input first). The launch argument `armed` sets the initial state.
 - `~state` (String JSON, 2 Hz and on every change): `limit`, `reason`, `hold`, `armed`, `cmd_out` (the topic in use),
-  `stop` (latched, source, time, resume), `deadman` (configured, held, presses), the last command in / out (`cmd_in`,
+  `stop` (latched, source, time, resume), `deadman` (configured, held, presses, two_speeds, fast), `slow_speed`, the last command in / out (`cmd_in`,
   `out`), `last_reason`, `max_speed`.
 
 ## Validation
@@ -514,9 +675,27 @@ footprint's distance to the nearest person):
 - On the robot the cap will also trigger on what the live layer marks and the static map does not hold: the operator
   walking beside the robot (in the shadow runs an obstacle on driven, statically free cells was within 3 m in 72-75 %
   of the samples), and vegetation edges / low foliage (12-14 % of the live lethal cells were statically free). With the
-  operator within 3 m the autonomy runs at 0.3 m/s: to test higher speeds the operator walks farther away, or
-  `near_slow_m` is reduced. The frequency of vegetation triggers is still to be measured on a shadow run of a new
+  operator within 3 m the autonomy runs at 0.3 m/s: to go faster the operator walks behind the robot (more than 0.5 m
+  behind its rear bumper does not count). The frequency of vegetation triggers is still to be measured on a shadow run of a new
   outing.
+
+### Navigation grid against path graph
+
+200 random pairs of points of v0008 on known ground, one in four with permission for seen ground, with the route the robot
+would get (planned, round the narrow places, shaped). The grid finds the 200, the graph 179 (the other points are 18-99 m
+from its nearest usable edge). On those 179, median (95th percentile):
+
+| | grid | graph |
+|---|---|---|
+| length (m) | 349 (747) | 390 (788) |
+| turning (deg / 10 m), planned / shaped | 15 / 15 (27) | 122 / 20 (40) |
+| zig-zags per 100 m, planned / shaped | 2.2 / 1.8 (5.8) | 25 / 3.0 (6.5) |
+| closest obstacle (m) | 0.73 | 0.66 |
+| length on ground that needs no permission (%) | 100 | 94 |
+| planning (s of CPU) | 0.29 (0.60) | 0.05 |
+| whole start: planning, ways round, shaping (s of CPU) | 1.3 (3.1) | 1.4 (2.5) |
+
+The planned grid route costs at most 3.5 % more than the cheapest path over all the cells.
 
 ### Route shaping, narrow passages and doors
 
@@ -609,6 +788,11 @@ live_update_every:=2 live_window_m:=20` (3.3 Hz scans, 1.7 Hz classification; es
 the robot). Raise it if the CPU allows (measure with `top` / `cpu_monitor.py` with FAST-LIO, lidar_localization, the
 multispectral capture and the driver running).
 
+The fine near zone (2026-12-16 lab bags, `tools/live_layer_offline.py --every 2`, process time of its own calls): 15-17
+ms per processed scan (adding points every 2nd one, the visibility test every one) and 4.5 ms per classification, so
+0.09-0.10 core at nav.launch's 5 Hz / 2.5 Hz and ~0.06 at robot.launch's 3.3 Hz / 1.7 Hz (robot estimate 0.09-0.12).
+`near_enable:=false` removes it. Its cloud (20 000-37 000 points in the lab, ~0.4 MB) is only built for subscribers.
+
 ## Safety chain and the robot's twist_mux
 
 Clearpath's inputs, read from the 2026-11-30 bags (`/diagnostics_agg`, twist_mux status;
@@ -664,7 +848,7 @@ Start on the robot (on top of the robot's services; FAST-LIO, wheel_odom_fix, th
 lidar_localization are included; [deployment.md](deployment.md)):
 ```bash
 roslaunch husky_nav_robot robot.launch mode:=nav                                   # dry run: /nav/cmd_vel_dryrun
-roslaunch husky_nav_robot robot.launch mode:=nav armed:=true max_speed:=0.3        # dead-man L2 (deadman_axis:=2)
+roslaunch husky_nav_robot robot.launch mode:=nav armed:=true                       # L2 held = 0.3 m/s, R2 held = 0.7 m/s
 roslaunch husky_nav_robot robot.launch mode:=nav allow_arm:=true                   # arm / disarm later (GUI, set_armed)
 rosservice call /nav/cmd_gate/set_stop "data: true"     # autonomy STOP (false: release + resume the route)
 # drive a route (map xy of the current version, or lat/lon / GeoJSON):
@@ -693,14 +877,14 @@ everything at any moment.
    a route along that path: RViz shows the local costmap (operator, people, trees, curbs lethal; ground, canopy not),
    and `/nav/cmd_vel_shadow` follows the route.
 2. **Joystick chain check (wheels in the air first, then robot still)**: autonomy armed (`robot.launch mode:=nav
-   armed:=true max_speed:=0.2`, dead-man L2 = `deadman_axis:=2` by default; check the layout with `rostopic echo
+   armed:=true slow_speed:=0.2`, dead-men L2 = `deadman_axis:=2` and R2 = `deadman_fast_axis:=5` by default; check the layout with `rostopic echo
    /joy_teleop/joy`: the teleop enable is button 4 = L1, turbo 5 = R1), no goal: `/cmd_vel` silent. Send a 5 m goal:
    the robot must not move until L2 is held; release it -> stops within ~0.1 s (HELD), press it -> continues; switch the
    controller off / walk out of Bluetooth range -> stops within ~0.5 s (measure: see robot_runbook.md); L1 + stick ->
    twist_mux selects joy (priority 10), the mission goes PAUSED; releasing L1 with L2 still held must NOT restart it;
    release and press L2 -> continues; GUI STOP -> stops, L2 does not release it, «Reanudar» does.
 3. **First autonomous meters (0.2 m/s)**: 20-30 m straight on the wide path, operator walking beside with the
-   joystick, a colleague as spotter. Then 0.35 m/s, then 0.5 m/s for the full 140 m route of
+   joystick (L2), a colleague as spotter. Then 0.3 m/s (L2), then R2, walking behind, for the full 140 m route of
    [robot_runbook.md](robot_runbook.md#outing-2-first-autonomous-routes) (scenario S1 of the simulation).
 4. **Behaviors (0.3 m/s)**: a person steps onto the path 6-8 m ahead and stays (detour inside the corridor or stop);
    a person crosses (stop / slow, resume); `rosservice call /localization/relocalize` (LOST -> stop, resumes 3 s after
@@ -725,9 +909,12 @@ outputs, ROS environments) from [dev/dev_env.sh](../dev/dev_env.sh) (`NAV_*` var
 
 **1. Property tests of the mission core** (`test/mission_fuzz.py`; `test/test_mission_properties.py` in the normal unit
 tests; failing seeds kept in `test/mission_fuzz_regressions.json`). One seed = a synthetic campus graph (4 x 3 blocks
-of ~30 m, random widths, inferred edges, a dead end; with generator 3, the default, the paths are paved bands of their
-p10 width between walls: a static c-space given to the mission (`set_cspace`: route shaping, narrow passages on the
-0.9-1.4 m edges) and walls in the live layer and for the robot; `--version 2` has no walls), a random request (via
+of ~30 m, random widths, inferred edges, a dead end) and the navigation grid of the same paths, planned on the grid or,
+with `--planner graph`, on the graph (same world, start and request; from generator 3 on the paths are paved bands of their p10
+width between walls: a static c-space given to the mission (`set_cspace`: route shaping, narrow passages on the 0.9-1.4 m
+edges) and walls in the live layer and for the robot; generator 4, the default, also has the narrow places of
+`min_free_width_m`, which the operator takes the robot across; `--version 3`: without them, `--version 2`: no walls), a
+random request (via
 points / drawn line / edge sequence, multi-stop, inferred allowed or not, final heading) and random events, played
 against the REAL `Mission` and `CmdGate` through a copy of route_manager_node's glue, with stand-ins for the rest: a
 skid-steer robot, a path-following controller (pure pursuit, stops in front of obstacles within a per-seed TEB
@@ -751,7 +938,9 @@ Invariants checked at every step:
 - **stuck**: "no progress" only when the progress on the current route grew less than `stuck_min_progress_m` (+ 1 m) in
   the last `stuck_s`;
 - **rejoin**: a route resumed with the robot > 3 m off it goes through a connector;
-- **reroute**: no re-route of an edge already excluded; no "no alternative" just because the blocked point lies on a
+- **ground** (grid): routes on cells their request may use and off the closed zones, but for the approach of a robot that
+  stands off them; detours on cells the robot may use;
+- **reroute**: on the graph, no re-route of an edge already closed; no "no alternative" just because the blocked point lies on a
   route segment without a graph edge; no re-route longer than the limit unless the operator stand-in accepted it (it
   accepts a waiting long re-route after 1-20 s with p 0.7, always in the calm phase, on its own random stream);
 - **goal**: SUCCEEDED only with the robot within `goal_tolerance_m` (+ 0.5 m) of the route's end (`goal_stuck_tol_m`
@@ -759,7 +948,7 @@ Invariants checked at every step:
 - **terminate**: the calm phase ends in a terminal state or an explicit operator wait;
 - **feedback**: JSON without NaN; one **done**; no **crash** (exception) of the core.
 
-A seed takes ~2-4 s (Python 3.8); `--jobs` runs them in parallel.
+A seed takes ~2-4 s on the graph and ~10 s on the grid (Python 3.8); `--jobs` runs them in parallel.
 ```bash
 python nav_bringup/test/mission_fuzz.py --seeds 0:2000 --jobs 8 --out fuzz.json      # campaign; failing seeds + repro
 python nav_bringup/test/mission_fuzz.py --seed 108 -v                                 # one seed: events + transitions
@@ -768,16 +957,18 @@ NAV_BRINGUP_SRC=<copy>/nav_bringup/src python nav_bringup/test/mission_fuzz.py .
 ```
 The regression file keeps `regression` seeds (must pass), `known_bug` seeds and open `known_issues` (run and reported,
 never failing the unit tests; `--known <file>` does the same for a campaign, without it `mission_fuzz.py` is strict).
-`test_mission_properties.py` runs 4 fixed random seeds (generator 2), every regression seed, the known bugs, the long
-re-route confirmation (`--set` as above, with a mutation that removes the limit and must be flagged) and a livelock
-mutation check: with the blockage-episode rule removed in-process (wait restarted at every BLOCKED entry, detours not
-checked against the stretch they rejoin into) seeds 5 and 172 must be flagged. With that rule removed from a copy of the
-core, 10 of 400 seeds of generator 2 fail.
+`test_mission_properties.py` runs 4 fixed random seeds on the grid and on the graph (there, generator 2), every
+regression seed with its planner and generator, the known bugs, the long re-route confirmation (`--set` as above, with a
+mutation that removes the limit and must be flagged) and a livelock mutation check: with the blockage-episode rule
+removed in-process (wait restarted at every BLOCKED entry, detours not checked against the stretch they rejoin into)
+seeds 5 and 172 must be flagged. With that rule removed from a copy of the core, 10 of 400 seeds of generator 2 fail.
 
 **2. Simulation campaign** (`tools/sim_campaign.py`; nightly `tools/sim_nightly.sh`). The real stack in `nav_sim` on
 simulated time (`/clock` at `--rate` x wall time; the simulator subclasses `nav_sim.Sim`), one random scenario per seed
 over the whole map: start on a driven edge, 1-3 waypoints (driven or, with allow_inferred, inferred), 30 % with a final
-heading, 40-260 m; people standing / beside / crossing / oncoming and barriers timed to meet the robot; dead-man
+heading, 40-260 m. On a map with a navigation grid the waypoints lie within 1 m of the graph, on ground the robot may
+use, and both planners reach them, so a seed is the same scenario for both (`--planner graph` runs the stack on the
+graph) and they can be compared; people standing / beside / crossing / oncoming and barriers timed to meet the robot; dead-man
 releases, takeovers (then a fresh L2 press or «Reanudar»), STOP windows, LOST / DEGRADED. A start on a piece of the
 driven graph from which no request can be planned takes another start. Checks per run: outcome with reason, time budget,
 stuck (> 45 s still while driving), oscillation (state cycling, pivoting back and forth), collisions with the
@@ -791,6 +982,7 @@ INCONC runs, 2 master busy.
 ```bash
 python nav_bringup/tools/sim_campaign.py campaign <out> --n 30 --seed0 100 --port 11501 --blackbox  # LATEST map, 0.5x
 python nav_bringup/tools/sim_campaign.py one <out>/c00105/scenario.json <repro dir> --rate 0.5
+python nav_bringup/tools/sim_campaign.py campaign <out graph> --planner graph --n 30 --seed0 100    # the same on the graph
 python nav_bringup/tools/sim_campaign.py gen <seed>          # print a scenario; report <out>: rebuild the summary
 ```
 `--max-budget-s S` keeps only seeds whose time budget is <= S simulated seconds (the predeploy check: 4 routes
@@ -816,24 +1008,25 @@ python3 nav_bringup/tools/resguard.py run --label X --tsv res.tsv --json res.jso
 python3 nav_bringup/tools/resguard.py summary <out>/resources.tsv                                # mean / peak
 ```
 
-**3. Map consistency** (`tools/map_check.py --map-root <map_root> --version <version> [--out DIR] [--strict]
-[--max-blocked-edges N]`, read-only, no ROS): files the robot needs, graph components and bridges (edges whose
-blockage cannot be re-routed), every driven edge swept by the robot body against the costmap's lethal cells
-(`products.driven_conflicts`) with the blocked stretches and whether the robot can pass anywhere inside its corridor
-(obstacles grown by `detour_inflate_m`), POIs re-projected and snapped to the main driven component, reference routes
-(`<map_root>/annotations/reference_routes/*.geojson`) inside the map extent and plannable. Writes
-`map_check_<version>.json` / `.md`; exit code = number of ERRORs (WARNs too with `--strict`). v0002: 37 of 121 driven
-edges have lethal cells under the body on their centerline, **11 impassable inside their corridor** (182, 156, 118,
-143, 132, 0, 139, 84, 77, 176, 64; edge 84 = steps at 4.0-4.4 and 8.7-9.4 m), 82 bridges (1247 m), POIs OK, the
-reference route 94 % outside the map; v0004: 37 of 130, 12 impassable (edge 89 = v0002's 84), main driven component
-only 89 % (21 driven edges of the 2024 sessions outside it), the reference route 30 % outside.
+**3. Map consistency** (`tools/map_check.py --map-root <map_root> --version <version> [--out DIR] [--strict]`,
+read-only, no ROS). It reads the navigation grid (`products/navgrid`, required) and checks:
+- ERROR: a product the robot needs is missing, or the grid is not the one of this version and of its tiles; a POI more
+  than `max_snap_m` from the ground the robot reaches without permission; a reference route
+  (`<map_root>/annotations/reference_routes/*.geojson`) that cannot be planned although the map covers it;
+- WARN: the driven ground is not one piece over ground that needs no permission (where each piece comes closest to the
+  main one, and what lies between them); a reference route that needs permission or leaves the map;
+- INFO: driven ground outside the limits of the campus; driven ground behind a place narrower than `min_free_width_m`,
+  which the autonomy does not cross; cells under the robot's own path that the costmap blocks for their geometry (the
+  local planner sees them in the static layer).
+
+It writes `map_check_<version>.json` / `.md`; exit code = number of ERRORs (WARNs too with `--strict`).
 
 **Evaluation tools.** Shadow replay, simulation scenarios and the offline live layer (results in
 [Validation](#validation)):
 ```bash
 nav_bringup/tools/shadow_eval.sh <bag dir> <out> <session name> [rate start duration]   # reads > 2 GB of the bag
 python nav_bringup/tools/eval_shadow.py <out>                          # -> <out>/shadow_summary.json
-python nav_bringup/tools/sim_scenarios.py <out dir> [--set base|lab|doors|shape] [--only S1,S6]   # one master at a time
+python nav_bringup/tools/sim_scenarios.py <out dir> [--set base|lab|doors|shape] [--only S1,S6] [--planner graph]   # one master at a time
 python nav_bringup/tools/extract_scans.py <bag dir> <scans dir> --seg NAME:START:DUR
 python nav_bringup/tools/live_layer_offline.py --scans <scans dir>/NAME.npz --odom <fastlio_rec dir> --out <dir>
 ```
@@ -843,24 +1036,30 @@ A shadow replay needs the CPU: if FAST-LIO falls behind, the localization guard 
 
 | path | |
 |---|---|
-| `src/nav_bringup/live_layer.py` | live layer core: deskew, voxel memory, range-image clearing, drop rule, wrapper of `elevation` / `traversability` |
-| `src/nav_bringup/route_core.py` | route specs (GeoJSON, lat/lon, map xy, edges), map matching, `Route`, progress tracker, corridor wall, blockage check, A* detour, back-to-node re-route |
-| `src/nav_bringup/path_shape.py` | static c-space of a map version (walkable / geometric / all-obstacle clearances), route shaping (elastic band, escape), per-pose annotations (narrow passages, doors), corridor from the c-space, doors / narrow zones from the map annotations, path metrics |
-| `src/nav_bringup/mission.py` | route manager state machine (time injected, no ROS): narrow-passage mode, doors |
+| `src/nav_bringup/live_layer.py` | live layer core: deskew, voxel memory, range-image clearing, drop rule, wrapper of `elevation` / `traversability`, fine near zone, costmap points |
+| `src/nav_bringup/near_cloud.py` | the near zone's cloud (`~near`) and its measurements: free width across a line or a straight motion, widths along a path, footprint clearance, the robot's outline by height; the version's fine map |
+| `src/nav_bringup/grid_router.py` | planner on the navigation grid: loading, two-scale search, cost, smoothing, snapping, closed zones, perimeter |
+| `src/nav_bringup/route_core.py` | route specs (GeoJSON, lat/lon, map xy, edges), `Route`, progress tracker, corridor wall, blockage check, A* detour, the cells of a blocking obstacle; `GraphRouter`, the planner on the path graph (baseline) |
+| `src/nav_bringup/path_shape.py` | static c-space of a map version (walkable / geometric / all-obstacle clearances), route shaping (elastic band, escape), per-pose annotations (narrow passages, doors), corridor from the c-space, doors from the map annotations, path metrics |
+| `src/nav_bringup/mission.py` | route manager state machine (time injected, no ROS): narrow-passage mode, narrow places, doors, parking |
+| `src/nav_bringup/parking.py` | parking spots of the map annotations and the maneuver into / out of one (turn in place, straight line; ROS-free) |
 | `src/nav_bringup/cmd_gate.py` | velocity gate logic and hard limits |
 | `nodes/live_traversability_node`, `route_manager_node`, `cmd_gate_node` | rospy wrappers |
 | `action/FollowRoute.action`, `srv/PlanRoute.srv`, `srv/GetPathGraph.srv` | route manager API |
 | `config/live_layer.yaml`, `costmap_common.yaml`, `costmap_global.yaml`, `costmap_local.yaml`, `mbf.yaml`, `teb.yaml`, `route_manager.yaml`, `cmd_gate.yaml` | parameters |
 | `launch/nav.launch` | live layer + route manager + gate + move_base_flex ([arguments](#launch-launchnavlaunch)) |
-| `test/test_live_layer.py`, `test/test_route_mission.py`, `test/sim_scan.py` | 51 unit tests (synthetic ray-cast scans; a synthetic path graph; gate: dead-man axis / freshness / presses, STOP latch, arming; mission: holds, STOP, takeover resume, rejoin (also through HELD), two blockages without livelock, controller failures without livelock, re-route edge choice, long re-route waits for the operator, no alternative / destination blocked, final heading turn) |
-| `test/test_path_shape.py` | 18 unit tests (synthetic c-space with a zig-zag track, a 1.1 m pinch, an island, a doorway): shaping invariants (in the c-space, clearance >= min(0.7, the graph route's), band, topology, centered in the pinch), waypoint anchors, narrow flags, corridor connectivity, perpendicular doors, plan-time warnings, a box against the wall, escape off a small obstacle but not through a doorway threshold, staggered obstacles as a narrow passage, the band kept off static obstacles; mission narrow speeds / controller, narrow blockage without detour, doors: automatic, timeout, glass automatic / manual (GUI confirm, fresh dead-man press) |
+| `test/test_live_layer.py`, `test/test_route_mission.py`, `test/sim_scan.py` | 53 unit tests (synthetic ray-cast scans; a synthetic path graph; gate: dead-man axis / freshness / presses, STOP latch, arming; mission: holds, STOP, takeover resume, rejoin (also through HELD), two blockages without livelock, controller failures without livelock, re-route edge choice, long re-route waits for the operator, no alternative / destination blocked, final heading turn) |
+| `test/test_grid_router.py`, `test/grid_world.py` | unit tests of the grid planner and the mission on it (synthetic grids): no passage lost nor invented by the coarse nodes in random worlds with one-cell gaps and thin walls, also with zones closed; cost against the best path over all the cells; straight and smooth routes; permission for seen ground; snapping and refusals; a drawn line; the files of a version; blockages in a wide place, in a path, boxed in, stuck; narrow places; the perimeter (robot outside, waypoint outside, detour, shaping, corridor, resume) |
+| `test/test_near_cloud.py` | the near zone on synthetic scans (a 0.90 m gap measured to the centimetre, a low box remembered beside the robot, a person who left, close returns, footprint empty) and the measurements |
+| `test/test_parking.py` | the maneuver on a kinematic robot with lag, slip and localization noise (lab spot: 6 arrivals up to 40 cm and 75° off, within 3 cm), its stops; the mission parking at the end, leaving first, joystick, holds, obstacles, localization, spots from the annotations |
+| `test/test_path_shape.py` | 30 unit tests (synthetic c-space with a zig-zag track, a 1.1 m pinch, an island, a doorway): shaping invariants (in the c-space, clearance >= min(0.7, the graph route's), band, topology, centered in the pinch), waypoint anchors, narrow flags, corridor connectivity, perpendicular doors, plan-time warnings, a box against the wall, escape off a small obstacle but not through a doorway threshold, staggered obstacles as a narrow passage, the band kept off static obstacles; mission narrow speeds / controller, narrow blockage without detour, doors: automatic, timeout, glass automatic / manual (GUI confirm, fresh dead-man press); narrow places: round them, stop before them, start / destination on their edge or inside, doors, re-routes; measured narrow places: crossed slowly with the tight controller, too narrow, not measured, outdoors, without a cover layer or open on a side = waits as before (goes on once it widens), the floor out of view while crossing, someone steps in, the fine map keeps one on the route |
 | `test/mission_fuzz.py`, `test/test_mission_properties.py`, `test/mission_fuzz_regressions.json` | randomized property tests of the mission core (harness + CLI; 5 unit tests: random seeds, regression seeds, known bugs, the long re-route confirmation and the livelock mutation check; ~1-3 min) |
 | `tools/sim_campaign.py`, `tools/sim_nightly.sh` | DEV: simulation fuzz / soak campaign on simulated time (checks, starvation -> INCONC, artifacts, report) and its nightly runner (cron-ready) |
 | `tools/resguard.py` | DEV: resource policy of the PC test tools (nice 19, ionice, `MAX_CPUS` CPUs, process-tree sampler `resources.tsv`, `MAX_RAM_GB` cap) |
-| `tools/map_check.py` | map consistency checks of a version (read-only): graph, driven edges compared with the costmap for the footprint, POIs, reference routes |
+| `tools/map_check.py` | map consistency checks of a version (read-only): driven ground in one piece, narrow places, cells the costmap blocks on driven ground, POIs, reference routes |
 | `tools/extract_scans.py`, `tools/live_layer_offline.py` | DEV: decode bag segments; the live layer offline compared with the static map |
 | `tools/shadow_eval.sh`, `tools/shadow_driver.py`, `tools/eval_shadow.py` | DEV: shadow-mode replay of a bag (private ROS master), its missions, its evaluation |
-| `tools/nav_sim.py`, `tools/sim_run.sh`, `tools/sim_scenarios.py`, `tools/sim_twist_mux_robot.yaml` | DEV: closed-loop kinematic simulation (doors: opaque / glass, opening after a trigger, operator confirmation) and its scenario sets `base` / `lab` / `doors` / `shape` (`--set`, `--ros-port`); `sim_run.sh interactive` (+ `NAV_GUI_PORT`) for the navigation GUI ([nav_gui.md](nav_gui.md)) |
+| `tools/nav_sim.py`, `tools/sim_run.sh`, `tools/sim_scenarios.py`, `tools/sim_twist_mux_robot.yaml` | DEV: closed-loop kinematic simulation (doors: opaque / glass, opening after a trigger, operator confirmation; the near zone, and with `fine_world` from the version's fine map, the truth staying the cells) and its scenario sets `base` / `lab` / `doors` / `shape` (`--set`, `--ros-port`); `sim_run.sh interactive` (+ `NAV_GUI_PORT`) for the navigation GUI ([nav_gui.md](nav_gui.md)) |
 
 Tests: `python -m unittest discover -s nav_bringup/test` (Python 3.8 and 3.12; most of the time goes to the property
 tests).
@@ -891,16 +1090,17 @@ tests).
   invisible to the LiDAR; sim D5): set the wait per site or mark it manual (operator confirmation). A fresh dead-man
   press while waiting confirms a door (also a Bluetooth gap that the gate counts as a new press). `TebNarrow` on the
   real skid-steer and the side-gap speeds need the robot.
-- **Driven edges impassable in the map.** Where `map_check.py` marks driven edges impassable inside their corridor, the
-  simulated robot stops (in runs without any person, barrier or event too): TEB pivots back and forth in place or its
-  oscillation detector (error 105) fires, and the mission waits BLOCKED for the operator. Part of it are zero-height
-  "step" cells beside driven tracks (reason 258, not driven), which the simulator makes solid: a map-product question.
+- **Driven ground the costmap blocks.** Where `map_check.py` reports conflicts (cells under the robot's own path that the
+  costmap marks lethal for their geometry), the simulated robot may stop in runs without any person, barrier or event too:
+  TEB pivots back and forth in place or its oscillation detector (error 105) fires, and the mission waits BLOCKED for the
+  operator. Part of them are zero-height "step" cells beside driven tracks (reason 258, not driven), which the simulator
+  makes solid: a map-product question.
 - **Shadow-mode limits**: the operator drove at ~0.94 m/s on his own line, so the shadow commands (stops in 30 % of
   the on-route samples, TEB infeasible from a state it did not create) say little about closed-loop control; the
   replay stalls (IMU / odometry gaps) made the localization guard restart FAST-LIO 13+ times per bag (LOST 5-22 %).
 - **TEB on the real skid-steer** (pivot turns, wheel slip, the 0.6 rad/s limit) is only simulated kinematically; the
   simulator's live layer is idealized (static map obstacles + discs, 2D visibility).
-- **Global planner unused**: routes come from the graph; mbf's `get_path` / `move_base` are available but configured
+- **Global planner unused**: routes come from the route manager; mbf's `get_path` / `move_base` are available but configured
   only with defaults.
 - **Robot numpy**: Ubuntu 20.04 ships numpy 1.17; the code avoids newer APIs, but the unit tests have not been run on
   the robot yet (`deploy/install_robot.sh --tests`).
