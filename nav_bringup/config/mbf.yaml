@@ -5,6 +5,7 @@ controllers:
   - {name: TebLocalPlannerROS, type: teb_local_planner/TebLocalPlannerROS}
   - {name: TebAlign, type: teb_local_planner/TebLocalPlannerROS}        # final turn in place (teb.yaml TebAlign)
   - {name: TebNarrow, type: teb_local_planner/TebLocalPlannerROS}       # narrow passages / doors (teb.yaml TebNarrow)
+  - {name: TebTight, type: teb_local_planner/TebLocalPlannerROS}        # measured narrow places (teb.yaml TebTight)
 recovery_behaviors: []
 global_frame: map
 robot_frame: base_link

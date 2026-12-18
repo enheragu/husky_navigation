@@ -24,6 +24,7 @@ import sim_scan  # noqa: E402,F401  (sys.path for the repo's packages)
 from nav_bringup import mission as M  # noqa: E402
 from nav_bringup import path_shape as PS  # noqa: E402
 from nav_bringup import route_core as RC  # noqa: E402
+from umh_map_builder import traversability as T  # noqa: E402
 from umh_map_builder.elevation import GridSpec  # noqa: E402
 
 GEOREF = {"lat0_deg": 38.2765, "lon0_deg": -0.6880, "alt0_m": 100.0}
@@ -184,7 +185,7 @@ class TestShape(unittest.TestCase):
             door = {"id": "d1", "name": "Entrada", "x": 15.0, "y": 0.0, "heading_deg": 90.0, "width_m": width,
                     "door": "auto", "glass": False}
             m = M.Mission(RC.GraphRouter(graph()), {}, log=lambda s: None)
-            m.set_cspace(PS.CSpace(GRID, W, geo), [door], [])
+            m.set_cspace(PS.CSpace(GRID, W, geo), [door])
             ok, msg, r = m.start(0.0, {"mode": "via", "points": [(60.0, 0.0)]}, robot_xy=(0.0, 0.0))
             self.assertTrue(ok, msg)
             need = m.rp["robot_width_m"] + 2 * m.p["door_width_margin_m"]
@@ -296,7 +297,7 @@ class TestNarrowDoors(unittest.TestCase):
         cs = PS.CSpace(GRID, W, geo)
         m = M.Mission(RC.GraphRouter(graph()), dict({"blocked_wait_s": 3.0, "near_speed": 0.0}, **(params or {})),
                       log=self.logs.append)
-        m.set_cspace(cs, door if isinstance(door, list) else [door] if door else [], [])
+        m.set_cspace(cs, door if isinstance(door, list) else [door] if door else [])
         m.set_static_obstacles(GRID, geo, geo)            # the walls are the static map's obstacles
         self.live = Live()
         Xl, Yl = self.live.grid.centers()
@@ -384,7 +385,7 @@ class TestNarrowDoors(unittest.TestCase):
             obj = (np.hypot(X - x0, Y) <= 0.45) | ((X >= 28) & (X <= 32) & (np.abs(Y) > 0.45))       # (pinch: 1.1 m)
             cs = PS.CSpace(GRID, W & ~obj, geo | obj)
             m = M.Mission(RC.GraphRouter(graph()), {"near_speed": 0.0}, log=self.logs.append, shape_params={"enable": False})
-            m.set_cspace(cs, [], [])
+            m.set_cspace(cs, [])
             m.set_static_obstacles(GRID, cs.lethal, cs.lethal)
             x = np.arange(x0 - 8.0, x0 + 8.0, 0.25)
             r = PS.annotate(RC.Route(x, 0 * x, 0 * x, 0 * x, np.full(len(x), 4.0), []), cs, m.shp)
@@ -629,6 +630,329 @@ class TestEscapeAndNarrowWindow(unittest.TestCase):
         m0 = PS.path_metrics(r.x, r.y, cs)
         m1 = PS.path_metrics(r2.x, r2.y, cs)
         self.assertLess(m1["turn_deg_per_10m"], 0.4 * m0["turn_deg_per_10m"])      # still smoothed
+
+
+class TestNarrowPlaces(unittest.TestCase):
+    """The autonomy keeps out of places with less free width than min_free_width_m (0.95 m). Paths 3 m wide between walls:
+    the direct one along y = 0 (nodes at x = 0, 20, 40, 60) and, from x = 20 to x = 40, others at the given y."""
+    DOOR = {"id": "d1", "name": "Puerta", "x": 30.0, "y": 0.0, "heading_deg": 90.0, "width_m": 0.8, "door": "auto",
+            "glass": False}
+
+    def setUp(self):
+        self.logs = []
+
+    def mission(self, pinches=((30.0, 0.0, 0.8),), others=(14.0,), marked=(), driven=False, unknown=False, **params):
+        """pinches: (x, y, free width), walls 0.6 m long that leave only that width; unknown: of unknown ground."""
+        N = {0: (0.0, 0.0), 1: (20.0, 0.0), 2: (40.0, 0.0), 3: (60.0, 0.0)}
+        E = [(0, 1, [N[0], N[1]]), (1, 2, [N[1], N[2]]), (2, 3, [N[2], N[3]])] + \
+            [(1, 2, [N[1], (20.0, y), (40.0, y), N[2]]) for y in others]
+        grid = GridSpec.covering((-6, -6), (66, max(others or (0.0,)) + 6), 0.1)
+        X, Y = grid.centers()
+        walk, track, edges = np.zeros(grid.shape, bool), np.zeros(grid.shape, bool), []
+        for k, (u, v, Q) in enumerate(E):
+            P = PS.resample(np.array(Q), 0.5)[0]
+            for (x0, y0), (x1, y1) in zip(Q[:-1], Q[1:]):
+                for mask, h in ((walk, 1.5), (track, 0.2)):
+                    mask |= (X > min(x0, x1) - h) & (X < max(x0, x1) + h) & (Y > min(y0, y1) - h) & (Y < max(y0, y1) + h)
+            L = float(PS.arclen(P)[-1])
+            edges.append({"id": k, "u": u, "v": v, "points": np.c_[P, np.zeros(len(P))], "length_m": L,
+                          "width_min_m": 2.0, "width_p10_m": 3.0, "slope_p95_deg": 0.0, "driven": True,
+                          "inferred": False, "conflict_frac": 0.0, "indoor_frac": 0.0, "surface": "paved", "sessions": 1})
+        pinch = np.zeros(grid.shape, bool)
+        for x, y, w in pinches:
+            pinch |= (np.abs(X - x) < 0.3) & (np.abs(Y - y) > w / 2) & (np.abs(Y - y) < 1.6)
+        # the layers of a map version; `driven`: the robot drove over the walls of the pinches
+        L = {"cls": np.where(walk, T.FREE, T.LETHAL).astype(np.uint8),
+             "surface": np.where(walk, T.SURF_PAVED, 0).astype(np.uint8),
+             "reasons": np.where(walk, 0, T.R_OBSTACLE).astype(np.uint16),
+             "driven": (track | (pinch & driven)).astype(np.uint8)}
+        L["cls"][pinch] = T.UNKNOWN if unknown else T.LETHAL
+        L["reasons"][pinch] = 0 if unknown else T.R_OBSTACLE
+        nodes = [{"id": k, "x": q[0], "y": q[1], "z": 0.0, "degree": 2, "kind": "node"} for k, q in N.items()]
+        m = M.Mission(RC.GraphRouter({"nodes": nodes, "edges": edges, "georef": GEOREF, "version": "vTEST"}),
+                      dict({"blocked_wait_s": 2.0, "near_speed": 0.0, "resume_ok_s": 0.4}, **params), log=self.logs.append)
+        m.set_cspace(PS.CSpace.from_layers(grid, L, m.shp), list(marked))
+        leth = (L["cls"] == T.LETHAL) & ~(L["driven"] > 0)
+        m.set_static_obstacles(grid, leth, leth)
+        self.live = Live()                                             # 0.2 m cells
+        self.live.grid = GridSpec(grid.x0, grid.y0, 0.2, grid.nx // 2, grid.ny // 2)
+        self.live.lethal = leth[:grid.ny // 2 * 2, :grid.nx // 2 * 2].reshape(grid.ny // 2, 2, -1, 2).any((1, 3))
+        self.live.unknown = np.zeros(self.live.grid.shape, bool)
+        return m
+
+    def plan(self, m, goal=(60.0, 0.0), start=(0.0, 0.0)):
+        ok, msg, r = m.start(0.0, {"mode": "via", "points": [goal]}, robot_xy=start)
+        self.assertTrue(ok, msg)
+        self.assertEqual(m.feedback()["warnings"], r.geojson(m.router.enu)["features"][0]["properties"]["warnings"])
+        self.rob, self.t, self.presses = Robot(m), 0.0, 0
+        return r, msg
+
+    def drive(self, m, secs, until=None, joy=0.0):
+        """Ticks for secs or until until(m); joy: the operator drives the robot along the route at that speed."""
+        t1 = self.t + secs
+        while self.t < t1 and not (until is not None and until(m)):
+            if joy:
+                self.rob.s = min(self.rob.s + joy * 0.2, m.route.length)
+            obs = {"pose": self.rob.pose(), "pose_t": self.t, "loc_status": "OK", "loc_t": self.t, "joy": bool(joy),
+                   "ctrl": {"state": "active"}, "ctrl_new": False, "live": self.live.obs(self.t),
+                   "deadman_presses": self.presses}
+            self.rob.step(m.tick(self.t, obs), 0.2)
+            self.t += 0.2
+
+    def cross(self, m, to_s):
+        """A joystick takeover up to arc length to_s, then a fresh dead-man press."""
+        self.drive(m, 200.0, until=lambda m_: self.rob.s >= to_s, joy=0.5)
+        self.assertEqual(m.state, M.OVERRIDE)
+        self.drive(m, 0.6)
+        self.assertEqual((m.state, m.paused_by), (M.PAUSED, "joystick"))
+        self.presses += 1
+        self.drive(m, 1.0)
+
+    def assert_waits(self, m, width, text):
+        """The robot comes to the place ahead and waits before it, with the words of the plan."""
+        q = m._narrow_next(self.rob.s)
+        self.drive(m, 400.0, until=lambda m_: m_.state in (M.BLOCKED,) + M.TERMINAL)
+        fb = m.feedback()
+        self.assertEqual((m.state, fb["no_alternative"], fb["message"]), (M.BLOCKED, "narrow_place", text), self.logs[-4:])
+        self.assertAlmostEqual(fb["narrow_place"]["width_m"], width, delta=0.11)
+        gap = q["s"] - m.tracker.s - m.rp["robot_length_m"] / 2.0
+        self.assertTrue(m.p["door_stop_m"] - 0.2 <= gap <= m.p["door_stop_m"] + 0.15, gap)      # as at a door
+        n = len(self.logs)
+        self.drive(m, 30.0)                                  # no re-route, no detour, no end: it waits
+        self.assertEqual((m.state, m.reroutes, self.logs[n:]), (M.BLOCKED, 0, []))
+
+    def test_goes_round_without_asking(self):
+        m = self.mission()
+        r, msg = self.plan(m)
+        self.assertEqual(r.edges(), [0, 3, 2])
+        (w,) = m.warnings
+        self.assertEqual((w["kind"], w["need_m"]), ("narrow_round", 0.95))
+        self.assertAlmostEqual(w["width_m"], 0.8, delta=0.11)
+        self.assertAlmostEqual(w["direct_m"], 60.0, delta=0.5)
+        self.assertAlmostEqual(w["length_m"], r.length, delta=0.1)
+        self.assertIn("; warning: goes round a narrow place %.2f m wide: %.0f m instead of 60 m" % (
+            w["width_m"], r.length), msg)
+        self.drive(m, 600.0, until=lambda m_: m_.state in (M.BLOCKED,) + M.TERMINAL)
+        self.assertEqual(m.state, M.SUCCEEDED, self.logs[-4:])
+        # 0: off; a passage over the limit; walls of unknown ground; walls on cells the robot drove: the direct route
+        for kw in ({"min_free_width_m": 0.0}, {"pinches": ((30.0, 0.0, 1.2),)}, {"unknown": True}, {"driven": True}):
+            m = self.mission(**kw)
+            r, msg = self.plan(m)
+            self.assertEqual((r.edges(), m.warnings), ([0, 1, 2], []), kw)
+
+    def test_stops_before_it_when_there_is_no_way_round(self):
+        # no other path, or one longer than a re-route taken without the operator
+        for kw in ({"others": ()}, {"reroute_max_factor": 1.1, "reroute_max_extra_m": 10.0}):
+            m = self.mission(**kw)
+            r, msg = self.plan(m)
+            self.assertEqual(r.edges(), [0, 1, 2], kw)
+            (w,) = m.warnings
+            self.assertEqual((w["kind"], w["at"]), ("narrow_place", None))
+            self.assertAlmostEqual(w["s_m"], 29.7, delta=0.4)
+            text = "narrow place %.2f m wide at 30 m: cross it with the joystick" % w["width_m"]
+            self.assertIn("; warning: " + text, msg)
+            self.assert_waits(m, 0.8, text)
+            # the joystick released before the end of the passage: it goes on waiting; past it: the mission goes on
+            self.cross(m, r.narrow_places[0]["s"] + 0.1)
+            self.assertEqual(m.feedback()["no_alternative"], "narrow_place", self.logs[-3:])
+            self.cross(m, r.narrow_places[0]["s1"] + 1.0)
+            self.assertEqual(m.state, M.FOLLOWING, self.logs[-4:])
+            self.assertIsNone(m.feedback()["narrow_place"])
+            self.drive(m, 400.0, until=lambda m_: m_.state in (M.BLOCKED,) + M.TERMINAL)
+            self.assertEqual((m.state, m.code), (M.SUCCEEDED, "goal_reached"), self.logs[-4:])
+        # the robot starts right before it: waits at once, and goes on once past it
+        m = self.mission(others=())
+        r, _ = self.plan(m, start=(28.8, 0.0))
+        self.drive(m, 2.0)
+        self.assertEqual((m.feedback()["no_alternative"], m.sent_once), ("narrow_place", False), self.logs[-3:])
+        self.rob.moving = False
+        self.cross(m, r.narrow_places[0]["s1"] + 1.0)
+        self.assertEqual(m.state, M.FOLLOWING, self.logs[-4:])
+
+    def test_one_place_round_and_stop_before_another(self):
+        """Two narrow places, only the first one with a way round: round it, stop before the second. The way round of a
+        place must be free of other ones: with a narrow place on it too, the route stays direct."""
+        m = self.mission(pinches=((30.0, 0.0, 0.8), (50.0, 0.0, 0.7)))
+        r, _ = self.plan(m)
+        self.assertEqual(r.edges(), [0, 3, 2])
+        self.assertEqual([w["kind"] for w in m.warnings], ["narrow_round", "narrow_place"])
+        self.assert_waits(m, 0.7, RC.warning_text(m.warnings[1]))
+        m = self.mission(pinches=((30.0, 0.0, 0.8), (30.0, 14.0, 0.9)))
+        r, _ = self.plan(m)
+        self.assertEqual((r.edges(), [w["kind"] for w in m.warnings]), ([0, 1, 2], ["narrow_place"]))
+        m = self.mission(pinches=((30.0, 0.0, 0.8), (30.0, 14.0, 0.9)), others=(14.0, 24.0))      # a third path
+        r, _ = self.plan(m)
+        self.assertEqual((r.edges(), [w["kind"] for w in m.warnings]), ([0, 4, 2], ["narrow_round"]))
+
+    def test_start_and_goal_on_the_edge_of_the_narrow_place(self):
+        """The robot or the destination on the same edge as the narrow place, outside it: round it from its own side."""
+        m = self.mission()
+        r, _ = self.plan(m, goal=(35.0, 0.0))                          # 5 m past it: reached from the other end
+        self.assertEqual((r.edges(), m.warnings[0]["kind"]), ([0, 3, 1], "narrow_round"))
+        self.assertAlmostEqual(r.x[-1], 35.0, delta=0.1)
+        self.assertFalse(r.narrow_places)
+        r, _ = self.plan(m, start=(25.0, 0.0))                         # 5 m before it: turns back
+        self.assertEqual((r.edges(), m.warnings[0]["kind"]), ([1, 3, 2], "narrow_round"))
+        self.assertAlmostEqual(r.x[0], 25.0, delta=0.1)
+        # 5 m past it and no other way there: the route to the destination asked for, not to another path near it
+        m = self.mission(others=())
+        r, _ = self.plan(m, goal=(35.0, 0.0))
+        self.assertEqual((r.edges(), m.warnings[0]["kind"]), ([0, 1], "narrow_place"))
+
+    def test_start_or_goal_inside(self):
+        m = self.mission()
+        r, msg = self.plan(m, goal=(30.0, 0.0))
+        self.assertEqual((r.edges(), m.warnings[0]["at"]), ([0, 1], "goal"))
+        self.assertIn("at 30 m, at the destination: cross it with the joystick", msg)
+        self.assert_waits(m, 0.8, RC.warning_text(m.warnings[0]))
+        self.cross(m, r.length - 1.2)                                  # close enough: arrived
+        self.assertEqual((m.state, m.code), (M.SUCCEEDED, "goal_reached_near"), self.logs[-4:])
+        r, msg = self.plan(m, start=(30.0, 0.0))                       # the robot inside: drives out
+        self.assertEqual((r.edges(), m.warnings[0]["at"]), ([1, 2], "start"))
+        self.assertIn("starts inside a narrow place", msg)
+        self.drive(m, 400.0, until=lambda m_: m_.state in (M.BLOCKED,) + M.TERMINAL)
+        self.assertEqual(m.state, M.SUCCEEDED, self.logs[-4:])
+
+    def test_marked_door_keeps_its_own_rule(self):
+        for doors in (True, False):                                    # (doors: false = no waiting at them)
+            m = self.mission(marked=[self.DOOR], doors=doors)
+            r, _ = self.plan(m)
+            self.assertEqual((r.edges(), r.narrow_places), ([0, 1, 2], []))
+            self.assertEqual([w["kind"] for w in m.warnings], ["door_narrow"] if doors else [])
+
+    def test_reroute_goes_round_it_too(self):
+        """The direct way blocked: the shortest other one has a narrow place, the re-route takes the third by itself."""
+        m = self.mission(pinches=((30.0, 8.0, 0.8),), others=(8.0, 14.0))
+        r, _ = self.plan(m)
+        self.assertEqual((r.edges(), m.warnings), ([0, 1, 2], []))
+        X, Y = self.live.grid.centers()
+        self.live.lethal[(np.abs(X - 27.0) < 0.3) & (np.abs(Y) < 2.0)] = True
+        self.drive(m, 200.0, until=lambda m_: m_.reroutes or m_.state in M.TERMINAL)
+        self.assertEqual((m.state, m.route.edges()), (M.FOLLOWING, [1, 4, 2]), self.logs[-4:])
+        self.assertEqual([w["kind"] for w in m.feedback()["warnings"]], ["narrow_round"])
+        self.assertIn("goes round a narrow place", m.message)
+
+    def test_places_close_together_are_one(self):
+        q = [{"s": a, "s1": b, "width_m": w, "at": at, "edge": 1} for a, b, w, at in
+             ((0.0, 0.5, 0.9, "start"), (3.0, 3.0, 0.8, None), (8.0, 9.0, 0.7, None), (30.0, 31.0, 0.9, "goal"))]
+        j = PS.join_places(q, 10.0)
+        self.assertEqual([(k["s"], k["s1"], k["width_m"], k["at"]) for k in j],
+                         [(0.0, 0.5, 0.9, "start"), (3.0, 9.0, 0.7, None), (30.0, 31.0, 0.9, "goal")])
+
+
+class TestMeasuredNarrowPlaces(unittest.TestCase):
+    """Narrow places that the live layer's 5 cm near zone measures at least fine_min_width_m wide are crossed (slowly,
+    controller "tight"); the static map (0.1 m here) says 0.80 m, the 0.2 m live cells say 0.40 m. The scene and the
+    helpers of TestNarrowPlaces."""
+    setUp, plan, drive, base_mission = (TestNarrowPlaces.setUp, TestNarrowPlaces.plan, TestNarrowPlaces.drive,
+                                        TestNarrowPlaces.mission)
+
+    def near_walls(self, width, x0=29.7, x1=30.3, extra=()):
+        """Near-zone points of the pinch walls with the true free width `width` (5 cm, three heights) + extra points."""
+        x = np.arange(x0, x1 + 1e-6, 0.05)
+        P = [np.c_[x, np.full(len(x), sg * width / 2.0), np.full(len(x), h)] for sg in (1, -1) for h in (0.2, 0.7, 1.1)]
+        return np.concatenate(P + [np.asarray(extra, float).reshape(-1, 3)])
+
+    def mission(self, near_width=None, cover=2, **kw):
+        """cover: the static map's cover class everywhere (2 interior; None: a version without the layer)."""
+        m = self.base_mission(**dict({"others": ()}, **kw))
+        if cover is not None:
+            m.set_cover(m.cs.grid, np.full(m.cs.grid.shape, cover, np.uint8))
+        # the 0.2 m cells blur the pinch: 0.40 m between them (they would block the footprint)
+        X, Y = self.live.grid.centers()
+        self.live.lethal |= (np.abs(X - 30.0) < 0.3) & (np.abs(Y) > 0.2) & (np.abs(Y) < 1.0)
+        self.near = None if near_width is None else self.near_walls(near_width)
+        obs = self.live.obs
+        self.live.obs = lambda t: dict(obs(t), **({} if self.near is None else {"near": self.near, "near_t": t}))
+        return m
+
+    def run_to_end(self, m, secs=600.0):
+        tags, speeds = [], []
+        t1 = self.t + secs
+        while self.t < t1 and m.state not in M.TERMINAL + (M.BLOCKED,):
+            obs = {"pose": self.rob.pose(), "pose_t": self.t, "loc_status": "OK", "loc_t": self.t, "joy": False,
+                   "ctrl": {"state": "active"}, "ctrl_new": False, "live": self.live.obs(self.t),
+                   "deadman_presses": self.presses}
+            cmds = m.tick(self.t, obs)
+            tags += [(round(self.rob.s, 1), c[2]) for c in cmds if c[0] == "send_path"]
+            self.rob.step(cmds, 0.2)
+            speeds.append((self.rob.s, m.speed))
+            self.t += 0.2
+        return tags, speeds
+
+    def test_measured_wide_enough_crossed(self):
+        m = self.mission(near_width=0.86, fine_min_width_m=0.80)
+        r, msg = self.plan(m)
+        (w,) = m.warnings
+        self.assertEqual((w["kind"], w["measure_m"], w["fine_map_m"]), ("narrow_place", 0.8, None))
+        self.assertIn("the robot measures it before entering (it needs 0.80 m), else cross it with the joystick", msg)
+        tags, speeds = self.run_to_end(m)
+        self.assertEqual((m.state, m.code), (M.SUCCEEDED, "goal_reached"), self.logs[-5:])
+        q = r.narrow_places[0]
+        self.assertTrue(any("measured 0.86 m wide (needs 0.80): crossing it at 0.15 m/s" in x for x in self.logs))
+        self.assertIn("tight", [g for _, g in tags])
+        inside = [v for s_, v in speeds if q["s"] - 0.5 <= s_ <= q["s1"] + 0.2]     # (the stand-in snaps to 0.25 m poses)
+        self.assertTrue(inside and max(inside) <= 0.15, inside)
+        self.assertEqual(m.reroutes, 0)
+
+    def test_too_narrow_unseen_or_outdoors_waits_as_before(self):
+        for kw in ({"near_width": 0.76}, {"near_width": None}, {"near_width": 0.9, "fine_min_width_m": 0.0},
+                   {"near_width": 0.9, "cover": 1}, {"near_width": 0.9, "cover": None}, {"near_width": 0.9, "open": 1}):
+            m = self.mission(**dict({"fine_min_width_m": 0.80}, **{k: v for k, v in kw.items() if k != "open"}))
+            if kw.get("open"):
+                # one wall seen, nothing within 1 m on the other side: what narrows the place is not in the body band
+                self.near = self.near_walls(0.9)
+                self.near = self.near[self.near[:, 1] > 0]
+            r, msg = self.plan(m)
+            self.assertEqual(r.narrow_places[0]["measure_m"], None if "cover" in kw or not
+                             m.p["fine_min_width_m"] else 0.8, kw)
+            self.run_to_end(m)
+            fb = m.feedback()
+            self.assertEqual((m.state, fb["no_alternative"]), (M.BLOCKED, "narrow_place"), (kw, self.logs[-4:]))
+            gap = r.narrow_places[0]["s"] - m.tracker.s - m.rp["robot_length_m"] / 2.0
+            self.assertTrue(m.p["door_stop_m"] - 0.2 <= gap <= m.p["door_stop_m"] + 0.15, gap)
+            if kw.get("open"):
+                self.assertEqual(fb["narrow_measured"]["why"], "open on a side: not an obstacle it measures")
+            elif "cover" in kw:
+                self.assertIsNone(fb["narrow_measured"])
+            if kw["near_width"] == 0.76:
+                self.assertAlmostEqual(fb["narrow_measured"]["width_m"], 0.76, delta=0.01)
+                # it widens (a box taken away): the robot goes on by itself
+                self.near = self.near_walls(0.9)
+                self.drive(m, 400.0, until=lambda m_: m_.state in M.TERMINAL)
+                self.assertEqual(m.state, M.SUCCEEDED, self.logs[-4:])
+            elif kw["near_width"] is None:
+                self.assertEqual(fb["narrow_measured"]["why"], "no fine near zone")
+
+    def test_someone_steps_in_while_crossing(self):
+        m = self.mission(near_width=0.9, fine_min_width_m=0.80)
+        r, _ = self.plan(m)
+        q = r.narrow_places[0]
+        self.drive(m, 400.0, until=lambda m_: self.rob.s >= q["s"] - 0.3)
+        self.assertEqual(m.state, M.FOLLOWING, self.logs[-3:])
+        self.live.unknown[:] = True                    # inside, the floor around the robot is out of the sensor's view
+        self.drive(m, 1.0)
+        self.assertEqual((m.state, m.feedback()["tight"]), (M.FOLLOWING, True), self.logs[-3:])
+        self.live.unknown[:] = False
+        self.near = self.near_walls(0.9, extra=[[30.2, 0.05, 0.5], [30.2, -0.05, 0.5]])      # a leg in the gap ahead
+        self.drive(m, 2.0)
+        self.assertEqual((m.state, m.feedback()["no_alternative"]), (M.BLOCKED, "narrow_place"), self.logs[-3:])
+        self.near = self.near_walls(0.9)                                                     # gone
+        self.drive(m, 400.0, until=lambda m_: m_.state in M.TERMINAL)
+        self.assertEqual(m.state, M.SUCCEEDED, self.logs[-4:])
+
+    def test_fine_map_keeps_it_on_the_route(self):
+        # a way round exists: without a fine map (or one that says too narrow) the route goes round as before
+        for fine, edges in ((None, [0, 3, 2]), (0.76, [0, 3, 2]), (0.86, [0, 1, 2])):
+            m = self.mission(others=(14.0,), fine_min_width_m=0.80)
+            if fine is not None:
+                m.set_fine_map(self.near_walls(fine))
+            r, msg = self.plan(m)
+            self.assertEqual(r.edges(), edges, fine)
+            if fine == 0.86:
+                (w,) = m.warnings
+                self.assertEqual((w["kind"], w["fine_map_m"]), ("narrow_place", 0.86))
+                self.assertIn("the fine map says 0.86 m", msg)
 
 
 def route_s(r, x):

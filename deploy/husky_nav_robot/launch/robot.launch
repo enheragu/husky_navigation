@@ -22,7 +22,8 @@
                        /nav/cmd_vel = the autonomy's own input, priority 5, as autonomy.service runs it) and
                        needs an autonomy dead-man: deadman_axis:=2 (default: the DS4's L2 trigger held, ds4drv layout
                        measured in the 2026-11-30 bags, docs/nav_gui.md; the whole safety control on the left hand:
-                       L2 held = autonomy, L1 + left stick = takeover) or deadman_button:=N, or no_deadman:=true.
+                       L2 held = autonomy at slow_speed, R2 held (deadman_fast_axis:=5) = up to max_speed, L1 + left
+                       stick = takeover) or deadman_button:=N, or no_deadman:=true.
                        allow_arm:=true: arm / disarm at run time from the GUI (/nav/cmd_gate/set_armed; same dead-man
                        rule, never while a route is driven). stop_button / resume_button: optional joystick STOP latch
                        and resume (proposal: 14 = d-pad down, 13 = d-pad up held 1 s; verify with rostopic echo
@@ -30,11 +31,13 @@
 
        roslaunch husky_nav_robot robot.launch mode:=localize
        roslaunch husky_nav_robot robot.launch mode:=nav                                     (dry run)
-       roslaunch husky_nav_robot robot.launch mode:=nav armed:=true max_speed:=0.2           (L2 held = autonomy)
+       roslaunch husky_nav_robot robot.launch mode:=nav armed:=true                          (L2 held = autonomy, R2 = faster)
        roslaunch husky_nav_robot robot.launch mode:=nav allow_arm:=true                       (arm from the GUI) -->
   <arg name="mode" default="record" doc="record | localize | autonomy | nav"/>
   <arg name="map_root" default="/home/administrator/maps/umh"/>
   <arg name="map_version" default="LATEST"/>
+  <arg name="planner" default="air" doc="air: the navigation grid plus the paths known only from above (aerial photo and LiDAR, OSM),
+       both only with «Permitir caminos no recorridos» | grid: without them | graph. Without the aerial grid in the map: grid"/>
   <arg name="sessions_root" default="/media/administrator/data/map_sessions"/>
   <arg name="logger" default="true" doc="map_session_logger (every mode)"/>
   <arg name="session_scan_source" default="ouster_raw"
@@ -42,7 +45,9 @@
             sessions of the current map); fastlio_body: FAST-LIO's own deskewed scan (every 4th point, no reflectivity,
             less CPU)"/>
   <arg name="transform_tolerance" default="0.3" doc="lidar_localization map -> odom future-dating (>= 0.3 s for TEB)"/>
-  <arg name="max_speed" default="0.2" doc="autonomy speed cap m/s (route manager, TEB, gate; >= 0.79 rejected)"/>
+  <arg name="max_speed" default="0.7" doc="autonomy speed cap m/s (route manager, TEB, gate; >= 0.79 rejected): R2. The wheels are
+       measured up to 0.6; faster, with warm encoders, the odometry takes the commanded speed (user, 17-dic: 0.7)"/>
+  <arg name="slow_speed" default="0.3" doc="autonomy speed cap with L2 (deadman_axis) when R2 (deadman_fast_axis) is the fast one"/>
   <arg name="near_speed" default="0.3" doc="speed cap while a live obstacle the static map does not explain (people) is
        within near_slow_m of the footprint, ahead or to the sides (route manager; 0: off)"/>
   <arg name="near_slow_m" default="3.0"/>
@@ -54,6 +59,8 @@
   <arg name="deadman_axis" default="2"
        doc="/joy_teleop/joy axis that must be held for autonomy: 2 = DS4 L2 trigger (+1 released, -1 pressed); -1: none"/>
   <arg name="deadman_axis_threshold" default="-0.5"/>
+  <arg name="deadman_fast_axis" default="5"
+       doc="second dead-man, up to max_speed: 5 = DS4 R2 trigger; both held: slow; -1: none (deadman_axis then drives up to max_speed)"/>
   <arg name="no_deadman" default="false" doc="allow armed:=true without a dead-man button (not for the first tests)"/>
   <arg name="allow_arm" default="false" doc="arm / disarm at run time (GUI, /nav/cmd_gate/set_armed)"/>
   <arg name="stop_button" default="-1" doc="/joy_teleop/joy button that latches the autonomy STOP (proposal 14 = d-pad down)"/>
@@ -69,6 +76,9 @@
   <arg name="live_process_every" default="3"/>
   <arg name="live_update_every" default="2"/>
   <arg name="live_window_m" default="20.0"/>
+  <arg name="fine_min_width" default="0.0" doc="indoor narrow places the live layer's 5 cm near zone measures at least this wide
+       are crossed at 0.15 m/s (0: none, the joystick; 0.80 once tried on the robot, with near_costmap:=true)"/>
+  <arg name="near_costmap" default="false" doc="near the robot the costmaps get the 5 cm points instead of the 0.2 m cells"/>
 
   <!-- argument checks (a wrong value aborts the launch with the message) -->
   <arg name="_mode_ok" value="$(eval mode in ('record', 'localize', 'autonomy', 'nav') or int('mode must be record, localize, autonomy or nav'))"/>
@@ -104,6 +114,7 @@
   <include if="$(arg _nav)" file="$(find nav_bringup)/launch/nav.launch">
     <arg name="map_root" value="$(arg map_root)"/>
     <arg name="map_version" value="$(arg map_version)"/>
+    <arg name="planner" value="$(arg planner)"/>
     <arg name="cmd_vel_out" value="$(arg armed_topic)"/>
     <arg name="armed" value="$(arg armed)"/>
     <arg name="allow_arm" value="$(arg allow_arm)"/>
@@ -115,10 +126,14 @@
     <arg name="deadman_button" value="$(arg deadman_button)"/>
     <arg name="deadman_axis" value="$(arg deadman_axis)"/>
     <arg name="deadman_axis_threshold" value="$(arg deadman_axis_threshold)"/>
+    <arg name="deadman_fast_axis" value="$(arg deadman_fast_axis)"/>
+    <arg name="slow_speed" value="$(arg slow_speed)"/>
     <arg name="stop_button" value="$(arg stop_button)"/>
     <arg name="resume_button" value="$(arg resume_button)"/>
     <arg name="live_process_every" value="$(arg live_process_every)"/>
     <arg name="live_update_every" value="$(arg live_update_every)"/>
     <arg name="live_window_m" value="$(arg live_window_m)"/>
+    <arg name="fine_min_width" value="$(arg fine_min_width)"/>
+    <arg name="near_costmap" value="$(arg near_costmap)"/>
   </include>
 </launch>

@@ -1,11 +1,15 @@
 # route_manager_node. mission: nav_bringup.mission.MISSION_DEFAULTS; route: route_core.ROUTE_MGR_DEFAULTS;
-# routing: umh_map_builder.routing.ROUTE_DEFAULTS (driven_only is set from allow_inferred); shape:
-# nav_bringup.path_shape.SHAPE_DEFAULTS. Every key optional.
+# routing: the planner's costs, grid_router.GRID_DEFAULTS and umh_map_builder.routing.ROUTE_DEFAULTS (driven_only is set
+# from allow_inferred); shape: nav_bringup.path_shape.SHAPE_DEFAULTS. Every key optional.
+planner: grid                     # grid: the version's navigation grid (products/navgrid) | air: plus the paths known only
+                                  # from above (products/navgrid_air, always with permission) | graph: its path graph, the
+                                  # baseline of comparisons, also used when the version has no navigation grid
 tick_hz: 5.0
 controller: TebLocalPlannerROS
 align_controller: TebAlign        # final turn in place at the goal
 narrow_controller: TebNarrow      # narrow passages and doors
-annotations: ""                   # map annotations (doors, narrow zones); "" = <map_root>/annotations/pois.json
+tight_controller: TebTight        # narrow places measured wide enough (mission fine_min_width_m)
+annotations: ""                   # map annotations (doors); "" = <map_root>/annotations/pois.json
 dist_tolerance: 0.6
 corridor_size_m: 40.0
 publish_global_costmap: true      # products/costmap/global_costmap (raw) -> /nav/route_manager/global_costmap (latched)
@@ -26,12 +30,20 @@ mission:
   goal_stuck_tol_m: 1.5           # stuck / blocked this close to the end = arrived (SUCCEEDED, code goal_reached_near)
   near_speed: 0.3                 # live obstacle NOT in the static map (people ...) within near_slow_m of the footprint,
   near_slow_m: 3.0                # ahead or to the sides: speed capped at near_speed (nav.launch args; 0 = off)
+  seen_speed: 0.3                 # on ground seen but never driven (the live layer does not tell grass there); 0 = off
   near_static_tol_m: 0.5          # live cells this close to a static obstacle are explained by the map
   narrow_mode: true               # narrow passages: centreline, 0.15-0.25 m/s from the side gap, TebNarrow, no detour
   narrow_speed_min: 0.15          #   out of the passage; obstacles within footprint + narrow_margin_m protruding more
   narrow_speed_max: 0.25          #   than narrow_intrude_m into the static free space block it
   narrow_margin_m: 0.08
   narrow_intrude_m: 0.25
+  min_free_width_m: 0.95          # less free width than this between fixed obstacles is not for the autonomy (0 = off):
+                                  #   routes go round it, or stop before it and wait for the joystick; not at doors
+  fine_min_width_m: 0.80          # ... unless the live layer's 5 cm near zone measures it at least this wide (robot
+                                  #   width + room by its outline by height): then crossed at fine_speed (0 = never)
+  fine_speed: 0.15
+  fine_cover: 2                   #   only indoors: the static map's cover layer >= this under the whole place (2
+                                  #   interior, 1 roofed too, 0 anywhere; a version without the layer: never)
   doors: true                     # doors on the route (annotations kind puerta): stop before, wait, cross slowly
   door_width_margin_m: 0.08       # a door on the route narrower than the robot + 2 x this: plan-time warning
   door_stop_m: 1.2                # front bumper this far before the door line
@@ -49,12 +61,12 @@ routing:
   max_snap_m: 15.0
 shape:                            # global path shaping in the static c-space (nav_bringup/path_shape.py)
   enable: true
-  walkable: paved                 # paved | traversable (uncertain surface too)
+  walkable: paved                 # planner graph: paved | traversable (uncertain surface too); on the grid, its own ground
   narrow_walkable: traversable    # narrow passages: centred on the traversable ground (between the real walls)
   clear_pref_m: 1.2               # preferred robot-centre clearance to non-walkable ground
-  clear_min_m: 0.7                # kept at least (or the graph route's own clearance if smaller)
-  band_m: 3.0                     # never farther than this from the graph route
+  clear_min_m: 0.7                # kept at least (or the planned route's own clearance if smaller)
+  band_m: 3.0                     # never farther than this from the planned route
   narrow_width_m: 1.3             # narrow-passage mode below this free width across the path (each side's smallest
   narrow_window_m: 0.5            #   free space within +- narrow_window_m along it: staggered obstacles count)
-  escape_ramp_m: 1.5              # a graph route over a static obstacle is first moved sideways off it (ramps this long)
+  escape_ramp_m: 1.5              # a route over a static obstacle is first moved sideways off it (ramps this long)
   narrow_edge_width_m: 0.95       # ... and on graph edges with a p10 width below this

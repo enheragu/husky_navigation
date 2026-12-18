@@ -8,6 +8,7 @@ update_every: 2                     # classification + outputs at 2.5 Hz
 level_with_imu: true
 publish_grid: true
 max_lag_s: 0.6
+near_costmap: false                 # true: near the robot the costmaps get the 5 cm points instead of the 0.2 m cells
 layer:
   window_m: 24.0                    # classified square around the robot
   max_range_m: 20.0
@@ -20,6 +21,10 @@ layer:
   drop_max_dist_m: 6.0
   drop_skip_indoor: true
   lethal_subsample: 2
+  near_enable: true                 # 5 cm near zone (~near, nav_bringup.near_cloud): GUI «LiDAR», narrow places
+  near_radius_m: 5.0
+  near_min_range_m: 0.3
+  near_every: 2                     # points added at 2.5 Hz with process_every 2 (visibility test every scan)
   traversability:                   # live overrides of umh_map_builder.traversability (see LIVE_TRAV)
     obstacle_min_m: 0.15
     step_max_m: 0.08

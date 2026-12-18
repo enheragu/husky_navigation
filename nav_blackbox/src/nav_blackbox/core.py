@@ -277,7 +277,8 @@ def build_summary(t, triggers, decoded, extra=None):
     s = {"time": t, "time_local": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t)),
          "triggers": [{"t": round(a - t, 1), "kind": k, "detail": d} for a, k, d in triggers],
          "mission": {k: st.get(k) for k in ("state", "message", "code", "progress_m", "remaining_m", "length_m",
-                                            "speed_limit", "current_edge", "reroutes", "excluded_edges", "blockage",
+                                            "speed_limit", "planner", "current_ground", "current_edge", "reroutes",
+                                            "closed_zones", "excluded_edges", "blockage",
                                             "paused_by", "hold", "no_alternative", "stuck", "front_clearance_m",
                                             "unexpected_obstacle_m", "localization", "map_version", "stop_latched")},
          "gate": {k: gate.get(k) for k in ("reason", "limit", "hold", "armed", "out", "cmd_in", "stop", "deadman",
@@ -291,10 +292,11 @@ def build_summary(t, triggers, decoded, extra=None):
     for q in s["triggers"]:
         md.append("- **%s** (%+.1f s): %s" % (q["kind"], q["t"], q["detail"]))
     m = s["mission"]
-    md += ["", "## Mission", "", "state **%s** (%s), code %s; progress %s / %s m, edge %s, speed limit %s, re-routes %s, "
-           "excluded %s; paused_by %s, hold %s, no_alternative %s; localization %s" % (
-               m["state"], m["message"], m["code"], m["progress_m"], m["length_m"], m["current_edge"], m["speed_limit"],
-               m["reroutes"], m["excluded_edges"], m["paused_by"], m["hold"], m["no_alternative"], m["localization"]),
+    md += ["", "## Mission", "", "state **%s** (%s), code %s; progress %s / %s m, on %s, speed limit %s, re-routes %s, "
+           "closed %s; paused_by %s, hold %s, no_alternative %s; localization %s" % (
+               m["state"], m["message"], m["code"], m["progress_m"], m["length_m"],
+               m["current_ground"] or "edge %s" % m["current_edge"], m["speed_limit"], m["reroutes"],
+               ["%s at %s, %s" % (z.get("kind"), z.get("x"), z.get("y")) for z in m["closed_zones"] or []] or m["excluded_edges"], m["paused_by"], m["hold"], m["no_alternative"], m["localization"]),
            "", "## Gate", "", "reason **%s**, limit %s, armed %s, out %s, STOP %s, dead-man %s" % (
                s["gate"]["reason"], s["gate"]["limit"], s["gate"]["armed"], s["gate"]["out"],
                (s["gate"]["stop"] or {}).get("latched"), s["gate"]["deadman"]),

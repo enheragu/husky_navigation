@@ -3,8 +3,10 @@
 automatic checks, failure artefacts and a report. One run = one random scenario fully determined by (seed, map
 version, GENERATOR_VERSION):
 
-- a random route over the whole map: start on a driven edge (footprint free), 1-3 waypoints on the graph (driven, or
-  also inferred with allow_inferred), optional final heading (GeoJSON route with final_yaw_deg), length 40-260 m;
+- a random route over the whole map: start on a driven edge (footprint free), 1-3 waypoints beside the graph (driven, or
+  also inferred with allow_inferred) on ground the navigation grid lets the robot use, and which both planners reach: the
+  scenario is the same whatever plans it in the stack (--planner grid | graph), so that they can be compared; on a map
+  without a navigation grid, waypoints on the graph. Optional final heading (GeoJSON route with final_yaw_deg), length 40-260 m;
 - random people (standing on / beside the route, crossing, walking towards the robot) and barriers across the corridor
   (transient or permanent), timed to meet the robot;
 - random operator / system events: dead-man (L2) released, joystick takeovers (the operator drives the robot, then a
@@ -34,9 +36,10 @@ state, every cmd_vel stage, truth, joystick, localization status, exe_path resul
 passing runs keep only scenario.json + sim_summary.json + result.json.
 
   sim_campaign.py campaign <out> [--n 30] [--seed0 0] [--map-version LATEST] [--rate 0.5] [--port 11501] [--resume]
+                  [--planner graph]        # plan on the path graph (default: the stack's, the navigation grid)
                   [--deadline HH:MM]       # no run started after it
                   [--max-budget-s S]       # only seeds whose time budget is <= S simulated seconds (shorter campaign)
-  sim_campaign.py one <scenario.json> <out dir> [--rate 0.5] [--port 11501]    # reproduce one run
+  sim_campaign.py one <scenario.json> <out dir> [--planner graph] [--rate 0.5] [--port 11501]    # reproduce one run
   sim_campaign.py gen <seed> [--map-version LATEST]                              # print a scenario
   sim_campaign.py report <out>                                                   # rebuild summary.md / .json
 Exit code (campaign, one): 0 clean, 1 failing runs, 75 no failing run but INCONC (starved) ones, 2 master busy.
@@ -64,7 +67,7 @@ for _p in ("nav_bringup/src", "umh_map_builder/src", "map_session_logger/src"):
     if os.path.isdir(_q) and _q not in sys.path:
         sys.path.append(_q)            # after a catkin devel space (its nav_bringup has the generated messages)
 
-GENERATOR_VERSION = 2
+GENERATOR_VERSION = 3                       # 3: waypoints on the navigation grid (same scenarios as 2 without one)
 MAP_ROOT = os.environ.get("NAV_MAP_ROOT")   # dev/dev_env.sh
 OUTCOME = {0: "SUCCEEDED", 1: "FAILED", 2: "CANCELED", 3: "REFUSED", -1: "NONE"}
 ACTIVE = ("FOLLOWING", "DETOUR", "ALIGNING")
@@ -76,10 +79,12 @@ BAG_TOPICS = ["/sim/truth", "/nav/route_manager/status", "/nav/route_manager/eve
 
 # ------------------------------------------------------------------------------------------------ generator
 class MapData(object):
-    """Path graph + router (route_manager.yaml parameters) and the simulator's static obstacles of a map version."""
+    """Routers (route_manager.yaml parameters; grid None: no navigation grid) and the simulator's static obstacles of a map
+    version."""
 
     def __init__(self, map_root, version):
         import yaml
+        from nav_bringup import grid_router as GR
         from nav_bringup import route_core as RC
         from umh_map_builder import pathgraph as PG
         from umh_map_builder import products as PRD
@@ -93,6 +98,9 @@ class MapData(object):
             rm = yaml.safe_load(f) or {}
         self.graph = PG.load_yaml(os.path.join(vdir, "products", "path_graph", "path_graph.yaml"))
         self.router = RC.GraphRouter(self.graph, rm.get("route") or {}, rm.get("routing") or {})
+        self.grid = None
+        if os.path.exists(GR.navgrid_path(vdir)):
+            self.grid = GR.load_router(vdir, "grid", rm.get("route") or {}, rm.get("routing") or {})
         self.rp = RC.merged(rm.get("route") or {})
         self.g, L = PRD.read_layers(vdir, "traversability", ["cls", "reasons"])
         g = self.g
@@ -101,6 +109,30 @@ class MapData(object):
         pl = self.router.planner(allow_inferred=False)
         self.driven = [e for e in self.graph["edges"] if e.get("driven") and pl.usable(e) and e["length_m"] > 3.0]
         self.all = [e for e in self.graph["edges"] if e["length_m"] > 3.0]
+
+    def usable(self, xy, allow_inferred):
+        """The point can be given to both planners (it is on the grid's ground for this permission)."""
+        return self.grid is None or self.grid.snap(xy, allow_inferred)["dist_m"] == 0.0
+
+    def plan(self, pts, allow_inferred):
+        """The route through the points as the stack plans it: on the grid, when the graph reaches them too. Raises
+        ValueError."""
+        r = self.router.plan_via(pts, allow_inferred=allow_inferred)
+        if self.grid is None:
+            return r
+        g = self.grid.plan_via(pts, allow_inferred=allow_inferred)
+        g.graph_m = r.length
+        return g
+
+    def refused(self, pts):
+        """Neither planner reaches the points without permission for ground not driven."""
+        for q in (self.router, self.grid):
+            try:
+                if q is not None and q.plan_via(pts, allow_inferred=False):
+                    return False
+            except ValueError:
+                pass
+        return True
 
     def free(self, x, y, yaw, margin=0.25):
         c, s = math.cos(yaw), math.sin(yaw)
@@ -129,7 +161,7 @@ def generate(seed, md):
             xy, yaw = _point_on(rng, e)
             yaw += math.pi if rng.random() < 0.5 else 0.0
             yaw += rng.uniform(-0.3, 0.3)
-            if md.free(xy[0], xy[1], yaw):
+            if md.free(xy[0], xy[1], yaw) and md.usable(xy, False):
                 break
         ai = bool(rng.random() < 0.2)
         pool = md.all if ai else md.driven
@@ -137,15 +169,21 @@ def generate(seed, md):
             wps = []
             for _k in range(rng.choice([1, 1, 2, 3])):
                 q, _y = _point_on(rng, pool[rng.randint(len(pool))])
+                if md.grid is not None:                      # beside the graph's line
+                    q = q + rng.uniform(-1.0, 1.0, 2)
                 wps.append(q)
             try:                                             # as the route manager plans it (driven only unless ai)
-                r, rf = md.router.plan_via([xy] + wps, allow_inferred=ai), False
+                if not all(md.usable(q, ai) for q in wps):
+                    raise ValueError("a waypoint off the usable ground")
+                r, rf = md.plan([xy] + wps, ai), False
             except ValueError:
                 if rng.random() > 0.1:                       # keep ~10 % of the requests it must refuse
                     continue
                 try:
-                    r, rf = md.router.plan_via([xy] + wps, allow_inferred=True), True
+                    r, rf = md.plan([xy] + wps, True), True
                 except ValueError:
+                    continue
+                if md.grid is not None and not md.refused([xy] + wps):
                     continue
             route, goal_wps, refuse = r, wps, rf             # the last plannable request (its own waypoints)
             if 40.0 <= r.length <= 260.0:
@@ -156,7 +194,7 @@ def generate(seed, md):
         raise ValueError("seed %d: no plannable request from 20 starts on map %s" % (seed, md.version))
     wps = goal_wps
     planned = {"length_m": round(route.length, 1), "inferred_m": round(route.inferred_length(), 1),
-               "edges": [int(x) for x in route.edges()]}
+               "graph_m": round(getattr(route, "graph_m", route.length), 1), "edges": [int(x) for x in route.edges()]}
     sc = {"name": "c%05d" % seed, "seed": int(seed), "generator": GENERATOR_VERSION, "map_version": md.version,
           "interactive": True, "start": [round(float(xy[0]), 2), round(float(xy[1]), 2), round(float(yaw), 3)],
           "allow_inferred": ai, "max_speed": 0.0, "planned": planned, "people": [], "walls": [], "events": [],
@@ -253,7 +291,7 @@ def generate(seed, md):
     ev.sort(key=lambda q: q["t"])
     sc["events"] = ev
     sc["permanent_obstacle_s"] = [round(float(s), 1) for s in permanent]
-    sc["budget_s"] = round(60.0 + L / 0.3 + sum(q.get("dur", 0) + 5 for q in ev) + 30.0 * n_obs +
+    sc["budget_s"] = round(60.0 + max(L, planned["graph_m"]) / 0.3 + sum(q.get("dur", 0) + 5 for q in ev) + 30.0 * n_obs +
                            (40.0 if fy is not None else 0.0), 0)
     sc.setdefault("expect", "ANY")
     return sc
@@ -376,6 +414,7 @@ def sim_node():
                 rec.append(d.get("message"))
                 self.last_state = d.get("state")
             self.mon["status"].append(rec)
+            self.planner = d.get("planner")
             if d.get("state") == "BLOCKED" and d.get("no_alternative"):
                 self.blocked_since = self.blocked_since if self.blocked_since is not None else self.now()
             else:
@@ -515,7 +554,7 @@ def sim_node():
             for q in d["log"]:
                 q["t"] = round(q["t"] - tg, 2)
             d["summary"]["events"] = [(round(t - tg, 1), e) for t, e in self.events]
-            d["monitors"] = self.mon
+            d["monitors"], d["planner"] = self.mon, getattr(self, "planner", None)
             d["t_goal"] = tg
             wall = time.time() - t_wall0
             d["timing"] = {"rate": rate, "wall_s": round(wall, 1), "sim_s": round(rospy.get_time() - t_sim0, 1),
@@ -741,7 +780,7 @@ def check(sc, d):
             if m.any() and np.max(np.abs(auto[m, 1:])) > 1e-3:
                 F.append(("FAIL", "output", "autonomy /cmd_vel up to %.2f m/s, %.2f rad/s while %s (%.1f-%.1f s)" % (
                     np.max(np.abs(auto[m, 1])), np.max(np.abs(auto[m, 2])), kind, a, b)))
-    vmax = 0.5
+    vmax = float(d["summary"].get("v_limit") or 0.5)
     if len(v) and v.max() > vmax + 0.05:
         F.append(("FAIL", "speed", "robot speed %.2f m/s > %.2f" % (v.max(), vmax)))
     for a, b in windows(sc, "degraded", 1.5, 0.0):
@@ -839,8 +878,9 @@ def start_blackbox(P, env, out):
     P.env = saved
 
 
-def run_one(sc_path, out, port=11501, rate=0.5, map_root=MAP_ROOT, nav_args="", blackbox=False):
-    """One scenario in the closed loop; returns the sim summary dict (or None)."""
+def run_one(sc_path, out, port=11501, rate=0.5, map_root=MAP_ROOT, nav_args="", blackbox=False, planner=""):
+    """One scenario in the closed loop; returns the sim summary dict (or None). planner: grid | air | graph, "" the stack's."""
+    nav_args += " planner:=%s" % planner if planner else ""
     out = os.path.abspath(out)
     os.makedirs(out, exist_ok=True)
     with open(sc_path) as f:
@@ -864,13 +904,13 @@ def run_one(sc_path, out, port=11501, rate=0.5, map_root=MAP_ROOT, nav_args="", 
         P.start("twist_mux", ["rosrun", "twist_mux", "twist_mux", "__name:=twist_mux",
                               "cmd_vel_out:=/husky_velocity_controller/cmd_vel"])
         P.start("nav", ["roslaunch", "nav_bringup", "nav.launch", "live_layer:=false", "map_root:=%s" % map_root,
-                        "map_version:=%s" % sc["map_version"], "armed:=true", "deadman_axis:=2"] + nav_args.split())
+                        "map_version:=%s" % sc["map_version"], "armed:=true", "deadman_axis:=2", "deadman_fast_axis:=5"] + nav_args.split())
         P.start("rosbag_record", ["rosbag", "record", "-O", os.path.join(out, "sim.bag"), "__name:=sim_rec"] + BAG_TOPICS)
         if blackbox:
             start_blackbox(P, env, out)
         sim = P.start("nav_sim", [sys.executable, os.path.abspath(__file__), "sim", "_scenario:=%s" % os.path.abspath(sc_path),
                                   "_out:=%s" % summ, "_map_root:=%s" % map_root, "_version:=%s" % sc["map_version"],
-                                  "_rate:=%s" % rate, "_interactive:=true"])
+                                  "_rate:=%s" % rate, "_interactive:=true", "_air:=%s" % ("true" if planner == "air" else "false")])
         wall_max = float(sc.get("budget_s", 900)) / max(rate, 0.1) * 2.0 + 180.0
         t0 = time.time()
         while sim.poll() is None and time.time() - t0 < wall_max:
@@ -898,7 +938,7 @@ def evaluate(sc, d, out):
     res = s.get("result") or {}
     r = {"seed": sc["seed"], "name": sc["name"], "map_version": sc["map_version"], "outcome": oc, "code": code,
          "message": res.get("message"), "duration_s": res.get("duration_s"), "wall_s": res.get("wall_s"),
-         "route_m": sc["planned"]["length_m"], "path_m": s.get("path_m"), "budget_s": sc["budget_s"],
+         "planner": (d or {}).get("planner"), "route_m": sc["planned"]["length_m"], "path_m": s.get("path_m"), "budget_s": sc["budget_s"],
          "people": len(sc.get("people", [])), "walls": len(sc.get("walls", [])),
          "events": [e["type"] + ("/" + e["status"] if e.get("status") else "") for e in sc.get("events", [])],
          "final_yaw": sc.get("final_yaw_deg") is not None, "allow_inferred": sc.get("allow_inferred"),
@@ -935,7 +975,8 @@ def report(out):
         json.dump({"summary": agg, "runs": rows}, f, indent=1)
     me = os.path.relpath(os.path.abspath(__file__), os.getcwd())
     with open(os.path.join(out, "summary.md"), "w") as f:
-        f.write("# Simulation campaign %s\n\n" % os.path.basename(os.path.abspath(out)))
+        f.write("# Simulation campaign %s (planner %s)\n\n" % (os.path.basename(os.path.abspath(out)), ", ".join(
+            sorted({str(r.get("planner")) for r in rows}))))
         f.write("%d runs, outcomes %s; %d failing, %d with warnings, %d INCONC (starved of CPU: not valid); %.0f m of "
                 "routes, %.0f m driven; %.0f s simulated in %.0f s wall\n\nFindings: %s\n\n" % (
                     agg["runs"], agg["outcomes"], len(agg["failing"]), len(agg["warn"]), len(agg["inconc"]),
@@ -982,7 +1023,7 @@ def campaign(a):
             json.dump(sc, f, indent=1)
         t0 = time.time()
         try:
-            res = run_one(scp, d, a.port, a.rate, a.map_root, a.nav_args, a.blackbox)
+            res = run_one(scp, d, a.port, a.rate, a.map_root, a.nav_args, a.blackbox, a.planner)
         except RuntimeError as e:
             print("seed %d: %s" % (sc["seed"], e), flush=True)
             return 2
@@ -1028,6 +1069,7 @@ def main(argv=None):
     c.add_argument("--rate", type=float, default=0.5)
     c.add_argument("--port", type=int, default=11501)
     c.add_argument("--nav-args", default="")
+    c.add_argument("--planner", default="", choices=("", "grid", "air", "graph"), help="default: the stack's (route_manager.yaml)")
     c.add_argument("--resume", action="store_true")
     c.add_argument("--keep-all", action="store_true")
     c.add_argument("--blackbox", action="store_true", help="run nav_blackbox in the stack (incidents in <run>/blackbox)")
@@ -1040,6 +1082,7 @@ def main(argv=None):
     o.add_argument("--rate", type=float, default=0.5)
     o.add_argument("--port", type=int, default=11501)
     o.add_argument("--nav-args", default="")
+    o.add_argument("--planner", default="", choices=("", "grid", "air", "graph"))
     o.add_argument("--blackbox", action="store_true")
     g = sp.add_parser("gen")
     g.add_argument("seed", type=int)
@@ -1059,7 +1102,7 @@ def main(argv=None):
         scp = os.path.join(os.path.abspath(a.out), "scenario.json")
         if os.path.abspath(a.scenario) != scp:
             shutil.copy(a.scenario, scp)
-        res = run_one(scp, a.out, a.port, a.rate, a.map_root, a.nav_args, a.blackbox)
+        res = run_one(scp, a.out, a.port, a.rate, a.map_root, a.nav_args, a.blackbox, a.planner)
         r = evaluate(sc, res, os.path.abspath(a.out))
         print(json.dumps(r, indent=1))
         return 1 if r["fail"] else 75 if r["inconc"] else 0

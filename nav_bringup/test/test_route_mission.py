@@ -118,6 +118,21 @@ class TestRouteCore(unittest.TestCase):
             s, _ = tr2.update((xr, 0.07))
         self.assertAlmostEqual(s, 20.0 + (20.0 - 12.2), delta=0.4)
 
+    def test_progress_kept_after_a_detour(self):
+        """Back on the route 1 m from the rejoin point and nearer to an earlier stretch (a bend): the progress stays at the
+        rejoin point (nightly: 14.2 -> 12.5 m, and a new detour)."""
+        s = np.arange(0.0, 10.01, 0.25)
+        x, y = np.r_[s, np.full(len(s) - 1, 10.0)], np.r_[np.zeros(len(s)), s[1:]]
+        n = len(x)
+        tr = RC.RouteTracker(RC.Route(x, y, np.zeros(n), np.zeros(n), np.full(n, 2.0), []))
+        tr.update((7.0, 0.3))
+        for keep, s1 in ((False, 9.0), (True, 11.0)):
+            tr.seek(11.0, keep=keep)                             # 1 m after the corner, the robot still before it
+            self.assertAlmostEqual(tr.update((9.0, 0.4))[0], s1, delta=0.01)
+        self.assertAlmostEqual(tr.update((10.0, 3.0))[0], 13.0, delta=0.01)
+        tr.seek(5.0)                                             # a resume after a takeover: from anywhere
+        self.assertAlmostEqual(tr.update((4.0, 0.0))[0], 4.0, delta=0.01)
+
     def test_folds(self):
         p = RC.merged({})
         r = self.router.plan_via([(0, 0), (20, 0), (2, 0)])                  # out to x = 20 and back
@@ -259,6 +274,11 @@ class TestRouteCore(unittest.TestCase):
             self.assertAlmostEqual(d, 2.5 - 0.25 - 0.335, delta=0.25)
             d, n = RC.unexpected_obstacles(pose, live_of(behind), static, p)
             self.assertEqual(n, 0)
+
+
+def closed_edges(m):
+    """Edges the mission keeps its route out of."""
+    return {z["edge"] for z in m.closed}
 
 
 class FakeLive(object):
@@ -561,23 +581,23 @@ class TestMission(unittest.TestCase):
             t += 0.2
         flips = sum(1 for a, b in zip(states[:-1], states[1:]) if a != b)
         self.assertLessEqual(flips, 6, [b for a, b in zip(states[:-1], states[1:]) if a != b])
-        self.assertTrue(m.excluded or m.state in (M.FAILED, M.BLOCKED), (m.state, m.excluded))
+        self.assertTrue(m.closed or m.state in (M.FAILED, M.BLOCKED), (m.state, m.closed))
         self.live.lethal[:] = False
 
     def test_reroute_edge_choice(self):
         """A blockage on a route segment without a graph edge (the approach from an off-graph robot) re-routes without
-        the nearest edge instead of giving up; a blockage on an edge already excluded (boxed in on the way back) does
+        the nearest edge instead of giving up; a blockage on an edge already closed (boxed in on the way back) does
         not re-route without it again (testing agent's fuzz v3 "reroute" checks, fixed 2026-12-03)."""
         m = M.Mission(self.router, {}, log=lambda s_: None)
         ok, msg, r = m.start(0.0, {"mode": "via", "points": [(59, 0)]}, robot_xy=(5, -4))
         self.assertTrue(ok, msg)
         self.assertEqual(r.segments[0]["kind"], "approach")
-        self.assertEqual(m._blocked_edge(1.0), 0)
-        m.excluded.add(0)
+        self.assertEqual(self.router.blockage(r, 1.0)["edge"], 0)
+        m.closed.append(self.router.blockage(r, 1.0))
         cmds = m._reroute(1.0, 0.5, (5, -4, 0.0), 1.0, [])
         self.assertEqual(m.reroutes, 0)
         self.assertIn(m.state, (M.FAILED, M.BLOCKED))
-        self.assertIn("already excluded", m.message)
+        self.assertIn("closed already", m.message)
 
     def test_detour_then_reroute(self):
         self.m.start(0.0, {"mode": "via", "points": [(59, 0), (59, 30)]}, robot_xy=(5, 0))
@@ -610,8 +630,8 @@ class TestMission(unittest.TestCase):
         cmds = self.run_to(0.0, 5.0, lambda t: (15, 0))
         # re-routed back along edge 0 (where the first obstacle still is: detour around it) then west / north
         self.assertIn(m2.state, (M.FOLLOWING, M.DETOUR), self.logs[-3:])
-        self.assertTrue(any("re-routed without edge 0" in s for s in self.logs))
-        self.assertIn(0, m2.excluded)
+        self.assertTrue(any("re-routed round the blockage at edge 0" in s for s in self.logs))
+        self.assertEqual(closed_edges(m2), {0})
         self.assertEqual(m2.route.edges()[:3], [0, 4, 3])
         self.assertTrue(any(c[0] == "route" for c in cmds))
 
@@ -639,11 +659,11 @@ class TestMission(unittest.TestCase):
             states.append(m.state)
             fbs.append(m.feedback())
             t += 0.2
-            if any("re-routed without edge 0" in s for s in self.logs):
+            if any("re-routed round the blockage at edge 0" in s for s in self.logs):
                 break
         self.assertNotIn(M.DETOUR, states)            # a detour that runs into the wall is not a detour
-        self.assertTrue(any("re-routed without edge 0" in s for s in self.logs), self.logs[-6:])
-        self.assertIn(0, m.excluded)
+        self.assertTrue(any("re-routed round the blockage at edge 0" in s for s in self.logs), self.logs[-6:])
+        self.assertEqual(closed_edges(m), {0})
         self.assertLessEqual(t, 1.0 + 3.0 + 0.8)      # after blocked_wait_s, not later
         blocked = [f for f in fbs if f["state"] == M.BLOCKED]
         self.assertTrue(blocked and blocked[0]["reroute_in_s"] is not None and blocked[0]["reroute_in_s"] <= 3.0)
@@ -659,12 +679,12 @@ class TestMission(unittest.TestCase):
         self.run_to(1.0, 5.0, lambda t: (5, 0))
         seq = self.logs[n0:]
         self.assertTrue(any("-> DETOUR" in s for s in seq), seq)       # the old behaviour: detour into the wall ...
-        self.assertTrue(any("re-routed without edge 0" in s for s in seq), seq[-6:])   # ... but the wait kept counting
+        self.assertTrue(any("re-routed round the blockage at edge 0" in s for s in seq), seq[-6:])   # ... but the wait kept counting
 
     def test_long_reroute_needs_operator(self):
         """A re-route longer than max(reroute_max_factor x the remaining length, the remaining + reroute_max_extra_m)
         is not taken silently (sim 2026-12-03 seed 129: 104 m -> 1074 m): BLOCKED, no_alternative "long_reroute",
-        nothing excluded yet; continues on the old route if it clears; taken when the operator accepts it."""
+        nothing closed yet; continues on the old route if it clears; taken when the operator accepts it."""
         X, Y = self.live.grid.centers()
         wall = (np.abs(X - 20) < 0.3) & (np.abs(Y) < 4)
         for accept in (False, True):
@@ -691,7 +711,7 @@ class TestMission(unittest.TestCase):
             self.assertLess(np.hypot(E[0, 0] - 15, E[0, 1]), 2.0)          # from the robot ...
             self.assertGreater(E[:, 1].max(), 25.0)                        # ... round the block (north side)
             self.assertAlmostEqual(lr["cap_m"], max(1.2 * rem, rem + 10.0), delta=1.0)
-            self.assertEqual((m.reroutes, m.excluded), (0, set()))      # nothing spent before the operator decides
+            self.assertEqual((m.reroutes, closed_edges(m)), (0, set()))      # nothing spent before the operator decides
             self.run_to(5.0, 7.0, lambda t: (15, 0))
             self.assertEqual(m.state, M.BLOCKED)                         # waits (no FAILED, no silent re-route)
             if not accept:
@@ -704,7 +724,7 @@ class TestMission(unittest.TestCase):
             self.assertTrue(m.accept_reroute(7.0))
             cmds = self.run_to(7.0, 7.4, lambda t: (15, 0))
             self.assertIn(m.state, (M.FOLLOWING, M.DETOUR), m.message)
-            self.assertEqual((m.reroutes, m.excluded), (1, {0}))
+            self.assertEqual((m.reroutes, closed_edges(m)), (1, {0}))
             self.assertEqual(m.route.edges()[:3], [0, 4, 3])
             self.assertTrue(any(c[0] == "route" for c in cmds))
             self.assertIsNone(m.code)
@@ -827,7 +847,7 @@ class TestMission(unittest.TestCase):
             fb = m.feedback()
             if mode == "wait":
                 self.assertEqual((m.state, fb["no_alternative"]), (M.BLOCKED, "dest_blocked"), self.logs[-3:])
-                self.assertEqual(fb["error"]["edge"], 0)
+                self.assertEqual(fb["error"]["zone"]["edge"], 0)
                 self.assertIn("route blocked at edge 0, the only way to waypoint 1", m.message)
             else:
                 self.assertEqual((m.state, m.code), (M.FAILED, "dest_blocked"), self.logs[-3:])
@@ -843,6 +863,22 @@ class TestMission(unittest.TestCase):
         lim = [c[1] for c in cmds if c[0] == "speed_limit"]
         self.assertTrue(lim and 0.15 <= lim[-1] < 0.4, lim)
         self.assertEqual(self.m.state, M.FOLLOWING)
+        self.live.lethal[:] = False
+        # a wall the static map knows beside the path does not slow it down unless the robot brushes it; in front, or a
+        # person standing against it, does (2026-12-17: 0.15 m/s beside every wall at 0.4 m)
+        for y, person, lo, hi in ((0.9, False, 0.49, 0.51), (0.5, False, 0.25, 0.35), (0.0, False, 0.15, 0.45), (0.9, True, 0.15, 0.31)):
+            m = M.Mission(self.router, {}, log=self.logs.append)
+            self.m = m
+            wall = (np.abs(Y + y) < 0.11) & (X > (6.5 if y == 0.0 else 0.0)) & (X < 20)
+            m.set_static_obstacles(self.live.grid, RC.static_obstacle_mask(np.where(wall, 3, 1).astype(np.uint8), np.where(
+                wall, 1, 0).astype(np.uint16), 0.2, 0.5), wall)
+            m.start(0.0, {"mode": "via", "points": [(59, 0)]}, robot_xy=(5, 0))
+            m.route.narrow[:] = False
+            self.live.lethal[:] = wall
+            if person:
+                self.live.lethal[(np.abs(X - 6.3) < 0.3) & (Y > -0.9) & (Y < -0.35)] = True
+            self.run_to(0.0, 1.0, lambda t: (5, 0))
+            self.assertTrue(lo <= m.speed <= hi, (y, person, m.speed, m.prox_d))
         self.live.lethal[:] = False
         # no progress for stuck_s while following: handled as a blockage -> re-route / fail, never hangs
         m = M.Mission(self.router, {"stuck_s": 5.0, "blocked_wait_s": 3.0}, log=lambda s: self.logs.append(s))
@@ -887,7 +923,7 @@ class TestMission(unittest.TestCase):
             self.live.lethal[(np.abs(X - 57) < 0.3) & (np.abs(Y) < 4)] = True
             self.tick(m, 1.0, 5.0, lambda t: (55, 0))
             self.assertEqual(m.code, "near_goal", self.logs[-3:])
-            self.assertEqual((m.state, m.reroutes, m.excluded),
+            self.assertEqual((m.state, m.reroutes, closed_edges(m)),
                              (M.BLOCKED if mode == "wait" else M.FAILED, 0, set()))
             self.assertIsNone(m.feedback()["long_reroute"])
             if mode == "wait":
@@ -911,7 +947,7 @@ class TestMission(unittest.TestCase):
             fb = m.feedback()
             self.assertEqual(m.state, M.BLOCKED, self.logs[-3:])
             self.assertEqual(fb["no_alternative"], "goal_blocked" if goal_wall else "long_reroute", self.logs[-3:])
-            self.assertEqual((m.reroutes, m.excluded), (0, set()))
+            self.assertEqual((m.reroutes, closed_edges(m)), (0, set()))
             if goal_wall:
                 self.assertIn("obstacle at the destination", m.message)
                 self.live.lethal[:] = False
@@ -1092,13 +1128,45 @@ class TestGate(unittest.TestCase):
         self.assertFalse(g.deadman_state(1.7))
         g.on_joy(1.8, [0] * 15, axes, stamp=1.8)   # back: pressed again counts as a fresh press
         self.assertEqual((g.deadman_state(1.8), g.deadman_presses), (True, 3))
-        self.assertEqual(g.state(1.8)["deadman"], {"configured": True, "held": True, "presses": 3})
+        self.assertEqual(g.state(1.8)["deadman"], {"configured": True, "held": True, "presses": 3, "two_speeds": False,
+                                                   "fast": True})
         # L2 never releases a latched STOP
         g.set_stop(1.9, True, "gui")
         for k in range(5):
             axes[2] = 1.0 if k % 2 else -1.0
             g.on_joy(2.0 + 0.1 * k, [0] * 15, axes, stamp=2.0 + 0.1 * k)
         self.assertTrue(g.stop["latched"])
+
+    def test_two_speeds(self):
+        """L2 (axis 2) drives at slow_speed at most, R2 (axis 5) up to max_speed, both: slow, none: stop; changing from one
+        to the other without letting go of both is not a new press; route and localization limits hold for both."""
+        g = CG.CmdGate({"deadman_axis": 2, "deadman_fast_axis": 5, "max_speed": 0.7, "slow_speed": 0.3, "max_accel": 100.0})
+
+        def step(t, l2, r2, limit=None, status="OK"):
+            g.on_joy(t, [0] * 15, [0.0, 0.0, -1.0 if l2 else 1.0, 0.0, 0.0, -1.0 if r2 else 1.0], stamp=t)
+            self.feed(g, t, status, limit=limit)
+            g.on_cmd(t, 0.7, 0.35)
+            return g.step(t)[1:]
+        v, w, why = step(0.0, False, False)
+        self.assertEqual((v, why), (0.0, "deadman_released"))
+        v, w, why = step(0.1, True, False)
+        self.assertEqual((round(v, 3), round(w, 3), why), (0.3, 0.15, "slow_trigger"))       # the curvature is kept
+        self.assertFalse(g.state(0.1)["deadman"]["fast"])
+        v, w, why = step(0.2, True, True)
+        self.assertEqual((round(v, 3), why), (0.3, "slow_trigger"))
+        v, w, why = step(0.3, False, True)
+        self.assertEqual((round(v, 3), why), (0.7, "ok"))
+        self.assertTrue(g.state(0.3)["deadman"]["fast"])
+        self.assertEqual(g.deadman_presses, 1)
+        self.assertEqual(step(0.4, False, True, limit=0.15)[2], "route_limit")
+        self.assertAlmostEqual(g.out[0], 0.15)
+        self.assertAlmostEqual(step(0.5, True, False, limit=0.15)[0], 0.15)
+        self.assertAlmostEqual(step(0.6, False, True, status="DEGRADED")[0], 0.25)
+        self.assertEqual(step(0.7, False, True, status="LOST")[0], 0.0)
+        self.assertEqual(step(0.8, False, False)[0], 0.0)
+        self.assertFalse(g.deadman_state(1.6))
+        self.assertEqual(g.limit(1.6)[0], 0.0)                         # controller silent
+        self.assertTrue(CG.CmdGate({"deadman_fast_axis": 5}).deadman_configured())
 
     def test_stop_latch(self):
         g = CG.CmdGate({"max_accel": 100.0, "stop_button": 0, "resume_button": 3})

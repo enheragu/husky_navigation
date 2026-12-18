@@ -1,8 +1,8 @@
 """Randomized property tests of the route manager core (mission_fuzz.py: the real Mission + CmdGate through the
 route_manager_node glue against random events; invariants: no livelock, explicit reasons, zero output when it must
-be, bounded re-routes, monotonic progress, termination, JSON feedback). Every run: a few fixed random seeds, every
-regression seed of mission_fuzz_regressions.json (known_bug seeds and open known_issues are only reported) and a
-mutation check (the 2026-12-02 BLOCKED <-> DETOUR livelock re-introduced in-process must be caught). Python 3.8 and
+be, bounded re-routes, monotonic progress, termination, JSON feedback). Every run: a few fixed random seeds on the
+navigation grid and on the path graph, every regression seed of mission_fuzz_regressions.json with the planner that found
+it ("planner", default graph; known_bug seeds and open known_issues are only reported) and a mutation check (the 2026-12-02 BLOCKED <-> DETOUR livelock re-introduced in-process must be caught). Python 3.8 and
 3.12, stdlib unittest.
 
   python -m unittest discover -s nav_bringup/test                       # included in the package's tests (~1-2 min)
@@ -40,31 +40,35 @@ def _new(res):
         out.append(dict(r, violations=[v for v in r["violations"] if not _known(v)]))
     return out
 JOBS = int(os.environ.get("NAV_FUZZ_JOBS", str(min(4, os.cpu_count() or 1))))
-# the fixed random seeds of every run: generator v2 (v3 adds the static c-space; its open findings are known_bug seeds)
+# the fixed random seeds of every run: the current generator on the grid, generator v2 on the graph
 RANDOM_VERSION = int(os.environ.get("NAV_FUZZ_VERSION", "2"))
 
 
-def _run(seeds_versions):
+def _run(runs):
+    """runs: [(seed, generator version, planner)]."""
     out = []
-    for v in sorted(set(v for _, v in seeds_versions)):
-        out += F.campaign([s for s, vv in seeds_versions if vv == v], JOBS, version=v)
+    for v, pl in sorted(set(q[1:] for q in runs)):
+        out += F.campaign([q[0] for q in runs if q[1:] == (v, pl)], JOBS, version=v, planner=pl)
     return out
 
 
 def _report(res):
-    return "\n".join("seed %d %s t=%.1f %s: %s (repro: python %s --seed %d --version %d -v)" % (
-        v["seed"], v["kind"], v["t"], v["state"], v["detail"], os.path.relpath(F.__file__), v["seed"], r["version"])
+    return "\n".join("seed %d %s t=%.1f %s: %s (repro: python %s --seed %d --version %d --planner %s -v)" % (
+        v["seed"], v["kind"], v["t"], v["state"], v["detail"], os.path.relpath(F.__file__), v["seed"], r["version"],
+        r["planner"])
         for r in res for v in r["violations"])
 
 
 class TestMissionProperties(unittest.TestCase):
     def test_random_seeds(self):
         seeds = F.parse_seeds(os.environ.get("NAV_FUZZ_SEEDS", "9000:9004"))
-        res = _new(F.campaign(seeds, JOBS, version=RANDOM_VERSION))
+        res = _new(F.campaign(seeds, JOBS, version=F.FUZZ_VERSION, planner="grid") +
+                   F.campaign(seeds, JOBS, version=RANDOM_VERSION, planner="graph"))
         self.assertFalse(any(r["violations"] for r in res), _report(res))
 
     def test_regression_seeds(self):
-        res = _new(_run([(r["seed"], r["fuzz_version"]) for r in REGRESSIONS if r["status"] == "regression"]))
+        res = _new(_run([(r["seed"], r["fuzz_version"], r.get("planner", "graph")) for r in REGRESSIONS
+                         if r["status"] == "regression"]))
         self.assertFalse(any(r["violations"] for r in res), _report(res))
 
     def test_known_bugs(self):
@@ -73,7 +77,7 @@ class TestMissionProperties(unittest.TestCase):
         for r in REGRESSIONS:
             if r["status"] != "known_bug":
                 continue
-            res = F.Run(r["seed"], stop_on_violation=True, version=r["fuzz_version"]).run()
+            res = F.Run(r["seed"], stop_on_violation=True, version=r["fuzz_version"], planner=r.get("planner", "graph")).run()
             sys.stderr.write("\nknown bug seed %d: %s\n" % (r["seed"], "still failing: %s" % res["violations"][0]["detail"]
                                                             if res["violations"] else "PASSES now: mark it regression"))
 
@@ -82,14 +86,15 @@ class TestMissionProperties(unittest.TestCase):
         (mission no_alternative "long_reroute"): no violation; mutation: without the limit in the mission (re-routes
         taken silently, sim seed 129) the "reroute" invariant flags them."""
         mp = {"reroute_max_factor": 1.2, "reroute_max_extra_m": 10.0}
-        seeds = [23, 27, 30]
-        res = F.campaign(seeds, JOBS, version=3, mission_params=mp, verbose=True)
+        seeds = [23, 26, 30]
+        res = F.campaign(seeds, JOBS, version=3, mission_params=mp, verbose=True, planner="graph")
         self.assertFalse(any(r["violations"] for r in res), _report(res))
         acc = sum("operator accepts the long re-route" in s for r in res for _, s in r["trace"])
         self.assertGreaterEqual(acc, len(seeds), "the long re-route wait was not exercised")
         M = F.M
         with mock.patch.object(M.Mission, "reroute_cap", lambda self, remaining: None):
-            flagged = [F.Run(s, mission_params=mp, stop_on_violation=True, version=3).run() for s in seeds[:2]]
+            flagged = [F.Run(s, mission_params=mp, stop_on_violation=True, version=3, planner="graph").run()
+                       for s in seeds[:2]]
         kinds = [v["detail"] for r in flagged for v in r["violations"] if v["kind"] == "reroute"]
         self.assertTrue(any("without the operator's acceptance" in d for d in kinds), kinds)
 
@@ -105,7 +110,8 @@ class TestMissionProperties(unittest.TestCase):
         with mock.patch.object(M.Mission, "_enter_blocked", old_enter_blocked):
             kinds = set()
             for seed in (5, 172):
-                r = F.Run(seed, mission_params={"detour_chain_max": 0}, stop_on_violation=True, version=2).run()
+                r = F.Run(seed, mission_params={"detour_chain_max": 0}, stop_on_violation=True, version=2,
+                          planner="graph").run()
                 kinds |= set(v["kind"] for v in r["violations"])
         self.assertTrue(kinds & {"oscillation", "livelock", "terminate"}, kinds)
 

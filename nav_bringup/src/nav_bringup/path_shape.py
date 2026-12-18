@@ -1,28 +1,32 @@
 """Global path shaping on the static configuration space of a map version (ROS-free; Python 3.8+).
 
-The path graph's edges are the skeleton of the walkable configuration space with the driven centre lines forced in
-(docs/traversability_and_paths.md), so a graph route follows the skeleton's zig-zags at junctions and the operator's own
-track where the walkable area is a swath. `shape_route` turns it into a coarse global path that the local planner
-refines with what it sees:
-- an elastic band on the route polyline inside the static c-space (walkable ground: paved or driven, the graph's own
-  rule; in narrow passages the traversable ground, so that the path is centred between the real walls): contraction
-  (shortens and smooths), a push away from non-walkable ground while closer than `clear_pref_m`; every point keeps
-  >= min(`clear_min_m`, the graph route's own clearance there) from non-walkable ground (never less than the graph
-  route had) and stays within `band_m` of the graph route. Moves are small and every segment is checked, so the band
-  never jumps over an obstacle: the topology (the graph's edge sequence) is kept. The start, the waypoints, the goal
-  and points off the walkable ground (approach segments) stay put; before the band, graph-route stretches with a
-  static obstacle under the footprint move sideways where there is room (`_escape`). Coarse (1 m knots) then fine
-  (route poses) passes; the result is validated densely and the graph route is kept when anything fails;
+`shape_route` turns the route of the planner (grid_router or the path graph) into a coarse global path that the local
+planner refines with what it sees. A graph route follows the zig-zags of the skeleton of the walkable c-space at junctions
+and the operator's own track where the walkable area is a swath; a grid route needs little more than the last centimetres
+of margin ("graph route" below: the planner's):
+- an elastic band on the route polyline inside the static c-space (walkable ground: that of the planner, see
+  CSpace.from_layers; in narrow passages the traversable ground, so that the path is centred between the real walls):
+  contraction (shortens and smooths), a push away from non-walkable ground while closer than `clear_pref_m`; every
+  point keeps >= min(`clear_min_m`, the graph route's own clearance there) from non-walkable ground (never less than
+  the graph route had) and stays within `band_m` of the graph route. On the grid it also stays on cells the planner
+  may use: the confidence does not fall below what the route had around it (or known_min), and closed zones stay
+  closed (`Ground`). Moves are small and every segment is checked, so the band never jumps over an obstacle: the
+  topology (the graph's edge sequence) is kept. The start, the waypoints, the goal and points off the walkable ground
+  (approach segments) stay put; before the band, graph-route stretches with a static obstacle under the footprint move
+  sideways where there is room (`_escape`). Coarse (1 m knots) then fine (route poses) passes; the result is validated
+  densely and the graph route is kept when anything fails;
 - per pose: clearance to non-walkable ground (`clear`) and to geometric obstacles / unknown ground (`gclear`; cells the
   robot drove are not obstacles there: map artefacts), narrow-passage flags (`narrow`: free width across the path <
   narrow_width_m, each side's free space the smallest within +-narrow_window_m along the path; edges narrower than
-  narrow_edge_width_m, marked narrow zones, door zones; padded by narrow_pad_m) and the doors on the route (crossing
-  arc length; the path crosses a door straight and perpendicular over +-door_straight_m);
+  narrow_edge_width_m, door zones; padded by narrow_pad_m), the free width between the obstacles of the static map alone
+  (`free`: unknown ground is not a wall; narrow_places: where it is under the autonomy's limit) and the doors on the route
+  (crossing arc length; the path crosses a door straight and perpendicular over +-door_straight_m);
 - the corridor (where the local planner may go) = walkable ground within corridor_max_half_m of the path and connected
   to it, plus corridor_min_half_m around the path (corridor_interior_grid).
-Doors and narrow zones come from the map annotations (<map_root>/annotations/pois.json, kinds `puerta` / `estrecho`),
-re-projected onto the version (load_features)."""
+Doors come from the map annotations (<map_root>/annotations/pois.json, kind `puerta`), re-projected onto the version
+(load_features)."""
 import math
+import os
 
 import numpy as np
 from scipy import ndimage
@@ -66,13 +70,14 @@ SHAPE_DEFAULTS = {
     "narrow_cover_classes": [],     # ... or a graph edge whose cover_class (products cover layer, when present) is
                                     #     one of these (e.g. [interior])
     "narrow_pad_m": 1.5,            # narrow stretches padded by this (slow down / switch controller before them)
-    "zone_radius_m": 5.0,           # default radius of a marked narrow zone (POI kind estrecho)
+    "narrow_join_m": 10.0,          # narrow places (narrow_places) less than this apart are one: the robot would stop
+                                    # again a few metres after the joystick left it
     "door_route_max_m": 2.0,        # a door belongs to the route when the route passes this close to its centre
     "door_straight_m": 1.5,         # the path crosses a door straight and perpendicular over +-this
     "door_zone_m": 3.0,             # narrow mode within this of a door crossing
 }
-DOOR_KINDS = ("puerta",)
-ZONE_KINDS = ("estrecho",)
+STILL_M = 1e-4                      # a point of the band that moves less in an iteration is at rest
+DOOR_KIND = "puerta"
 
 
 def merged(params):
@@ -88,9 +93,10 @@ def arclen(P):
 
 # ------------------------------------------------------------------------------------------------ static c-space
 def read_static(vdir, lo=None, hi=None):
-    """(GridSpec, layers) of a map version's products: traversability cls / surface / reasons + elevation driven."""
+    """(GridSpec, layers) of a map version's products: traversability cls / surface / reasons (+ cover when the version
+    has it) + elevation driven."""
     from umh_map_builder import products as PRD
-    g, L = PRD.read_layers(vdir, "traversability", ["cls", "surface", "reasons"], lo, hi)
+    g, L = PRD.read_layers(vdir, "traversability", ["cls", "surface", "reasons", "cover"], lo, hi, optional=True)
     _, E = PRD.read_layers(vdir, "elevation", ["driven"], (g.x0, g.y0), (g.x0 + g.nx * g.res, g.y0 + g.ny * g.res))
     L["driven"] = E["driven"]
     return g, L
@@ -98,17 +104,20 @@ def read_static(vdir, lo=None, hi=None):
 
 class CSpace(object):
     """Static configuration space on a grid (map frame): walkable mask W, Dw = distance of each cell to the nearest
-    non-walkable cell, Dg = distance to the nearest geometric obstacle / unknown cell (m, cell centres); lethal = the
-    static map's geometric obstacles INCLUDING those on driven cells (artefacts / thresholds / steps inside driven
-    edges: walkable for the graph, but the band pushes the path away from them where there is room)."""
+    non-walkable cell, Dg = distance to the nearest geometric obstacle / unknown cell (m, cell centres), Do = the same
+    without the unknown cells (walls: the obstacles alone; default geo); lethal = the static map's geometric obstacles
+    INCLUDING those on driven cells (artefacts / thresholds / steps inside driven edges: walkable for the graph, but the
+    band pushes the path away from them where there is room)."""
 
-    def __init__(self, grid, walkable, geo=None, params=None, lethal=None, traversable=None):
+    def __init__(self, grid, walkable, geo=None, params=None, lethal=None, traversable=None, walls=None):
         self.grid = grid
         self.p = merged(params)
         self.W = np.asarray(walkable, bool)
         self.Dw = (ndimage.distance_transform_edt(self.W) * grid.res).astype(np.float32)
         G = ~self.W if geo is None else np.asarray(geo, bool)
         self.Dg = np.minimum(ndimage.distance_transform_edt(~G) * grid.res, 20.0).astype(np.float32)
+        self.Do = self.Dg if walls is None else np.minimum(
+            ndimage.distance_transform_edt(~np.asarray(walls, bool)) * grid.res, 20.0).astype(np.float32)
         self.lethal = G if lethal is None else np.asarray(lethal, bool)
         # clearance to every static obstacle (also those on driven cells: steps / thresholds inside driven edges)
         self.Dl = self.Dg if lethal is None else np.minimum(
@@ -116,6 +125,7 @@ class CSpace(object):
         # the band's push field: clearance to non-walkable ground and to every static obstacle, smoothed (the walkable
         # edges are rasterised driven cells: a ragged ridge)
         F = np.minimum(self.Dw, self.Dl)
+        self.centre = None          # cells the robot's centre may be on (navigation grid), for the detours
         sm = self.p["push_smooth_cells"]
         self.Dws = ndimage.gaussian_filter(F, sm) if sm > 0 else F
         # narrow passages (narrow_walkable): the same fields on the traversable ground
@@ -126,23 +136,34 @@ class CSpace(object):
             self.Dts = ndimage.gaussian_filter(F, sm) if sm > 0 else F
 
     @classmethod
-    def from_layers(cls, grid, L, params=None, graph_params=None):
-        """Walkable = the path graph's rule (pathgraph.walkable_mask, params.walkable); geometric obstacles = lethal for
-        geometry or unknown ground, except cells the robot drove (map artefacts on driven paths)."""
+    def from_layers(cls, grid, L, params=None, graph_params=None, masks=None):
+        """Walkable = the planner's ground: masks = (walkable, traversable in narrow passages, cells for the robot's centre)
+        of the navigation grid (grid_router.traversable_masks), or, without it, the path graph's rule (pathgraph.walkable_mask,
+        params.walkable); geometric obstacles = lethal for geometry or unknown ground, except cells the robot drove (map
+        artefacts on driven paths)."""
         p = merged(params)
         drv = np.asarray(L["driven"]) > 0
+        leth = (L["cls"] == T.LETHAL) & ((L["reasons"] & T.R_GEOMETRIC) > 0)
+        geo = (leth | (L["cls"] == T.UNKNOWN)) & ~drv
+        if masks is not None:
+            cs = cls(grid, masks[0], geo, p, lethal=leth, walls=leth & ~drv,
+                     traversable=masks[1] if p["narrow_walkable"] == "traversable" else None)
+            cs.centre = masks[2]
+            return cs
         gp = PG.merged(graph_params)
         gp["walkable"] = p["walkable"]
         W = PG.walkable_mask(grid, L, drv, gp)
         Wt = None
         if p["narrow_walkable"] == "traversable" and p["walkable"] != "traversable":
             Wt = PG.walkable_mask(grid, L, drv, dict(gp, walkable="traversable")) | W
-        leth = (L["cls"] == T.LETHAL) & ((L["reasons"] & T.R_GEOMETRIC) > 0)
-        geo = (leth | (L["cls"] == T.UNKNOWN)) & ~drv
-        return cls(grid, W, geo, p, lethal=leth, traversable=Wt)
+        return cls(grid, W, geo, p, lethal=leth, traversable=Wt, walls=leth & ~drv)
 
-    def _bilinear(self, F, xy):
-        """Bilinear interpolation of a cell-centre field at map points (N, 2); 0 outside the grid."""
+    def _bilinear(self, F, xy, outside=0.0):
+        """Bilinear interpolation of a cell-centre field at map points (N, 2); `outside` outside the grid."""
+        return self._take(F, self._weights(xy), outside)
+
+    def _weights(self, xy):
+        """Where map points (N, 2) fall between the cell centres, for _take on any number of fields."""
         g = self.grid
         xy = np.asarray(xy, float).reshape(-1, 2)
         fx = (xy[:, 0] - g.x0) / g.res - 0.5
@@ -153,11 +174,14 @@ class CSpace(object):
         j0c = np.minimum(np.maximum(j0, 0), g.ny - 2)
         ax = np.minimum(np.maximum(fx - i0c, 0.0), 1.0)
         ay = np.minimum(np.maximum(fy - j0c, 0.0), 1.0)
-        Ff = F.reshape(-1)
-        k = j0c * g.nx + i0c
-        f00, f10, f01, f11 = Ff[k], Ff[k + 1], Ff[k + g.nx], Ff[k + g.nx + 1]
+        return j0c * g.nx + i0c, ax, ay, inside
+
+    def _take(self, F, w, outside=0.0):
+        k, ax, ay, inside = w
+        nx, Ff = self.grid.nx, F.reshape(-1)
+        f00, f10, f01, f11 = Ff[k], Ff[k + 1], Ff[k + nx], Ff[k + nx + 1]
         v = (f00 * (1 - ax) + f10 * ax) * (1 - ay) + (f01 * (1 - ax) + f11 * ax) * ay
-        v[~inside] = 0.0
+        v[~inside] = outside
         return v
 
     def clear(self, xy, nar=None):
@@ -167,15 +191,15 @@ class CSpace(object):
 
     def _two(self, F, Fn, xy, nar):
         """F at the points, Fn (narrow passages) at the points flagged in nar."""
-        if nar is None or Fn is None:
-            return self._bilinear(F, xy)
+        return self._two_at(F, Fn, self._weights(xy), nar)
+
+    def _two_at(self, F, Fn, w, nar):
+        if nar is None or Fn is None or not np.any(nar):
+            return self._take(F, w)
         nar = np.asarray(nar, bool)
-        if not nar.any():
-            return self._bilinear(F, xy)
-        xy = np.asarray(xy, float).reshape(-1, 2)
-        out = np.empty(len(xy))
-        out[nar] = self._bilinear(Fn, xy[nar])
-        out[~nar] = self._bilinear(F, xy[~nar])
+        out = np.empty(len(nar))
+        for G, m in ((Fn, nar), (F, ~nar)):
+            out[m] = self._take(G, tuple(a[m] for a in w))
         return out
 
     def push(self, xy, nar=None):
@@ -186,20 +210,61 @@ class CSpace(object):
         """Clearance (m) of map points to geometric obstacles / unknown ground."""
         return self._bilinear(self.Dg, xy)
 
-    def walkable_at(self, xy):
+    def oclear(self, xy):
+        """Clearance (m) of map points to geometric obstacles alone (unknown ground and outside the map: free)."""
+        return self._bilinear(self.Do, xy, outside=20.0)
+
+    def _in(self, mask, xy):
         i, j, ok = self.grid.index(np.atleast_2d(np.asarray(xy, float)))
         out = np.zeros(len(ok), bool)
-        out[ok] = self.W[j[ok], i[ok]]
+        out[ok] = mask[j[ok], i[ok]]
         return out
+
+    def walkable_at(self, xy):
+        return self._in(self.W, xy)
+
+    def centre_at(self, xy):
+        return self._in(self.centre, xy)
+
+
+class Ground(object):
+    """The cells a route of the navigation grid may use (grid_router.GridRouter.ground: grid, confidence with the closed
+    zones at 0, known_min)."""
+
+    def __init__(self, grid, conf, known_min):
+        self.grid, self.conf, self.known_min = grid, conf, int(known_min)
+
+    def at(self, xy, tol_m=0.0):
+        """Confidence at map points (N, 2), 0 outside the grid; tol_m: the best one that close in x and y."""
+        g, out = self.grid, None
+        for ox, oy in ((0.0, 0.0),) if tol_m <= 0 else ((-1, -1), (-1, 1), (1, -1), (1, 1)):
+            i = np.floor((xy[:, 0] + ox * tol_m - g.x0) / g.res).astype(np.int64)
+            j = np.floor((xy[:, 1] + oy * tol_m - g.y0) / g.res).astype(np.int64)
+            ok = (i >= 0) & (i < g.nx) & (j >= 0) & (j < g.ny)
+            v = np.where(ok, self.conf[np.where(ok, j, 0), np.where(ok, i, 0)], 0).astype(np.int32)
+            out = v if out is None else np.maximum(out, v)
+        return out
+
+    def floor(self, P, half):
+        """Confidence each pose of a route (N, 2) keeps: the route's own lowest within +-half poses, at most known_min; 0 only
+        where the route itself is off the ground (the approach of a robot that stands off it)."""
+        f = np.arange(0.0, 1.0, 0.2)
+        Q = P[:-1, None] + f[None, :, None] * (P[1:] - P[:-1])[:, None]
+        c = self.at(np.vstack([Q.reshape(-1, 2), P[-1:]]), 0.1)
+        c = np.r_[c[:-1].reshape(-1, len(f)).min(1), c[-1]]             # per segment, at its first pose
+        off = (c == 0) | np.r_[False, c[:-1] == 0]
+        low = ndimage.minimum_filter1d(np.where(c == 0, 255, c), size=2 * half + 3, mode="nearest")
+        return np.where(off, 0, np.minimum(low, self.known_min))
 
 
 # ------------------------------------------------------------------------------------------------ elastic band
-def _band(P, floor_pt, floor_seg, movable, cs, p, iters, P0, tree, fracs, nar=None, keep=None):
+def _band(P, floor_pt, floor_seg, movable, cs, p, iters, P0, tree, fracs, nar=None, keep=None, ground=None, cfl=None):
     """Elastic band iterations (odd / even points alternately, so that each moved point's neighbours are fixed while
     it moves). floor_pt (N,): clearance kept by each point; floor_seg (N - 1,): by the segment k -> k + 1; P0 (N, 2):
     the graph route's points of the same indices (band check: the point's own original first, the whole graph route
     through `tree` only when that is not enough). keep (N,): per point, the distance to a static obstacle it does not
-    give up (default lethal_keep_m)."""
+    give up (default lethal_keep_m). ground, cfl (N,): the planner's cells and the confidence each point and its segments
+    keep."""
     P = np.array(P, float)
     n = len(P)
     idx_all = np.flatnonzero(movable)
@@ -212,20 +277,25 @@ def _band(P, floor_pt, floor_seg, movable, cs, p, iters, P0, tree, fracs, nar=No
     nf = len(fr)
     calm = 0
     nar = np.zeros(n, bool) if nar is None else np.asarray(nar, bool)
+    again = np.ones(n, bool)        # points to look at: those that moved, or with a neighbour that did, since the last time
     for _ in range(int(iters)):
         moved = 0.0
         for idx in groups:
+            idx = idx[again[idx]]
             m = len(idx)
             if m == 0:
                 continue
+            again[idx] = False
             ni = nar[idx]
             prv, nxt, cur = P[idx - 1], P[idx + 1], P[idx]
             t = nxt - prv
             tl = np.maximum(np.hypot(t[:, 0], t[:, 1]), 1e-9)
             nrm = np.c_[-t[:, 1] / tl, t[:, 0] / tl]
             step = ws * (0.5 * (prv + nxt) - cur)
+            w_cur = cs._weights(cur)
+            d = cs._two_at(cs.Dw, cs.Dt, w_cur, ni)
+            dl_cur = cs._take(cs.Dl, w_cur)
             if wc > 0:
-                d = cs.clear(cur, ni)
                 # clearance slope across the path over +-gh on the smoothed field (~0 on the ridge, where the cell-scale
                 # gradient flips sign and would make the band jitter across a narrow passage)
                 ss = cs.push(np.r_[cur + gh * nrm, cur - gh * nrm], np.r_[ni, ni])
@@ -233,19 +303,16 @@ def _band(P, floor_pt, floor_seg, movable, cs, p, iters, P0, tree, fracs, nar=No
                 # the deficit counts the static obstacles too: bins and trees filled inside the walkable floor do not
                 # lower d, and only lethal_keep_m kept the path off them (v0006, 55 routes: 337 m closer than 0.60 m to
                 # one with room beside, before 2026-12-09)
-                dp = np.minimum(d, cs._bilinear(cs.Dl, cur))
+                dp = np.minimum(d, dl_cur)
                 push = wc * np.maximum(pref - dp, 0.0) * np.minimum(np.maximum(gn, -1.0), 1.0)
                 step = step + push[:, None] * nrm
-            else:
-                d = None
             sl = np.hypot(step[:, 0], step[:, 1])
             step *= (np.minimum(sl, mm) / np.maximum(sl, 1e-12))[:, None]
             cand = cur + step
             # one batched lookup: the candidate, the neighbours, then the samples of its two segments
             Q = [cand, prv, nxt] + [cand + f * (prv - cand) for f in fr] + [cand + f * (nxt - cand) for f in fr]
-            dv = cs.clear(np.concatenate(Q), np.tile(ni, 3 + 2 * nf)).reshape(3 + 2 * nf, m)
-            if d is None:
-                d = cs.clear(cur, ni)
+            w_q = cs._weights(np.concatenate(Q))
+            dv = cs._two_at(cs.Dw, cs.Dt, w_q, np.tile(ni, 3 + 2 * nf)).reshape(3 + 2 * nf, m)
             dc = dv[0]
             ok = (dc >= floor_pt[idx]) | (dc >= d - 1e-3)
             if lk > 0:
@@ -253,11 +320,11 @@ def _band(P, floor_pt, floor_seg, movable, cs, p, iters, P0, tree, fracs, nar=No
                 # two points that keep it keeps it too (since 2026-12-03: a coarse 1 m chord cut 0.31 m past a lethal
                 # cell, predeploy sim seed 106, TEB "trajectory is not feasible"; not between points already closer,
                 # in a cluttered passage that froze the band off the centre: more lethal cells under the footprint)
-                dlv = cs._bilinear(cs.Dl, np.r_[np.concatenate(Q), cur]).reshape(4 + 2 * nf, m)
-                ok &= (dlv[0] >= (lk if keep is None else keep[idx])) | (dlv[0] >= dlv[-1] - 1e-3)
+                dlv = cs._take(cs.Dl, w_q).reshape(3 + 2 * nf, m)
+                ok &= (dlv[0] >= (lk if keep is None else keep[idx])) | (dlv[0] >= dl_cur - 1e-3)
                 if nf:
                     ok &= np.all(dlv[3:3 + nf] >= lk - 1e-3, axis=0) | (np.minimum(dlv[0], dlv[1]) < lk)
-                    ok &= np.all(dlv[3 + nf:-1] >= lk - 1e-3, axis=0) | (np.minimum(dlv[0], dlv[2]) < lk)
+                    ok &= np.all(dlv[3 + nf:] >= lk - 1e-3, axis=0) | (np.minimum(dlv[0], dlv[2]) < lk)
             if nf:
                 # a segment keeps its floor, or (points still below their floor, moving up to it) the lower of its
                 # two ends: it never dips below both
@@ -265,6 +332,14 @@ def _band(P, floor_pt, floor_seg, movable, cs, p, iters, P0, tree, fracs, nar=No
                 lo_n = np.minimum(floor_seg[idx], np.minimum(dc, dv[2]) - 1e-3)
                 ok &= np.all(dv[3:3 + nf] >= lo_p[None], axis=0)
                 ok &= np.all(dv[3 + nf:] >= lo_n[None], axis=0)
+            if ground is not None:
+                # cells below the confidence floor under the point and its segments: none, or fewer than before
+                lo_c = np.concatenate([cfl[idx]] + [np.minimum(cfl[idx], cfl[idx - 1])] * nf +
+                                      [np.minimum(cfl[idx], cfl[idx + 1])] * nf)
+                nb_new = (ground.at(np.concatenate(Q[:1] + Q[3:])) < lo_c).reshape(1 + 2 * nf, m).sum(0)
+                if nb_new.any():
+                    Qc = [cur] + [cur + f * (prv - cur) for f in fr] + [cur + f * (nxt - cur) for f in fr]
+                    ok &= (nb_new == 0) | (nb_new < (ground.at(np.concatenate(Qc)) < lo_c).reshape(1 + 2 * nf, m).sum(0))
             far = np.hypot(*(cand - P0[idx]).T) > band - 0.3
             if far.any():
                 dd, _ = tree.query(cand[far])
@@ -272,6 +347,8 @@ def _band(P, floor_pt, floor_seg, movable, cs, p, iters, P0, tree, fracs, nar=No
             if ok.any():
                 moved = max(moved, float(np.max(sl[ok])))
                 P[idx[ok]] = cand[ok]
+                k = idx[ok & (sl > STILL_M)]
+                again[k - 1] = again[k] = again[k + 1] = True
         calm = calm + 1 if moved < 2e-3 else 0
         if calm >= 5:
             break
@@ -346,7 +423,7 @@ def _turns(P):
     return np.abs((np.diff(h) + np.pi) % (2.0 * np.pi) - np.pi)
 
 
-def _escape(P0, nrm, cs, p, nar, fixed):
+def _escape(P0, nrm, cs, p, nar, fixed, ground=None, cfl=None):
     """Graph-route stretches closer than lethal_keep_m to a static obstacle (the footprint on it: e.g. a path-graph
     skeleton across a small step cluster in an open plaza, v0005 edges 135 / 130, predeploy sim seed 106) moved sideways
     by the smallest offset within band_m that keeps every point of the stretch (+- half a robot length) >= lethal_keep_m
@@ -404,6 +481,8 @@ def _escape(P0, nrm, cs, p, nar, fixed):
                 wq = cs.clear(np.r_[Q, Mq], np.r_[ni, ni[1:] | ni[:-1]])
                 if np.any(wq < np.r_[need_wp, np.minimum(need_wp[1:], need_wp[:-1])] - 1e-3):
                     continue
+                if ground is not None and np.any(ground.at(Q, 0.1) < cfl[sel]):
+                    continue
                 # no kink: offsets along the normals of a sharp corner fold the polyline (loops, reversals)
                 if np.any(_turns(np.r_[P0[sel[0] - 1:sel[0]], Q, P0[sel[-1] + 1:sel[-1] + 2]]) > turn_max):
                     continue
@@ -418,10 +497,10 @@ def _escape(P0, nrm, cs, p, nar, fixed):
     return P, moved
 
 
-def shape_polyline(P0, cs, params=None, fixed=None, doors=(), nar=None):
+def shape_polyline(P0, cs, params=None, fixed=None, doors=(), nar=None, ground=None):
     """Shaped polyline (N, 2) for a route polyline P0 (N, 2, poses ~0.25 m apart): same number of points, index k
-    still corresponds to P0[k] (for the per-pose attributes). fixed: bool (N,) points that must not move. Returns
-    (P, info dict)."""
+    still corresponds to P0[k] (for the per-pose attributes). fixed: bool (N,) points that must not move; ground: the
+    planner's cells (Ground). Returns (P, info dict)."""
     p = merged(params)
     P0 = np.asarray(P0, float)[:, :2]
     n = len(P0)
@@ -437,15 +516,17 @@ def shape_polyline(P0, cs, params=None, fixed=None, doors=(), nar=None):
     nrm = np.c_[-t[:, 1], t[:, 0]]
     # the graph route off static obstacles under it first (Pe: the band's start and the floors' reference; P0 stays
     # the band_m reference)
-    Pe, info["escaped"] = _escape(P0, nrm, cs, p, nar, fixed)
+    win = int(round(p["floor_window_m"] / step))
+    cfl = None if ground is None else ground.floor(P0, win)
+    Pe, info["escaped"] = _escape(P0, nrm, cs, p, nar, fixed, ground, cfl)
     D0 = cs.clear(Pe, nar)
     # clearance each point keeps: clear_min_m, or less where the graph route had less (within +-floor_window_m) -
     # but in a narrow passage at least the free-space centreline's (the best clearance across the path within
     # +-centre_search_m, minus centre_tol_m): the band moves the path to the centreline, never back to the old track
     offs = np.arange(-p["centre_search_m"], p["centre_search_m"] + 1e-6, 0.1)
     best = np.max(np.stack([cs.clear(Pe + o * nrm, nar) for o in offs]), axis=0)
-    track = _running_min(D0, int(round(p["floor_window_m"] / step)))
-    centre = _running_min(best, int(round(p["floor_window_m"] / step))) - p["centre_tol_m"]
+    track = _running_min(D0, win)
+    centre = _running_min(best, win) - p["centre_tol_m"]
     floor = np.clip(np.minimum(p["clear_min_m"], np.maximum(track, centre)) - 0.02, 0.0, None)
     fx = np.zeros(n, bool) if fixed is None else np.asarray(fixed, bool).copy()
     fx[[0, -1]] = True
@@ -470,7 +551,7 @@ def shape_polyline(P0, cs, params=None, fixed=None, doors=(), nar=None):
     fl_k = floor[knots]
     seg = np.array([floor[a:b + 1].min() for a, b in zip(knots[:-1], knots[1:])]) if len(knots) > 1 else np.zeros(0)
     Pk = _band(P[knots], fl_k, seg, ~fx[knots], cs, p, p["coarse_iters"], P0[knots], tree,
-               tuple(np.arange(1, 10) / 10.0), nar[knots])
+               tuple(np.arange(1, 10) / 10.0), nar[knots], None, ground, None if cfl is None else cfl[knots])
     # back to every pose (linear in the index between knots), then the fine pass
     lk = p["lethal_keep_m"]
     for a, b, A, B in zip(knots[:-1], knots[1:], Pk[:-1], Pk[1:]):
@@ -486,13 +567,13 @@ def shape_polyline(P0, cs, params=None, fixed=None, doors=(), nar=None):
             P[a + 1:b] = np.where(fx[a + 1:b, None], P[a + 1:b], C)
     P[knots] = Pk
     seg_f = np.minimum(floor[:-1], floor[1:])
-    P = _band(P, floor, seg_f, ~fx, cs, p, p["fine_iters"], P0, tree, (0.5,), nar)
+    P = _band(P, floor, seg_f, ~fx, cs, p, p["fine_iters"], P0, tree, (0.5,), nar, None, ground, cfl)
     if p["relax_iters"] > 0:
         # contraction only: it keeps the margin to static obstacles the push won (up to clear_min_m), else it pulls
         # the bends back to lethal_keep_m
         keep = np.clip(cs._bilinear(cs.Dl, P), lk, p["clear_min_m"]) if lk > 0 else None
-        P = _band(P, floor, seg_f, ~fx, cs, dict(p, w_clear=0.0), p["relax_iters"], P0, tree, (0.5,), nar, keep)
-    win = int(round(p["floor_window_m"] / step))
+        P = _band(P, floor, seg_f, ~fx, cs, dict(p, w_clear=0.0), p["relax_iters"], P0, tree, (0.5,), nar, keep, ground,
+                  cfl)
     lim = _running_min(np.minimum(floor, D0), win) - 0.03
     # static obstacles: lethal_keep_m, or what the (escaped) graph route had within +-floor_window_m if less. The band
     # keeps it per point, but the coarse knots' chords (interpolated to every pose) can cut past an obstacle: the
@@ -506,7 +587,7 @@ def shape_polyline(P0, cs, params=None, fixed=None, doors=(), nar=None):
                                            int(round(p["floor_window_m"] / 0.05))) - 0.06)
     info["repaired"] = 0
     for _ in range(4):
-        bad, why = validate(P, lim, cs, p, tree, nar, liml)
+        bad, why = validate(P, lim, cs, p, tree, nar, liml, ground, cfl)
         if not len(bad):
             info["shaped"] = True
             return P, info
@@ -519,18 +600,19 @@ def shape_polyline(P0, cs, params=None, fixed=None, doors=(), nar=None):
         P = (1.0 - w[:, None]) * P + w[:, None] * Pe
         info["repaired"] += len(bad)
     info["reason"] = why
-    if info["escaped"] and not len(validate(Pe, lim, cs, p, tree, nar, liml)[0]):
+    if info["escaped"] and not len(validate(Pe, lim, cs, p, tree, nar, liml, ground, cfl)[0]):
         info["shaped"] = True                     # the band failed: the escaped graph route (off the obstacles) as is
         info["band_failed"] = why
         return Pe, info
     return P0.copy(), info
 
 
-def validate(P, lim, cs, p, tree, nar=None, liml=None):
+def validate(P, lim, cs, p, tree, nar=None, liml=None, ground=None, cfl=None):
     """Dense check of a shaped polyline (same indexing as the graph route): every sample of segment k keeps lim[k]
     (the floor / the graph route's own clearance within +-floor_window_m, less a tolerance) from non-walkable ground,
     liml (if given: (KD-tree of the reference route, per-point floor)) from static obstacles at the nearest reference
-    point, and stays within band_m of the graph route. Returns (indices of the bad segments, reason)."""
+    point, stays within band_m of the graph route and, with ground, on cells of the confidence cfl[k] (0.1 m of
+    tolerance: half a cell). Returns (indices of the bad segments, reason)."""
     A, B = P[:-1], P[1:]
     L = np.hypot(*(B - A).T)
     m = np.maximum(np.ceil(L / 0.05).astype(int), 1)
@@ -543,10 +625,13 @@ def validate(P, lim, cs, p, tree, nar=None, liml=None):
         bad |= cs._bilinear(cs.Dl, Q) < liml[1][liml[0].query(Q)[1]]
     dd, _ = tree.query(Q)
     bad |= dd > p["band_m"] + 0.15
+    if ground is not None:
+        bad |= ground.at(Q, 0.1) < np.minimum(cfl[:-1], cfl[1:])[rep]
     if not bad.any():
         return [], ""
     q = Q[np.argmax(bad)]
-    return np.unique(rep[bad]), "clearance below the graph route's or off the band at (%.1f, %.1f)" % (q[0], q[1])
+    return np.unique(rep[bad]), "clearance below the planned route's, off its ground or off the band at (%.1f, %.1f)" % (
+        q[0], q[1])
 
 
 # ------------------------------------------------------------------------------------------------ route
@@ -573,29 +658,32 @@ def _runs(mask):
     return list(zip(np.flatnonzero(d == 1), np.flatnonzero(d == -1)))
 
 
-def side_extents(cs, xy, yaw, max_m=2.0, step=0.05):
-    """Free space to the left / right of each pose up to the first geometric obstacle / unknown ground (m, capped)."""
+def side_extents(cs, xy, yaw, max_m=2.0, step=0.05, clear=None):
+    """Free space to the left / right of each pose up to the first geometric obstacle / unknown ground (m, capped);
+    clear: another clearance than cs.gclear (cs.oclear: up to the first geometric obstacle)."""
+    clear = clear or cs.gclear
     nrm = np.c_[-np.sin(yaw), np.cos(yaw)]
     offs = np.arange(0.0, max_m + 1e-6, step)
     out = []
     for sgn in (1.0, -1.0):
         Q = xy[:, None, :] + sgn * offs[None, :, None] * nrm[:, None, :]
-        hit = cs.gclear(Q.reshape(-1, 2)).reshape(len(xy), len(offs)) <= 0.1      # ~ the obstacle's surface
+        hit = clear(Q.reshape(-1, 2)).reshape(len(xy), len(offs)) <= 0.1          # ~ the obstacle's surface
         out.append(np.where(hit.any(1), offs[np.argmax(hit, 1)], max_m))
     return out[0], out[1]
 
 
-def annotate(route, cs, params=None, doors=(), zones=()):
+def annotate(route, cs, params=None, doors=()):
     """Per-pose clearances, narrow flags and doors of a Route (in place)."""
     p = merged(params)
     xy = np.c_[route.x, route.y]
     n = len(xy)
     route.clear = cs.clear(xy) if cs is not None else np.full(n, np.nan)
     route.gclear = cs.gclear(xy) if cs is not None else np.full(n, np.nan)
-    route.side_l = route.side_r = np.full(n, np.nan)
+    route.side_l = route.side_r = route.free_l = route.free_r = np.full(n, np.nan)
     raw = np.zeros(n, bool)
     if cs is not None and n > 1:
         route.side_l, route.side_r = side_extents(cs, xy, route.yaw)
+        route.free_l, route.free_r = side_extents(cs, xy, route.yaw, clear=cs.oclear)
         # each side's smallest free space within +-narrow_window_m (before 2026-12-03 per pose: two obstacles staggered
         # along the path, one on each side, were never seen as a passage; predeploy sim seed 105, v0005 (213, 76))
         h = int(round(p["narrow_window_m"] / max(float(np.median(np.diff(route.s))), 1e-3)))
@@ -612,9 +700,6 @@ def annotate(route, cs, params=None, doors=(), zones=()):
                                              (cov is not None and cov in (p["narrow_cover_classes"] or ()))):
                 s1 = route.seg_s0[j + 1] if j + 1 < len(route.seg_s0) else route.length
                 raw |= (route.s >= route.seg_s0[j]) & (route.s <= s1)
-    for z in zones or ():
-        r = float(z.get("radius_m") or p["zone_radius_m"])
-        raw |= np.hypot(route.x - z["x"], route.y - z["y"]) <= r
     route.doors = []
     for dr in doors or ():
         for i, (k, _, _) in enumerate(door_passes(xy, dr, p)):
@@ -634,29 +719,70 @@ def annotate(route, cs, params=None, doors=(), zones=()):
     return route
 
 
-def shape_route(route, cs, params=None, doors=(), zones=(), log=None):
-    """The shaped Route (a new object; segments / anchors / map version kept) with its annotations; the graph route
-    as is when shaping is off, there is no c-space or the shaped path fails validation."""
+def narrow_places(route, limit_m, doors=(), params=None):
+    """Stretches of an annotated route with less free width than limit_m (Route.free), except at marked doors (+-
+    door_straight_m: their own logic crosses them): [{"s", "s1" (arc lengths), "index", "x", "y" (the narrowest pose),
+    "width_m", "left_m", "right_m" (the free width and its two sides there), "need_m", "edge" (None on the grid), "at"}].
+    "at": "start" / "goal" / "waypoint", the route starts / ends / has a waypoint inside it; "link", it is on an approach off
+    the planner's ground or on the way back to the node behind the robot; None, the only ones another route can go round."""
+    if limit_m <= 0 or not np.isfinite(route.free).all():
+        return []
+    p = merged(params)
+    xy = np.c_[route.x, route.y]
+    low = route.free < limit_m - 1e-6
+    for dr in doors or ():
+        for k, _, _ in door_passes(xy, dr, p):
+            low &= np.abs(route.s - route.s[k]) > p["door_straight_m"]
+    out = []
+    for a, b in _runs(low):
+        k = int(a + np.argmin(route.free[a:b]))
+        sg = route.segment_at(route.s[k]) or {}
+        at = "start" if a == 0 else "goal" if b == len(low) else \
+            "waypoint" if any(a <= j < b for j in route.anchors) else \
+            "link" if sg.get("kind", "approach") == "approach" or sg.get("back") else None
+        out.append({"s": float(route.s[a]), "s1": float(route.s[b - 1]), "index": k, "x": float(route.x[k]),
+                    "y": float(route.y[k]), "need_m": float(limit_m), "width_m": round(float(route.free[k]), 2),
+                    "left_m": float(route.free_l[k]), "right_m": float(route.free_r[k]), "edge": sg.get("edge"), "at": at})
+    return out
+
+
+def join_places(places, gap_m):
+    """narrow_places less than gap_m apart as one, with the width of the narrowest (never the one the route starts in: the
+    robot drives out of it and stops before the next)."""
+    out = []
+    for q in places:
+        if out and out[-1]["at"] != "start" and q["s"] - out[-1]["s1"] < gap_m:
+            a = out[-1]
+            out[-1] = dict(min(a, q, key=lambda k: k["width_m"]), s=a["s"], s1=q["s1"], at=q["at"] or a["at"])
+        else:
+            out.append(q)
+    return out
+
+
+def shape_route(route, cs, params=None, doors=(), log=None, ground=None):
+    """The shaped Route (a new object; segments / anchors / map version kept) with its annotations; the planned route
+    as is when shaping is off, there is no c-space or the shaped path fails validation. ground: GridRouter.ground() of the
+    router that planned it (None: the path graph)."""
     from nav_bringup import route_core as RC
     p = merged(params)
     if cs is None or not p["enable"] or len(route.x) < 4:
         r = route.copy() if hasattr(route, "copy") else route
         r.shape_info = {"shaped": False, "reason": "off" if cs is None or not p["enable"] else "too short"}
-        return annotate(r, cs, p, doors, zones)
+        return annotate(r, cs, p, doors)
     P0 = np.c_[route.x, route.y]
     fixed = np.zeros(len(P0), bool)
     for a in getattr(route, "anchors", []) or []:
         fixed[int(a)] = True
     nar = None
     if cs.Dt is not None:            # narrow passages of the graph route: shaped on the traversable ground
-        nar = annotate(route.copy(), cs, p, doors, zones).narrow
-    P, info = shape_polyline(P0, cs, p, fixed, doors, nar)
+        nar = annotate(route.copy(), cs, p, doors).narrow
+    P, info = shape_polyline(P0, cs, p, fixed, doors, nar, None if ground is None else Ground(*ground))
     if not info["shaped"]:
         if log and info.get("reason") not in ("", "too short"):
             log("route shaping skipped: %s" % info["reason"])
         r = route.copy()
         r.shape_info = info
-        return annotate(r, cs, p, doors, zones)
+        return annotate(r, cs, p, doors)
     # resample at 0.25 m keeping the correspondence to the graph route (original arc length per pose)
     s_old = route.s
     sP = arclen(P)
@@ -675,7 +801,7 @@ def shape_route(route, cs, params=None, doors=(), zones=(), log=None):
     info["length_graph_m"] = round(float(route.length), 2)
     info["length_m"] = round(float(r.length), 2)
     r.shape_info = info
-    return annotate(r, cs, p, doors, zones)
+    return annotate(r, cs, p, doors)
 
 
 # ------------------------------------------------------------------------------------------------ corridor
@@ -706,20 +832,18 @@ def corridor_interior_grid(cs, route, grid, T_grid_map, s_lo, s_hi, min_half, ma
 
 # ------------------------------------------------------------------------------------------------ annotations
 def load_features(path, vdir, enu=None, version=None):
-    """Doors (POI kind puerta) and narrow zones (kind estrecho) of the map annotations file, placed on the map version
-    vdir (re-projected through the points' keyframe anchors, else lat / lon). Returns (doors, zones): lists of dicts with
-    x, y (map frame), name, id and, for doors, heading_deg (doorway line, rotated with the re-projection), width_m,
-    door (auto | manual | None), glass (bool); for zones radius_m."""
-    import os
+    """Doors (POI kind puerta) of the map annotations file, placed on the map version vdir (re-projected through the points'
+    keyframe anchors, else lat / lon): list of dicts with x, y (map frame), name, id, heading_deg (doorway line, rotated with
+    the re-projection), width_m, door (auto | manual | None) and glass (bool)."""
     from umh_map_builder import annotations as A
     if not path or not os.path.exists(path):
-        return [], []
+        return []
     doc = A.load(path)
     version = version or os.path.basename(os.path.normpath(vdir))
     kfs = None
-    doors, zones = [], []
+    doors = []
     for q in doc.get("pois", []):
-        if q.get("deleted") or q.get("kind") not in DOOR_KINDS + ZONE_KINDS:
+        if q.get("deleted") or q.get("kind") != DOOR_KIND:
             continue
         if q.get("map_version") == version and q.get("x") is not None:
             x, y, dyaw = float(q["x"]), float(q["y"]), 0.0
@@ -730,16 +854,11 @@ def load_features(path, vdir, enu=None, version=None):
             if r["x"] is None:
                 continue
             x, y, dyaw = r["x"], r["y"], r["dyaw_deg"]
-        base = {"id": q.get("id"), "name": q.get("name") or q.get("id"), "x": x, "y": y}
-        if q["kind"] in DOOR_KINDS:
-            h = q.get("heading_deg")
-            base.update(heading_deg=None if h is None else float(h) + dyaw, width_m=q.get("width_m"),
-                        door=q.get("door"), glass=bool(q.get("glass")))
-            doors.append(base)
-        else:
-            base["radius_m"] = q.get("radius_m")
-            zones.append(base)
-    return doors, zones
+        h = q.get("heading_deg")
+        doors.append({"id": q.get("id"), "name": q.get("name") or q.get("id"), "x": x, "y": y,
+                      "heading_deg": None if h is None else float(h) + dyaw, "width_m": q.get("width_m"),
+                      "door": q.get("door"), "glass": bool(q.get("glass"))})
+    return doors
 
 
 # ------------------------------------------------------------------------------------------------ metrics

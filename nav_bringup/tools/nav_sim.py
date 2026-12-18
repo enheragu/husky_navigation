@@ -8,10 +8,16 @@ move_base_flex + TEB + costmaps, cmd_gate) plus the real twist_mux with the robo
   /odometry/wheel_fixed and /odometry/dead_reckoning;
 - localization: TF map -> odom (a fixed offset + rotation, so that map != odom) and /localization/status from the
   scenario script (OK by default, DEGRADED / LOST windows);
-- live layer: what the real node would publish (/nav/live_traversability/obstacles, /clearing, /grid): the map
+- live layer: what the real node would publish (/nav/live_traversability/obstacles, /clearing, /grid, /near): the map
   version's geometric obstacles (traversability reasons obstacle / step / slope / rough, minus the cells the robot
   drove = map artefacts) plus scripted people (moving discs) and barriers, seen through a 2D ray cast (tall obstacles
-  and people occlude) and remembered like the real layer;
+  and people occlude) and remembered like the real layer. /near (the fine near zone, nav_bringup.near_cloud): within
+  5 m, the outlines of the seen obstacle cells at 5 cm, the people and barriers, and with ~fine_world (scenario
+  "fine_world": true) the version's fine tiles (tiles_fine, 0.1 m voxels, heights over the products' ground) instead of
+  the cells where they exist (the truth stays the cells': the fine tiles also hold the operator walking beside the
+  robot and other clutter, isolated points in the driven corridors; their clearance is recorded as d_fine).
+  ~near_costmap (scenario "near_costmap"): the obstacles cloud uses the near points instead of the cells they explain,
+  as the real node; ~near (scenario "near", default true) false: no near zone at all;
 - scripted joystick override (/joy_teleop/cmd_vel) and resume calls; sends the FollowRoute goal and records ground
   truth (pose, clearance to obstacles / people, collisions, speed, cross-track to the planned route) into ~out JSON.
 - interactive mode (scenario "interactive": true, e.g. for the navigation GUI): no goal is sent and the simulator runs
@@ -30,11 +36,16 @@ move_base_flex + TEB + costmaps, cmd_gate) plus the real twist_mux with the robo
   (automatic; it opens again as before), the others only by /sim/command {"close_door": k}; "confirm_after_open_s":
   the operator calls the route manager's ~door_confirm this long after the door opened (retried every 2 s until it is
   accepted). The scenario may also script "door_confirm_at": [t, ...] and "cancel_at": t (absolute times).
+- "thin_walls": true draws the walls one cell thick in the simulated live layer (default: two, a margin for the
+  0.2 m cells; a parking spot 12 cm wider than the robot on each side needs the thin form).
+- outside the map (> 15 m from its keyframes) the status says so (in_map, map_distance), as the real node; with the scenario's
+  "outside_error_m" the pose the stack gets is that far from the true one there, in a direction that turns with the distance.
   Interactive runs also publish the Husky's /status (husky_msgs/HuskyStatus layout, 1 Hz; nav_gui.husky) when nav_gui
   is importable: battery draining with the distance, temperatures, e-stop.
 
   rosrun nav_bringup nav_sim.py _scenario:=<scenario.json> _out:=<summary.json> [_map_root:=...] [_version:=v0002]
 """
+import glob
 import json
 import math
 import os
@@ -71,6 +82,11 @@ def cloud(points, frame, stamp):
     return m
 
 
+def ndimage_dilate(m, it=1):
+    from scipy import ndimage
+    return ndimage.binary_dilation(m, iterations=it)
+
+
 def rot2(a):
     c, s = math.cos(a), math.sin(a)
     return np.array([[c, -s], [s, c]])
@@ -87,13 +103,29 @@ class Sim(object):
         lo, hi = P.min(0) - 70, P.max(0) + 70
         if gp("~interactive", self.sc.get("interactive", False)):
             lo = hi = None                                   # anywhere on the map
+        air = None
+        if gp("~air", False):
+            from nav_bringup import grid_router as GR
+            air = GR.load_router(vdir, "air")
+            g = air.grid
+            lo, hi = (g.x0, g.y0), (g.x0 + g.nx * g.res, g.y0 + g.ny * g.res)
         self.g, L = PRD.read_layers(vdir, "traversability", ["cls", "reasons"], lo, hi)
         g = self.g
         _, Ev = PRD.read_layers(vdir, "elevation", ["driven", "obstacle_h"], (g.x0, g.y0),
                                 (g.x0 + g.nx * g.res, g.y0 + g.ny * g.res))
         geo = (L["cls"] == T.LETHAL) & ((L["reasons"] & T.R_GEOMETRIC) > 0) & ~(Ev["driven"] > 0)
+        if air is not None:                                  # ~air: the world of the planner "air"
+            geo &= air.clear == 0
         self.static_lethal = geo
         self.static_tall = geo & (np.nan_to_num(Ev["obstacle_h"]) >= 0.5)
+        self.fine = None                                     # fine world: (N, 3) map x y + height over the ground
+        if gp("~fine_world", self.sc.get("fine_world", False)):
+            from nav_bringup.near_cloud import load_fine_map
+            self.fine = load_fine_map(vdir, (g.x0, g.y0), (g.x0 + g.nx * g.res, g.y0 + g.ny * g.res))
+            self.fine = None if self.fine is None else self.fine.astype(float)
+            rospy.loginfo("nav_sim: fine world, %d points", 0 if self.fine is None else len(self.fine))
+        self.near_costmap = bool(gp("~near_costmap", self.sc.get("near_costmap", False)))
+        self.near_on = bool(gp("~near", self.sc.get("near", True)))   # false: no near zone (A/B of its cost)
         from scipy import ndimage
         self.static_dist = ndimage.distance_transform_edt(~geo) * self.g.res
         self.known = np.full(self.g.shape, -1, np.int8)      # perception memory (map frame)
@@ -103,6 +135,11 @@ class Sim(object):
         self.v = self.w = 0.0
         self.cmd = (0.0, 0.0, -1e9)
         self.mo = (self.x - 3.0, self.y + 2.0, 0.35)         # odom origin in map (x, y, yaw)
+        self.kf_tree, self.map_dist, self.path, self.err = None, 0.0, 0.0, (0.0, 0.0)
+        kf = [np.load(f)[:, :2, 3] for f in sorted(glob.glob(vdir + "/graph/poses_*.npy"))]
+        if kf:
+            from scipy.spatial import cKDTree
+            self.kf_tree = cKDTree(np.concatenate(kf))
         self.R_mo = rot2(self.mo[2])
         self.lock = threading.Lock()
         self.t0 = None
@@ -117,6 +154,7 @@ class Sim(object):
         self.pub_obs = rospy.Publisher("/nav/live_traversability/obstacles", PointCloud2, queue_size=2)
         self.pub_clear = rospy.Publisher("/nav/live_traversability/clearing", PointCloud2, queue_size=2)
         self.pub_grid = rospy.Publisher("/nav/live_traversability/grid", OccupancyGrid, queue_size=2)
+        self.pub_near = rospy.Publisher("/nav/live_traversability/near", PointCloud2, queue_size=2)
         self.pub_joy = rospy.Publisher("/joy_teleop/cmd_vel", Twist, queue_size=5)
         self.pub_truth = rospy.Publisher("/sim/truth", String, queue_size=5)
         rospy.Subscriber("/husky_velocity_controller/cmd_vel", Twist, self.on_cmd, queue_size=5)
@@ -126,6 +164,7 @@ class Sim(object):
         self.interactive = bool(gp("~interactive", self.sc.get("interactive", False)))
         self.loc_override = []                               # (t0, t1, status) set at run time
         self.deadman = True
+        self.fast = bool(gp("~fast", True))                  # with two dead-men: R2 held (fast) or L2 (slow)
         self.k_step = 0
         self.sc.setdefault("people", [])
         self.sc.setdefault("walls", [])
@@ -184,6 +223,8 @@ class Sim(object):
             self.loc_override = [(t, t + float(c.get("duration", 1e9)), str(c["loc"]))]
         if "deadman" in c:
             self.deadman = bool(c["deadman"])
+        if "fast" in c:
+            self.fast = bool(c["fast"])
         if "person" in c:
             self.sc["people"].append({"path": [c["person"]], "radius": float(c.get("radius", 0.35)), "t0": t})
         if c.get("clear_people"):
@@ -291,7 +332,8 @@ class Sim(object):
             P = a + np.linspace(0, 1, n)[:, None] * (b - a)
             i, j, ok = self.g.index(P)
             m[j[ok], i[ok]] = True
-            m[np.clip(j[ok] + 1, 0, self.g.ny - 1), i[ok]] = True
+            if not self.sc.get("thin_walls"):                 # "thin_walls": only the cells the segment crosses
+                m[np.clip(j[ok] + 1, 0, self.g.ny - 1), i[ok]] = True
         return m
 
     # ------------------------------------------------------------------ loops
@@ -315,6 +357,11 @@ class Sim(object):
         self.x += self.v * math.cos(self.yaw + 0.5 * wr * dt) * dt
         self.y += self.v * math.sin(self.yaw + 0.5 * wr * dt) * dt
         self.yaw += wr * dt
+        self.path += abs(self.v) * dt
+        if self.kf_tree is not None and self.k_step % 10 == 0:
+            self.map_dist = float(self.kf_tree.query([self.x, self.y])[0])
+        e = float(self.sc.get("outside_error_m", 0.0)) * min(max(self.map_dist - 15.0, 0.0) / 10.0, 1.0)
+        self.err = (e * math.cos(self.path / 25.0), e * math.sin(self.path / 25.0))
         stamp = rospy.Time.from_sec(t)
         ox, oy, oyaw = self.odom_pose()
         tr = TransformStamped()
@@ -323,7 +370,7 @@ class Sim(object):
         tr.transform.rotation.z, tr.transform.rotation.w = math.sin(oyaw / 2), math.cos(oyaw / 2)
         mo = TransformStamped()
         mo.header.stamp, mo.header.frame_id, mo.child_frame_id = stamp + rospy.Duration(0.1), "map", "odom"
-        mo.transform.translation.x, mo.transform.translation.y = self.mo[0], self.mo[1]
+        mo.transform.translation.x, mo.transform.translation.y = self.mo[0] + self.err[0], self.mo[1] + self.err[1]
         mo.transform.rotation.z, mo.transform.rotation.w = math.sin(self.mo[2] / 2), math.cos(self.mo[2] / 2)
         self.tfb.sendTransform([tr, mo])
         od = Odometry()
@@ -335,10 +382,11 @@ class Sim(object):
         self.pub_dr.publish(od)
         st = self.now()
         self.k_step += 1
-        if self.interactive and self.k_step % 3 == 0:           # ds4drv layout: 15 buttons, 6 axes, L2 = axis 2
+        if self.interactive and self.k_step % 3 == 0:           # ds4drv layout: 15 buttons, 6 axes, L2 = axis 2, R2 = 5
+            fast = self.fast and rospy.get_param_cached("/nav/cmd_gate/deadman_fast_axis", -1) >= 0
             j = Joy()
             j.header.stamp, j.header.frame_id = stamp, "/dev/input/ps4"
-            j.axes = [0.0, 0.0, -1.0 if self.deadman else 1.0, 0.0, 0.0, 1.0]
+            j.axes = [0.0, 0.0, -1.0 if self.deadman and not fast else 1.0, 0.0, 0.0, -1.0 if self.deadman and fast else 1.0]
             j.buttons = [0] * 15
             self.pub_joy_raw.publish(j)
         # joystick script
@@ -353,7 +401,10 @@ class Sim(object):
         s.name, s.message = "localization", self.status(self.now())
         s.level = 0 if s.message == "OK" else (2 if s.message == "LOST" else 1)
         locked = s.message in ("OK", "DEGRADED")
-        s.values = [KeyValue(key="reason", value="simulated"), KeyValue(key="lock", value="confirmed" if s.message == "OK"
+        out = self.map_dist > 15.0
+        s.values = [KeyValue(key="reason", value="outside the map: RTK" if out else "simulated"),
+                    KeyValue(key="in_map", value=str(not out)), KeyValue(key="map_distance", value="%.1f" % self.map_dist),
+                    KeyValue(key="lock", value="confirmed" if s.message == "OK"
                                                                         else "tentative" if locked else "none"),
                     KeyValue(key="sigma_xy", value="0.050" if locked else "inf"), KeyValue(key="segment", value="1"),
                     KeyValue(key="fastlio", value="ok")]
@@ -373,7 +424,7 @@ class Sim(object):
         if locked:                                              # like the real node: the pose only while locked
             m = PoseWithCovarianceStamped()
             m.header.stamp, m.header.frame_id = rospy.Time.now(), "map"
-            m.pose.pose.position.x, m.pose.pose.position.y = self.x, self.y
+            m.pose.pose.position.x, m.pose.pose.position.y = self.x + self.err[0], self.y + self.err[1]
             m.pose.pose.orientation.z, m.pose.pose.orientation.w = math.sin(self.yaw / 2), math.cos(self.yaw / 2)
             cov = [0.0] * 36
             cov[0] = cov[7] = 0.05 ** 2 if s.message == "OK" else 0.3 ** 2
@@ -423,7 +474,19 @@ class Sim(object):
             q = (P - [self.x, self.y]) @ Rb.T
             return np.c_[q, np.full(len(q), z)]
         stamp = rospy.Time.now()
+        near = self.near_points(t, lethal, tall) if self.near_on else np.zeros((0, 3))
+        if self.near_costmap and len(near):
+            from nav_bringup import live_layer as LL
+            sub_g = GridSpec(g.x0 + i0 * res, g.y0 + j0 * res, res, i1 - i0, j1 - j0)
+            sub_l = sub == 1
+            Lm4 = LL.costmap_obstacles(sub_g, sub_l, np.full(sub_l.shape, T.R_OBSTACLE, np.uint16), near,
+                                       (self.x, self.y), 5.0, 0.05, 2)[:, :2]
         self.pub_obs.publish(cloud(to_base(Lm4, 0.3), "base_link", stamp))
+        if len(near) or self.pub_near.get_num_connections():
+            ox_, oy_, oyaw_ = self.odom_pose()
+            Rn = rot2(oyaw_ - self.yaw)
+            Q = (near[:, :2] - [self.x, self.y]) @ Rn.T + [ox_, oy_] if len(near) else np.zeros((0, 2))
+            self.pub_near.publish(cloud(np.c_[Q, near[:, 2]] if len(near) else np.zeros((0, 3)), "odom", stamp))
         self.pub_clear.publish(cloud(to_base(Fm, -0.1), "base_link", stamp))
         # grid in odom (axis-aligned resample)
         N = 2 * n
@@ -454,6 +517,72 @@ class Sim(object):
         m.data = data.tolist()
         self.pub_grid.publish(m)
 
+    def near_points(self, t, lethal, tall, radius=5.0, step=0.05):
+        """The fine near zone as the real layer would publish it (map frame; z = height over the floor): the outline of
+        every seen obstacle cell (edges towards free cells) within radius, at step and three heights (one for low
+        cells), the scripted people and barriers seen, and the fine world's points (of seen cells) instead of the
+        cells it covers."""
+        g, res = self.g, self.g.res
+        c = np.array([self.x, self.y])
+        n = int(radius / res) + 1
+        ci, cj = int((self.x - g.x0) / res), int((self.y - g.y0) / res)
+        j0, j1, i0, i1 = max(cj - n, 0), min(cj + n + 1, g.ny), max(ci - n, 0), min(ci + n + 1, g.nx)
+        seen = self.known[j0:j1, i0:i1] == 1
+        stat = seen & self.static_lethal[j0:j1, i0:i1]
+        dyn = seen & lethal[j0:j1, i0:i1] & ~self.static_lethal[j0:j1, i0:i1]
+        out = []
+        if self.fine is not None:
+            F = self.fine[np.hypot(self.fine[:, 0] - c[0], self.fine[:, 1] - c[1]) <= radius]
+            fi, fj, fok = g.index(F)
+            F, fi, fj = F[fok], fi[fok], fj[fok]
+            ins = (fi >= i0) & (fi < i1) & (fj >= j0) & (fj < j1)
+            F, fi, fj = F[ins], fi[ins] - i0, fj[ins] - j0
+            out.append(F[self.known[j0:j1, i0:i1][fj, fi] >= 0])
+            covered = np.zeros(stat.shape, bool)
+            covered[fj, fi] = True
+            stat &= ~ndimage_dilate(covered)
+        u = (np.arange(int(round(res / step))) + 0.5) * step
+        tall_sub = self.static_tall[j0:j1, i0:i1] | dyn
+        for mask in (stat, dyn):
+            jj, ii = np.nonzero(mask)
+            if not len(jj):
+                continue
+            X0, Y0 = g.x0 + (ii + i0) * res, g.y0 + (jj + j0) * res
+            for dj, di, ex, ey in ((0, -1, 0.0, None), (0, 1, res, None), (-1, 0, None, 0.0), (1, 0, None, res)):
+                a, b = np.clip(jj + dj, 0, mask.shape[0] - 1), np.clip(ii + di, 0, mask.shape[1] - 1)
+                k = np.flatnonzero(~mask[a, b])                       # edges towards a free cell
+                if not len(k):
+                    continue
+                if ex is not None:
+                    Pxy = np.c_[np.repeat(X0[k] + ex, len(u)), (Y0[k][:, None] + u[None]).ravel()]
+                else:
+                    Pxy = np.c_[(X0[k][:, None] + u[None]).ravel(), np.repeat(Y0[k] + ey, len(u))]
+                tl = np.repeat(tall_sub[jj[k], ii[k]], len(u))
+                for h in (0.3, 0.7, 1.1):
+                    out.append(np.c_[Pxy[tl], np.full(int(tl.sum()), h)])
+                out.append(np.c_[Pxy[~tl], np.full(int((~tl).sum()), 0.2)])
+        for pc, r in self.people(t):
+            if np.hypot(pc[0] - c[0], pc[1] - c[1]) > radius + r:
+                continue
+            a = np.linspace(0, 2 * np.pi, max(int(2 * np.pi * r / step), 8), endpoint=False)
+            for h in (0.3, 0.7, 1.1):
+                out.append(np.c_[pc[0] + r * np.cos(a), pc[1] + r * np.sin(a), np.full(len(a), h)])
+        for w in self.walls(t, sensed=True):
+            A_, B_ = np.array(w["p0"], float), np.array(w["p1"], float)
+            k = int(np.hypot(*(B_ - A_)) / step) + 1
+            Pw = A_ + np.linspace(0, 1, k)[:, None] * (B_ - A_)
+            Pw = Pw[np.hypot(Pw[:, 0] - c[0], Pw[:, 1] - c[1]) <= radius]
+            for h in (0.3, 0.7, 1.1):
+                out.append(np.c_[Pw, np.full(len(Pw), h)])
+        if not out:
+            return np.zeros((0, 3))
+        P = np.concatenate(out)
+        P = P[np.hypot(P[:, 0] - c[0], P[:, 1] - c[1]) <= radius]
+        cy, sy = math.cos(self.yaw), math.sin(self.yaw)
+        dx, dy = P[:, 0] - self.x, P[:, 1] - self.y
+        own = (np.abs(cy * dx + sy * dy) < HL + 0.02) & (np.abs(-sy * dx + cy * dy) < HW + 0.02)
+        return P[~own]
+
     def truth(self, ev):
         t = self.now()
         g = self.g
@@ -463,6 +592,15 @@ class Sim(object):
         P = np.c_[self.x + c * u.ravel() - s * v.ravel(), self.y + s * u.ravel() + c * v.ravel()]
         i, j, ok = g.index(P)
         d_static = float(np.min(self.static_dist[j[ok], i[ok]])) if ok.any() else 99.0
+        d_fine = None
+        if self.fine is not None:
+            if getattr(self, "fine_tree", None) is None:
+                from scipy.spatial import cKDTree
+                self.fine_tree = cKDTree(self.fine[:, :2])
+            k = self.fine_tree.query_ball_point([self.x, self.y], 2.5)
+            if k:                                    # informative only: the fine tiles hold clutter (module doc)
+                from nav_bringup.near_cloud import profile_clearance
+                d_fine = float(profile_clearance(self.fine[k], [(self.x, self.y, self.yaw)])[0])
         d_people = 99.0
         for pc, r in self.people(t):
             d_people = min(d_people, float(np.min(np.hypot(P[:, 0] - pc[0], P[:, 1] - pc[1]))) - r)
@@ -482,6 +620,8 @@ class Sim(object):
         rec = {"t": round(t, 2), "x": round(self.x, 3), "y": round(self.y, 3), "yaw": round(self.yaw, 3),
                "v": round(self.v, 3), "w": round(self.w, 3), "d_static": round(d_static, 3),
                "d_dyn": round(d_people, 3), "xt": None if xt is None else round(xt, 3), "loc": self.status(t)}
+        if d_fine is not None:
+            rec["d_fine"] = round(d_fine, 3)
         if self.door_open:
             rec["doors_open"] = [bool(o) for o in self.door_open]
         self.log.append(rec)
@@ -569,6 +709,7 @@ class Sim(object):
         path = sum(math.hypot(b["x"] - a["x"], b["y"] - a["y"]) for a, b in zip(L[:-1], L[1:]))
         summ = {"scenario": self.sc.get("name"), "expect": self.sc.get("expect"), "result": self.result,
                 "path_m": round(path, 1), "v_max": round(float(v.max()), 3),
+                "v_limit": rospy.get_param_cached("/nav/cmd_gate/max_speed", None),
                 "v_mean_moving": round(float(v[v > 0.05].mean()), 3) if (v > 0.05).any() else 0.0,
                 "min_clearance_static_m": round(float(ds.min()), 3), "min_clearance_dynamic_m": round(float(dd.min()), 3),
                 "collisions_static": int((ds <= 0.0).sum()), "collisions_dynamic": int((dd <= 0.0).sum()),

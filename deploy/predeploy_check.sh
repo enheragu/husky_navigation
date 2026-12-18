@@ -17,11 +17,11 @@
 #            randomized property tests of the mission core (nav_bringup test_mission_properties: random seeds, kept
 #            regression seeds, known bugs still failing, the 2026-12-02 livelock mutation)
 #   unit312  the same in RoboStack Noetic (Python 3.12; umh_map_builder's builder tests need gtsam: skipped there)
-#   fuzz     more property-test seeds: nav_bringup/test/mission_fuzz.py --seeds 0:N (N 400, --quick 60; generator v3:
+#   fuzz     more property-test seeds: nav_bringup/test/mission_fuzz.py --seeds 0:N (N 400, --quick 60; generator v4:
 #            synthetic c-space, narrow passages; FUZZ_JOBS workers, default 4); violations of the open known_issues of
 #            nav_bringup/test/mission_fuzz_regressions.json are listed as known and do not fail the step
-#   map      nav_bringup/tools/map_check.py on the version to push (ERROR = fail; driven edges impassable in their
-#            corridor are listed as warnings)
+#   map      nav_bringup/tools/map_check.py on the version to push (ERROR = fail; narrow places and driven ground
+#            that the costmap blocks are listed as warnings)
 #   sim      short closed-loop simulation campaign (nav_bringup/tools/sim_campaign.py, ROS --port: the first 4 seeds
 #            from 100 whose time budget is <= 450 simulated s, generated on the map version checked) at
 #            SIM_RATE x wall time (default 0.5: at 1x the loaded PC changes the closed-loop results)

@@ -5,24 +5,29 @@
 #
 #   sim_run.sh <scenario.json> <out dir>
 #   [NAV_GUI_PORT=5153] [ROS_PORT=11461] sim_run.sh interactive <out dir>
-#        interactive: no goal, the robot waits at the S1 start (93, -27.2) until routes come from the navigation GUI
+#        interactive: no goal, the robot waits at the S1 start (93, -27.2; SIM_START="x, y, yaw" elsewhere, e.g. the lab's
+#        parking spot "88.767, -61.597, 0.204") until routes come from the navigation GUI
 #        (nav_gui, http://localhost:$NAV_GUI_PORT/) or the CLI; Ctrl-C stops everything. Default NAV_ARGS there:
-#        disarmed, arming allowed, dead-man = L2 (axis 2, held by the simulator: /sim/command {"deadman": false}).
-# Env: NAV_ARGS (extra nav.launch args; scenario default: armed:=true no_deadman:=true), MAP_ROOT, MAP_VERSION, NAV_GUI_PORT (also start the GUI, docs/nav_gui.md; its
+#        disarmed, arming allowed, dead-men = L2 slow / R2 fast (axes 2 and 5; the simulator holds R2: /sim/command
+#        {"fast": false} = L2, {"deadman": false} = none).
+# Env: NAV_ARGS (extra nav.launch args; scenario default: armed:=true no_deadman:=true), PLANNER (grid | air | graph; default the
+#      stack's, route_manager.yaml), MAP_ROOT, MAP_VERSION, NAV_GUI_PORT (also start the GUI, docs/nav_gui.md; its
 #      API debug log goes to <out dir>/nav_gui_api.jsonl), ANNOTATIONS_DIR (the GUI's marked points; default the map's
-#      own MAP_ROOT/annotations, shared with the robot by deploy/push_to_robot.sh).
+#      own MAP_ROOT/annotations, shared with the robot by deploy/push_to_robot.sh), SIM_ARGS (extra nav_sim.py
+#      parameters, e.g. "_fine_world:=true _near_costmap:=true").
 set -e
 OUT=$(readlink -m "$2")
 mkdir -p "$OUT"
 echo $$ > "$OUT/sim_run.pid"           # stop an interactive run: kill $(cat <out dir>/sim_run.pid)  (SIGTERM)
 if [ "$1" = interactive ]; then
     SC=$OUT/scenario.json
-    echo '{"name": "interactive", "interactive": true, "start": [93.0, -27.2, -2.967]}' > "$SC"
-    NAV_ARGS=${NAV_ARGS-"armed:=false allow_arm:=true deadman_axis:=2"}
+    echo "{\"name\": \"interactive\", \"interactive\": true, \"start\": [${SIM_START:-93.0, -27.2, -2.967}]}" > "$SC"
+    NAV_ARGS=${NAV_ARGS-"armed:=false allow_arm:=true deadman_axis:=2 deadman_fast_axis:=5 max_speed:=0.7"}
 else
     SC=$(readlink -f "$1")
     NAV_ARGS=${NAV_ARGS-"armed:=true no_deadman:=true"}   # scenarios: the simulator publishes no joystick
 fi
+NAV_ARGS="$NAV_ARGS${PLANNER:+ planner:=$PLANNER}"
 [ -n "${NAV_DEV_ENV:-}" ] || . "$(dirname "$(readlink -f "$0")")/../../dev/dev_env.sh" || exit 1   # NAV_* paths
 source "$NAV_ROBOSTACK_ENV"
 source "$NAV_DEV_WS/devel/setup.bash"
@@ -55,7 +60,7 @@ rosbag record -O "$OUT/sim.bag" /sim/truth /nav/route_manager/status /nav/route_
   /move_base_flex/exe_path/result __name:=sim_rec > "$OUT/rosbag_record.log" 2>&1 & PIDS=($! "${PIDS[@]}")
 python $LT/cpu_monitor.py "$OUT/cpu.json" --period 5 > "$OUT/cpu_monitor.log" 2>&1 & CPUMON=$!; PIDS+=($CPUMON)
 python $NT/nav_sim.py _scenario:=$SC _out:="$OUT/sim_summary.json" _map_root:=$MAP_ROOT \
-  _version:=${MAP_VERSION:-v0002} > "$OUT/nav_sim.log" 2>&1 & SIMPID=$!
+  _version:=${MAP_VERSION:-v0002} _air:=$([ "$PLANNER" = air ] && echo true || echo false) ${SIM_ARGS:-} > "$OUT/nav_sim.log" 2>&1 & SIMPID=$!
 trap 'kill -INT $SIMPID 2>/dev/null' INT TERM          # Ctrl-C / kill of this script: stop the simulator, then clean up
 wait $SIMPID || true
 wait $SIMPID 2>/dev/null || true

@@ -11,14 +11,14 @@ Policies (parameters in MISSION_DEFAULTS):
   resume (~resume, the GUI) or a FRESH dead-man press after the takeover ended (obs "deadman_presses" grew since the
   pause; keeping the dead-man held while releasing the joystick does not restart the robot);
 - every resume after a pause / takeover continues from the nearest route point AHEAD of the progress (never back to
-  where the pause started); a robot driven off the route (> rejoin_max_offset_m) gets a connector planned on the graph
-  to that point;
+  where the pause started); a robot driven off the route (> rejoin_max_offset_m) gets a connector planned to that point;
 - the velocity gate holds the output for an operator / safety reason (obs "hold": dead-man released, e_stop lock, stale
   obstacle layer; cmd_gate.HOLD_REASONS): HELD, the controller is stopped (no stall, no oscillation failure, no
   re-route while the operator lets go of the dead-man) and the route continues as soon as the hold ends;
 - blockage on the route ahead (live layer): detour inside the corridor if one exists AND it clears every blockage it
-  rejoins into (the whole blocked stretch), else stop and wait `blocked_wait_s` (people move away), then re-route on the
-  graph without the blocked edge; no alternative: FAILED, or (`blocked_no_alternative: wait`, the robot's config) stay
+  rejoins into (the whole blocked stretch), else stop and wait `blocked_wait_s` (people move away), then close the zone of
+  the blockage (router.blockage: round the obstacle on the grid, the edge on the graph) and plan the rest again from the
+  robot; no alternative: FAILED, or (`blocked_no_alternative: wait`, the robot's config) stay
   BLOCKED for the operator (joystick past it, or cancel; continues by itself if it clears). A re-route longer than
   max(`reroute_max_factor` x the remaining length, the remaining + `reroute_max_extra_m`) is not taken silently: BLOCKED
   (no_alternative `long_reroute`) until the operator accepts it (~accept_reroute) or it clears. A blockage found again
@@ -33,7 +33,8 @@ Policies (parameters in MISSION_DEFAULTS):
   `final_turn_timeout_s`, the route ends SUCCEEDED with code `goal_reached_no_turn` and the reason;
 - speed near the unexpected: a live obstacle that the static map does not explain (people, parked things) within
   `near_slow_m` of the footprint (ahead and to the sides) caps the speed at `near_speed`, held `near_hold_s` after the
-  last sighting; on top of it, an obstacle in front scales the speed down further (`prox_*`). No motion prediction:
+  last sighting; on top of it, an obstacle in front scales the speed down further (`prox_*`; a wall of the map beside
+  the path is not in front: it only counts when it is nearer than `side_gap_hi_m`). No motion prediction:
   slow enough that people can step aside and the robot can stop;
 - folds (the route turns back on itself: out to a waypoint and back along the same path; route_core.Route.folds): the
   controller gets one leg at a time, and the blockage check and the detours stay inside it, so the waypoint is never
@@ -41,31 +42,47 @@ Policies (parameters in MISSION_DEFAULTS):
 - route shaping (path_shape): every route (start, re-route, rejoin) is shaped inside the static configuration space
   (shorter, smoother, away from the edges of the walkable ground) before it is followed; the corridor and the detours
   use the same static c-space;
-- narrow-passage mode (route poses flagged narrow by path_shape: free width < 1.3 m, narrow edges, marked zones, doors;
-  padded): the path is the free-space centreline, the speed scales with the side gap (`narrow_speed_min` ..
-  `narrow_speed_max`), the controller switches to `narrow` (TebNarrow: footprint + 12 cm), live obstacles within the
-  footprint + `narrow_margin_m` that protrude into the static free space beside the path block the passage, detours stay inside the passage (`narrow_detour_half_m`),
-  else stop and wait (BLOCKED, `block_narrow`) and then the usual re-route;
-- doors (map annotations, kind puerta, on the route; every pass through a door on its own, path_shape.door_passes): approach slowly (`door_approach_speed`), stop with the front
-  `door_stop_m` before the door line (DOOR_WAIT), cross (DOOR_CROSSING, `door_cross_speed`, narrow controller) once the
-  doorway is seen free for `door_open_confirm_s` (glass «acristalada»: also at least `door_glass_wait_s` waited, and a
-  glass door that is not automatic needs the operator: ~door_confirm / a fresh dead-man press); after
-  `door_wait_timeout_s` the GUI asks the operator (the robot keeps waiting)."""
+- narrow-passage mode (route poses flagged narrow by path_shape: free width < 1.3 m, narrow edges, doors; padded): the
+  path is the free-space centreline, the speed scales with the side gap (`narrow_speed_min` .. `narrow_speed_max`),
+  the controller switches to `narrow` (TebNarrow: footprint + 12 cm), live obstacles within the footprint +
+  `narrow_margin_m` that protrude into the static free space beside the path block the passage, detours stay inside
+  the passage (`narrow_detour_half_m`), else stop and wait (BLOCKED, `block_narrow`) and then the usual re-route;
+- narrow places (free width between the obstacles of the static map < `min_free_width_m` on the shaped route,
+  path_shape.narrow_places; marked doors excepted): not for the autonomy. Every plan and re-route closes them too
+  (router.narrow: the cut across them) and goes round when the way round is within the limit of a re-route
+  (reroute_cap); the others stay on the route, and the robot stops `door_stop_m` before them: BLOCKED (no_alternative
+  `narrow_place`) until the joystick has taken it past. A route that starts inside one drives out of it. Both are told
+  when the route is planned (Route.warnings). Measured places (`fine_min_width_m` > 0, indoors: the static map's
+  cover layer >= `fine_cover` under the whole place): from `fine_measure_m` before one, the live layer's fine near zone
+  (live "near", nav_bringup.near_cloud) measures it with the robot's outline by height; at least `fine_min_width_m`
+  wide, bounded by obstacles on both sides and with its floor seen, it is crossed (at `fine_speed`, controller `tight`,
+  the 0.2 m cells there replaced by that measurement, repeated every tick: narrower again = stop before it or where
+  the robot is). The version's fine map (set_fine_map) measures them at plan time: one it finds wide enough is not
+  gone round;
+- doors (map annotations, kind puerta, on the route; every pass through a door on its own, path_shape.door_passes):
+  approach slowly (`door_approach_speed`), stop with the front `door_stop_m` before the door line (DOOR_WAIT), cross
+  (DOOR_CROSSING, `door_cross_speed`, narrow controller) once the doorway is seen free for `door_open_confirm_s`
+  (glass «acristalada»: also at least `door_glass_wait_s` waited, and a glass door that is not automatic needs the
+  operator: ~door_confirm / a fresh dead-man press); after `door_wait_timeout_s` the GUI asks the operator (the robot
+  keeps waiting)."""
 import math
 
 import numpy as np
 
+from nav_bringup import parking as PK
 from nav_bringup import path_shape as PS
 from nav_bringup import route_core as RC
 
 IDLE, WAIT_LOC, FOLLOWING, DETOUR, BLOCKED, PAUSED, OVERRIDE, STOPPED_LOC, HELD = (
     "IDLE", "WAIT_LOCALIZATION", "FOLLOWING", "DETOUR", "BLOCKED", "PAUSED", "OVERRIDE", "STOPPED_LOCALIZATION", "HELD")
 ALIGNING = "ALIGNING"               # at the goal: turning in place to the requested final heading
+PARKING, LEAVING = "PARKING", "LEAVING"    # into a parking spot at the end / out of it before the route (parking.py)
 DOOR_WAIT, DOOR_CROSS = "DOOR_WAIT", "DOOR_CROSSING"     # stopped before a door / crossing it
 SUCCEEDED, FAILED, CANCELED, REFUSED = "SUCCEEDED", "FAILED", "CANCELED", "REFUSED"
 ACTIVE = (FOLLOWING, DETOUR, ALIGNING, DOOR_CROSS)
 WAITS = (WAIT_LOC, STOPPED_LOC, PAUSED, OVERRIDE, HELD, DOOR_WAIT)
 TERMINAL = (SUCCEEDED, FAILED, CANCELED, REFUSED)
+DRIVING = ACTIVE + (PARKING, LEAVING)                  # the gate lets commands through (heartbeat active)
 
 MISSION_DEFAULTS = {
     "max_speed": 0.5,
@@ -108,15 +125,28 @@ MISSION_DEFAULTS = {
     "prox_slow_m": 2.0,               # live obstacle ahead closer than this to the footprint: speed scales down ...
     "prox_stop_m": 0.4,               # ... to prox_min_speed at this distance
     "prox_min_speed": 0.15,
-    "prox_lateral_m": 0.6,            # obstacles counted within this of the footprint's sides
+    "prox_lateral_m": 0.6,            # obstacles counted within this of the footprint's sides (those the static map
+                                      # explains: only where the robot would run into them; before 2026-12-17 a wall
+                                      # 0.4 m BESIDE the path meant prox_min_speed: 17 % of 11.7 km driven by hand)
+    "side_gap_lo_m": 0.10,            # passing close to anything: speed at a gap <= this beside the robot ...
+    "side_gap_hi_m": 0.35,            # ... to no limit from this on (linear between)
+    "side_speed": 0.25,
     "start_max_offset_m": 3.0,        # the robot must be this close to the route start (start_from_robot false)
     "rejoin_back_m": 1.0,             # resume: rejoin the route at most this far behind the progress ...
-    "rejoin_max_offset_m": 2.0,       # ... directly if the robot is this close to it, else through a graph connector
+    "rejoin_max_offset_m": 2.0,       # ... directly if the robot is this close to it, else through a planned connector
     "near_speed": 0.3,                # unexpected live obstacle (not in the static map: people ...) near the robot:
     "near_slow_m": 3.0,               # ... within this of the footprint caps the speed at near_speed (0 / <= 0: off)
     "near_behind_m": 0.5,             # ... ignored farther than this behind the rear bumper
     "near_min_cells": 3,              # ... at least this many unexpected lethal live cells (0.2 m)
     "near_hold_s": 2.0,               # ... cap held this long after the last sighting (layer at ~2 Hz, occlusions)
+    "park_snap_m": 0.6,               # a route goal this close to a parking spot parks there
+    "park_reach_m": 1.5,              # parking at the end: the route left the robot this close to the approach point
+    "park_speed": 0.15,
+    "park_turn_margin_m": 0.0,        # the turn at the approach point needs this room in the live layer (its 0.2 m cells
+                                      # already place an obstacle up to 0.14 m nearer; in the lab the room is ~0.16 m)               # the velocity gate's cap during a parking maneuver (parking.py drives at 0.1)
+    "parking": {},                    # parking.PARK_DEFAULTS overrides
+    "seen_speed": 0.3,                # on ground seen but never driven (navigation grid: seen, doubtful): the live layer does
+                                      # not tell grass from paving there (<= 0: off)
     "near_static_tol_m": 0.5,         # live cells within this of a static obstacle are explained by the map
     "final_turn": True,               # turn in place to the requested final heading at the goal (when there is room)
     "final_turn_tol_deg": 10.0,       # heading reached within this
@@ -136,6 +166,24 @@ MISSION_DEFAULTS = {
     "narrow_detour_half_m": 0.8,      # a detour in a narrow passage stays within this of the path, obstacles inflated
     "narrow_teb_clear_m": 0.12,       # by half the robot width + this (teb.yaml TebNarrow min_obstacle_dist)
     "narrow_detour_max_extra_m": 4.0,
+    "min_free_width_m": 0.95,         # narrow places: less free width than this between the static map's obstacles is
+                                      # not for the autonomy (0: off): routes go round them, or stop before them and
+                                      # wait for the joystick (55 sims on v0007: none of the 7 routes under it arrived,
+                                      # 2026-12-16)
+    "narrow_round_max": 6,            # ways round them planned for one route, at most (each takes as long as the route)
+    "fine_min_width_m": 0.0,          # a narrow place that the fine near zone measures at least this wide (the robot's
+                                      # width + the room on both sides, by its outline by height: near_cloud.PROFILE)
+                                      # is crossed; 0: never, all wait for the joystick (route_manager.yaml: 0.80)
+    "fine_speed": 0.15,               # ... at this speed, with the tight controller
+    "fine_measure_m": 3.0,            # ... measured from this far before it (front bumper); the whole place must lie
+    "fine_reach_m": 4.5,              # within this of the robot (near_radius_m 5 m - 0.5)
+    "fine_seen_frac": 0.7,            # ... with at least this much of its floor seen (0.2 m live grid under the sweep)
+    "fine_side_m": 1.0,               # ... each side's free space measured up to this
+    "fine_hyst_m": 0.03,              # crossing: narrower than fine_min_width_m - this = stop
+    "fine_cover": 2,                  # only places whose route lies all on the static map's `cover` class >= this (2
+                                      # interior, 1 roofed too; 0 anywhere): outdoors a narrow place is mostly kerbs,
+                                      # grass or drops, which the near zone (body band) does not see. No cover layer:
+                                      # none
     # doors (map annotations kind puerta on the route)
     "doors": True,
     "door_approach_m": 4.0,           # slow down within this of the door line (front bumper)
@@ -159,6 +207,18 @@ MBF_RETRYABLE = {102, 103, 104, 105, 106, 108, 109}     # no valid cmd, patience
                                                          # missed path, blocked path
 
 
+def _same_place(a, b):
+    """Two narrow places (path_shape.narrow_places) of different routes are the same one: on the same edge of the graph, or,
+    without edges, their narrowest points as close as the places are long (+ 3 m)."""
+    if a["edge"] is not None or b["edge"] is not None:
+        return a["edge"] == b["edge"]
+    return math.hypot(a["x"] - b["x"], a["y"] - b["y"]) <= 3.0 + max(a["s1"] - a["s"], b["s1"] - b["s"])
+
+
+def _in(q, places):
+    return any(_same_place(q, k) for k in places)
+
+
 class Mission(object):
     def __init__(self, router, params=None, route_params=None, log=print, shape_params=None):
         self.router = router
@@ -171,8 +231,44 @@ class Mission(object):
         self.static_raw = None            # (GridSpec, undilated mask): room check of the final turn
         self.static_tight = None          # (GridSpec, mask dilated by narrow_static_tol_m): walls of narrow passages
         self.cs = None                    # path_shape.CSpace: route shaping, corridor, narrow passages (set_cspace)
-        self.doors, self.zones = [], []   # map annotations (path_shape.load_features)
+        self.fine_map = None              # (N, 3) map xy + height of the version's fine map (set_fine_map)
+        self.cover = None                 # (GridSpec, uint8) the static map's cover layer (set_cover)
+        self.doors = []                   # map annotations (path_shape.load_features)
+        self.spots = []                   # parking spots of the map annotations (parking.spot dicts; set_spots)
         self.reset()
+
+    def set_spots(self, spots):
+        """Parking spots (parking.spot dicts, map frame): a route whose goal is one of them ends parked in it; a route
+        started with the robot parked in one leaves it first."""
+        self.spots = list(spots or [])
+
+    def _parking(self, robot_pose):
+        """spec park / leave: a 'via' goal within park_snap_m of a parking spot (or spec park given) -> the route ends at
+        its approach point and parks; a robot parked in a spot (pose with heading) leaves it first."""
+        sp, p = self.spec, self.p
+        pk = sp.get("park")
+        if isinstance(pk, str):
+            pk = next((q for q in self.spots if pk in (q.get("id"), q.get("name"))), None)
+            if pk is None:
+                raise ValueError("unknown parking spot %r" % sp.get("park"))
+        if pk is None and sp.get("mode") == "via" and sp.get("points") is not None and len(sp["points"]) and \
+                sp.get("park", True) is not False:
+            g = np.asarray(sp["points"], float)[-1]
+            near = [(math.hypot(g[0] - q["x"], g[1] - q["y"]), i) for i, q in enumerate(self.spots)]
+            near = [d for d in near if d[0] <= p["park_snap_m"]]
+            if near:
+                pk = self.spots[min(near)[1]]
+        sp["park"] = pk or None
+        if pk and sp.get("mode") == "via":
+            pts = np.array(sp["points"], float)
+            if math.hypot(pts[-1, 0] - pk["x"], pts[-1, 1] - pk["y"]) <= p["park_snap_m"]:
+                pts[-1] = (pk["ax"], pk["ay"])
+            else:
+                pts = np.vstack([pts, [(pk["ax"], pk["ay"])]])
+            sp["points"] = pts
+            sp.pop("final_yaw_deg", None)
+        if sp.get("leave") is None and robot_pose is not None and len(robot_pose) >= 3 and sp["start_from_robot"]:
+            sp["leave"] = PK.parked_at(robot_pose, self.spots, p.get("parking"))
 
     def set_static_obstacles(self, grid, mask, raw=None):
         """Map-frame mask of what the static map explains (route_core.static_obstacle_mask), for the near cap; raw:
@@ -185,23 +281,45 @@ class Mission(object):
             it = int(round(self.p["narrow_static_tol_m"] / grid.res))
             self.static_tight = (grid, ndimage.binary_dilation(raw, iterations=it) if it > 0 else raw)
 
-    def set_cspace(self, cs, doors=None, zones=None):
-        """Static configuration space (path_shape.CSpace) and the doors / narrow zones of the map annotations."""
+    def set_cover(self, grid, cover):
+        """The static map's cover layer (products traversability `cover`: 0 exterior, 1 roofed, 2 interior; None: the
+        version has none): where narrow places may be measured (fine_cover)."""
+        self.cover = None if cover is None else (grid, np.asarray(cover))
+
+    def set_fine_map(self, points):
+        """The version's fine map (near_cloud.load_fine_map: (N, 3) map x y + height over the floor): narrow places
+        measured at plan time."""
+        self.fine_map = None if points is None or not len(points) else np.asarray(points, float)
+
+    def set_cspace(self, cs, doors=None):
+        """Static configuration space (path_shape.CSpace) and the doors of the map annotations."""
         self.cs = cs
         if doors is not None:
             self.doors = list(doors)
-        if zones is not None:
-            self.zones = list(zones)
 
-    def _shape(self, route):
+    def _ground(self, zones=()):
+        """The router with the mission's closed zones, and these, closed."""
+        return self.router.close(self.closed + list(zones))
+
+    def _shape(self, route, router=None, shape=True):
+        """The shaped route with its annotations; router: the one that planned it (its closed zones stay closed). shape
+        False: the route as planned, with the annotations."""
         for sg in route.segments:                 # edge attributes path_shape may use (cover class, when present)
             if sg.get("kind") == "edge" and "cover_class" not in sg:
                 e = getattr(self.router, "edges", {}).get(sg.get("edge"))
                 if e is not None and e.get("cover_class") is not None:
                     sg["cover_class"] = e["cover_class"]
-        r = PS.shape_route(route, self.cs, self.shp, self.doors if self.p["doors"] else (), self.zones, log=self.log)
+        r = PS.shape_route(route, self.cs, self.shp if shape else dict(self.shp, enable=False),
+                           self.doors if self.p["doors"] else (), log=self.log,
+                           ground=(router or self._ground()).ground())
         # doors narrower than the robot + 2 x door_width_margin_m: too_narrow / need_m on route.doors, route.warnings()
         r.mark_doors(self.rp["robot_width_m"] + 2.0 * self.p["door_width_margin_m"])
+        r.narrow_runs = PS.narrow_places(r, self.p["min_free_width_m"], self.doors, self.shp)
+        for q in r.narrow_runs:
+            self._fine_mark(r, q)
+        r.narrow_places = PS.join_places(r.narrow_runs, self.shp["narrow_join_m"])
+        for q in r.narrow_places:
+            self._fine_mark(r, q)                 # a joined place spans its runs
         return r
 
     def reset(self):
@@ -209,18 +327,20 @@ class Mission(object):
         self.spec = None
         self.route = None
         self.tracker = None
-        self.excluded = set()
+        self.closed = []                  # closed zones: the blockages the route goes round (route_core, "Closed zones")
         self.reroutes = 0
         self.ctrl_fail = 0
         self.t_state = 0.0
         self.t_start = None
         self.s_rejoin = None
         self.detour_rt = None             # DETOUR: the detour as a Route, to check that it stays free (None: not checked)
+        self.detour_path = None           # the last detour taken, (K, 2) up to the rejoin point
         self.detour_ll = None             # DETOUR: the detour being driven, [[lat, lon], ...] up to the rejoin point
         self.t_blocked = None
         self.block_ep = None              # blockage episode {"t0", "s0", "t_last"} (same blockage across re-entries)
         self.no_alt = None                # BLOCKED with no re-route left (blocked_no_alternative "wait"): the reason code
-        self.long_reroute = None          # BLOCKED, the re-route found is too long: {length_m, remaining_m, cap_m, edge}
+        self.narrow_wait = None           # BLOCKED before a narrow place (no_alt "narrow_place"): the place
+        self.long_reroute = None          # BLOCKED, the re-route found is too long: {length_m, remaining_m, cap_m, zone}
         self.reroute_ok = False           # ... and the operator accepted it (taken at the next tick)
         self.t_now = 0.0
         self.t_detour_try = -1e9
@@ -249,12 +369,19 @@ class Mission(object):
         self.turn_note = None              # why the final turn was skipped / not completed
         self.warnings = []                 # plan-time warnings: [{"kind": "door_narrow", "name", "width_m", "need_m", "s_m"}]
         self.narrow_on = False             # the controller was last sent in narrow-passage mode
+        self.tight_on = False              # ... in a measured narrow place (controller "tight")
+        self.fine_last = None              # the last measurement: {"s_m", "width_m", "why"}
         self.narrow_gap = None             # side gap used for the narrow speed (m)
         self.block_narrow = False          # BLOCKED inside a narrow passage
         self.ctrl_block = False            # the current blockage comes from controller failures only
         self.ctrl_fail_s = 0.0             # progress at the last controller failure
         self.door_st = {}                  # door id -> {"state": pending | cleared | passed, "t0", "t_free", ...}
         self.door_fb = None                # the door being approached / waited for / crossed (feedback)
+        self.man = None                    # PARKING / LEAVING: the maneuver (parking.Maneuver)
+        self.man_note = None               # how the last one ended
+        self.man_t = None                  # last tick of the maneuver (its clock stops while held)
+        self.last_pose = None
+        self.man_hold = None               # a pause request during a maneuver: it waits (resume goes on)
 
     # ------------------------------------------------------------------ helpers
     def _set(self, t, state, msg=""):
@@ -303,24 +430,109 @@ class Mission(object):
             return cmds
         return self._finish(t, FAILED, msg, cmds, code)
 
-    def _plan(self, start_xy):
-        """Plan (or re-plan from start_xy) according to the spec. Raises ValueError."""
-        sp = self.spec
+    def _pass(self, s):
+        """Drops from the request the waypoints behind route progress s; returns what it held before."""
+        before = self.spec.get("passed")
+        if self.spec["mode"] == "via":
+            passed = 0
+            for k, q in enumerate(self.spec["points"]):
+                d = (self.route.x - q[0]) ** 2 + (self.route.y - q[1]) ** 2
+                if self.route.s[int(d.argmin())] <= s:
+                    passed = k + 1
+            self.spec["passed"] = passed
+        return before
+
+    def _unpass(self, before):
+        if before is None:
+            self.spec.pop("passed", None)
+        else:
+            self.spec["passed"] = before
+
+    def _plan(self, start_xy, router=None, join=False):
+        """Plan (or re-plan from start_xy) according to the spec, on router (default: with the mission's closed zones).
+        join: a drawn line is joined where it is near, not at its beginning. Raises ValueError."""
+        sp, router = self.spec, router or self._ground()
         ai = sp.get("allow_inferred")
         if sp["mode"] == "via":
             pts = list(sp["points"])
             names = ["waypoint %d" % (k + 1) for k in range(len(pts))]
+            if sp.get("guides") is not None and hasattr(router, "plan_line"):          # a line the operator drew
+                k0 = min(sp.get("passed", 0), len(pts) - 1)
+                return router.plan_line(start_xy, pts[k0:], sp["guides"][k0:], ai, names[k0:], join)
             if start_xy is not None:
                 k0 = sp.get("passed", 0)
                 pts = [start_xy] + [q for q in pts[k0:]]
                 names = ["the robot"] + names[k0:]
-            return self.router.plan_via(pts, self.excluded, ai, names=names)
+            return router.plan_via(pts, allow_inferred=ai, names=names, robot=start_xy is not None)
         if sp["mode"] == "follow":
-            return self.router.plan_follow(sp["points"], self.excluded, ai, start=start_xy, start_name="the robot")
+            return router.plan_follow(sp["points"], allow_inferred=ai, start=start_xy, start_name="the robot")
         if sp["mode"] == "edges":
-            return self.router.plan_edges(sp["edges"], start=start_xy, excluded=self.excluded, allow_inferred=ai,
-                                          start_name="the robot")
+            return router.plan_edges(sp["edges"], start=start_xy, allow_inferred=ai, start_name="the robot")
         raise ValueError("unknown route mode %r" % sp["mode"])
+
+    def _plan_shaped(self, plan, remaining=None):
+        """The shaped route of plan(router) (a route on that router; its errors are raised), round its narrow places: each
+        one that has a way round without another narrow place, all of them together no longer than a re-route taken without
+        the operator (reroute_cap of the remaining length; default and at least: of the direct route). The others stay on
+        it (Route.narrow_places)."""
+        ground = self._ground()
+        direct = best = self._shape(plan(ground), ground)
+        cap = self.reroute_cap(direct.length if remaining is None else remaining)
+        if cap is not None and direct.length > cap:          # it waits for the operator (long_reroute) in any case
+            cap = self.reroute_cap(direct.length)
+        cuts, round_, kept = [], [], []
+        left = int(self.p["narrow_round_max"])
+        while left > 0:
+            q = next((q for q in best.narrow_runs if q["at"] is None and not _in(q, kept) and not self._fine_map_ok(q)),
+                     None)
+            if q is None:
+                break
+            new, n = self._way_round(plan, best, cuts, q, cap, left)
+            left -= n
+            if new is None:
+                kept.append(q)
+            else:
+                best, cuts = new
+                round_.append(q)
+        if round_:
+            best.goes_round = {"kind": "narrow_round", "width_m": min(q["width_m"] for q in round_),
+                               "need_m": round_[0]["need_m"], "length_m": round(best.length, 1),
+                               "direct_m": round(direct.length, 1)}
+        return best
+
+    def _way_round(self, plan, route, cuts, q, cap, left):
+        """plan() without the narrow place q of route, and without any other that route does not have, in at most `left`
+        plans: ((route, zones closed for it) or None (no way, longer than cap, or a point of the request would be left on
+        another path), plans made)."""
+        cuts, n = list(cuts), 0
+        known = [k for k in route.narrow_runs if k["at"] is None and not _same_place(k, q)]
+        ends = {k["at"] for k in route.narrow_runs} | {"start"}
+        off = RC.approach_length(route)
+        r = route
+        while q is not None:
+            zone = self.router.narrow(r, q)
+            if n >= left or any(z.get("edge") == zone.get("edge") and math.hypot(z["x"] - zone["x"], z["y"] - zone["y"])
+                                < 1.0 for z in cuts):
+                return None, n                               # closed there already
+            cuts.append(zone)
+            n += 1
+            try:
+                ground = self._ground(cuts)
+                g = plan(ground)
+            except (ValueError, KeyError):
+                return None, n
+            if RC.approach_length(g) > off + 0.1:
+                return None, n
+            # a route of the grid is as narrow as planned: it is shaped only when that shows no other narrow place
+            for shape in (True,) if ground.ground() is None else (False, True):
+                r = self._shape(g, ground, shape)
+                if (cap is not None and r.length > cap * (1.0 if shape else 1.02)) or \
+                        any(k["at"] not in ends for k in r.narrow_runs if k["at"]):
+                    return None, n
+                q = next((k for k in r.narrow_runs if k["at"] is None and not _in(k, known)), None)
+                if q is not None:
+                    break
+        return (r, cuts), n
 
     def _narrow_now(self, s):
         """Narrow-passage mode at progress s (or within narrow_lookahead_m ahead)."""
@@ -335,7 +547,8 @@ class Mission(object):
             P = self.route.poses(max(tr.leg_end - 1.0, tr.leg_start), tr.leg_end)
         self.leg_sent = tr.leg
         self.narrow_on = self._narrow_now(s) or self.state == DOOR_CROSS
-        cmds.append(("send_path", P, "narrow" if self.narrow_on else "route"))
+        self.tight_on = self._fine_place(s, s + self.p["narrow_lookahead_m"]) is not None
+        cmds.append(("send_path", P, "tight" if self.tight_on else "narrow" if self.narrow_on else "route"))
         self.last_sent = "route"
         self.sent_once = True
 
@@ -367,11 +580,18 @@ class Mission(object):
             v = min(v, self.p["degraded_speed"])
         return v
 
+    def _on_seen(self, s):
+        """The robot is, or is about to be (its length ahead), on ground seen but not driven."""
+        return any((self.route.segment_at(q) or {}).get("ground") in ("seen", "doubtful", "air")
+                   for q in (s, s + self.rp["robot_length_m"]))
+
     # ------------------------------------------------------------------ API
     def start(self, t, spec, robot_xy=None):
         """spec: dict(mode 'via' | 'follow' | 'edges', points (N, 2) map xy or edges [ids], allow_inferred,
-        max_speed, start_from_robot). Plans immediately (robot_xy needed when start_from_robot). Returns
-        (ok, message, route or None)."""
+        max_speed, start_from_robot; guides (via): pieces of a drawn line, grid_router.line_points; park: a parking
+        spot (dict, or its id / name among set_spots; False: never park), else a via goal on a spot parks there).
+        Plans immediately (robot_xy needed when start_from_robot; (x, y, yaw): a robot parked in a spot leaves it
+        first). Returns (ok, message, route or None)."""
         self.reset()
         self.spec = dict(spec)
         self.spec.setdefault("start_from_robot", True)
@@ -379,7 +599,15 @@ class Mission(object):
         if self.spec["start_from_robot"] and robot_xy is None:
             return self._refuse(t, "robot pose unknown (no map -> base_link)", "no_pose")
         try:
-            self.route = self._shape(self._plan(robot_xy if self.spec["start_from_robot"] else None))
+            self._parking(robot_xy)
+        except ValueError as e:
+            return self._refuse(t, "no route: %s" % e, "no_route")
+        leave = self.spec.get("leave")
+        robot_xy = None if robot_xy is None else tuple(robot_xy[:2])
+        try:
+            xy0 = (leave["ax"], leave["ay"]) if leave and self.spec["start_from_robot"] else \
+                robot_xy if self.spec["start_from_robot"] else None
+            self.route = self._plan_shaped(lambda router: self._plan(xy0, router))
         except (ValueError, KeyError) as e:
             if getattr(e, "code", None):
                 self.error = {"kind": e.code, "point": e.point, "name": e.name, "dist_m": e.dist_m,
@@ -391,16 +619,22 @@ class Mission(object):
         self.tracker = RC.RouteTracker(self.route, self.rp)
         if robot_xy is not None:
             s, d = self.tracker.update(robot_xy)
-            if not self.spec["start_from_robot"] and d > self.p["start_max_offset_m"]:
+            if not self.spec["start_from_robot"] and (d > self.p["start_max_offset_m"] or not self.router.direct(
+                    robot_xy, (self.route.x[0], self.route.y[0]))):
                 return self._refuse(t, "robot %.1f m from the route start" % d, "far_from_start")
         msg = "route %.0f m (driven %.0f, inferred %.0f)" % (
             self.route.length, self.route.driven_length(), self.route.inferred_length())
-        self.warnings = self.route.warnings()
-        for w in self.warnings:
-            msg += "; warning: door «%s» is %.2f m wide (the robot needs %.2f m)" % (w["name"], w["width_m"],
-                                                                                    w["need_m"])
-        self._set(t, WAIT_LOC, msg)
+        if leave and self.spec["start_from_robot"]:
+            self.man = PK.Maneuver("leave", leave, self.p.get("parking"), self.rp["robot_length_m"], self.rp["robot_width_m"])
+            self._set(t, LEAVING, self._warn(msg + "; leaving the parking spot %s first" % (leave.get("name") or "")))
+            return True, self.message, self.route
+        self._set(t, WAIT_LOC, self._warn(msg))
         return True, self.message, self.route
+
+    def _warn(self, msg):
+        """Takes the warnings of the new route; returns msg with them in words."""
+        self.warnings = self.route.warnings()
+        return "; warning: ".join([msg] + [RC.warning_text(w) for w in self.warnings])
 
     def _refuse(self, t, msg, code="refused"):
         self.code = code
@@ -424,11 +658,18 @@ class Mission(object):
         """by: 'request' (~pause) or 'stop' (the gate's autonomy STOP, resumed when it is released)."""
         if self.state in TERMINAL or self.state == IDLE:
             return False
+        if self.state in (PARKING, LEAVING):
+            self.man_hold = by
+            self.message = "%s: the maneuver waits" % ("STOP latched" if by == "stop" else "paused by request")
+            return True
         self.paused_by = by
         self._set(t, PAUSED, "STOP latched: paused" if by == "stop" else "paused by request")
         return True
 
     def resume(self, t, why="resume requested"):
+        if self.state in (PARKING, LEAVING) and self.man_hold:
+            self.man_hold = None
+            return True
         if self.state in (PAUSED, OVERRIDE):
             self.paused_by = None
             self.need_rejoin = self.sent_once
@@ -437,8 +678,9 @@ class Mission(object):
         return False
 
     def _rejoin(self, t, pose, cmds):
-        """Continue from the nearest route point ahead of the progress; off the route, plan a connector on the graph
-        to it and splice it in. Returns False (and pauses) when there is no way back to the route."""
+        """Continue the route from where the robot is now: near it, from the nearest point ahead of the progress; off it (the
+        operator drove it somewhere else), a new plan from there through the waypoints left, or when there is none, a
+        connector to that point spliced in. Returns False (and pauses) when there is no way."""
         r, xy = self.route, np.asarray(pose[:2], float)
         # only inside the current leg: the way back past a fold can lie closer than the way out (fuzz v3 seed 3410441:
         # 0.75 m from the way out, 0 m from the way back after a detour; the waypoint was skipped)
@@ -452,27 +694,57 @@ class Mission(object):
         s_join = float(r.s[k])
         # (also near the end of the route: before 2026-12-03 a robot driven > 2 m off the route next to its end was
         # "at the goal" without going there: fuzz v3 seeds 144 / 206 / 558)
-        if d.min() > self.p["rejoin_max_offset_m"]:
+        if d.min() > self.p["rejoin_max_offset_m"] or not self.router.direct(xy, (r.x[k], r.y[k])):
+            new = self._replan_here(xy, s_join)
+            if new is not None:
+                return self._take_route(new, xy, cmds, "mission: new route of %.0f m from here (robot %.1f m off the old one)"
+                                        % (new.length, d.min()))
             try:
-                con = self.router.plan_via([xy, (r.x[k], r.y[k])], self.excluded, self.spec.get("allow_inferred"),
-                                           names=["the robot", "the route ahead"])
+                con = self._ground().plan_via([xy, (r.x[k], r.y[k])], allow_inferred=self.spec.get("allow_inferred"),
+                                              names=["the robot", "the route ahead"])
             except (ValueError, KeyError) as e:
                 self.paused_by = "offroute"
-                self._set(t, PAUSED, "robot %.1f m off the route and no way back on the graph (%s): drive it closer "
+                self._set(t, PAUSED, "robot %.1f m off the route and no way back to it (%s): drive it closer "
                                      "and resume" % (d.min(), e))
                 return False
             new = self._shape(RC.Route.from_legs([{"x": con.x, "y": con.y, "z": con.z, "yaw": con.yaw,
                                                    "corridor_width_m": con.width, "segments": con.segments},
                                                   r.cut(s_join)], r.map_version, r.mode))
-            self.route = new
-            self.door_st = {}                     # a new route: its doors are waited for again (in a doorway: crossed)
-            self.tracker = RC.RouteTracker(new, self.rp)
-            self.tracker.update(xy)
-            cmds.append(("route", new))
-            self.log("mission: rejoin through a %.0f m connector (robot %.1f m off the route)" % (con.length, d.min()))
-        else:
-            self.tracker.seek(s_join)             # >= the progress - rejoin_back_m by construction
+            new.goes_round = r.goes_round
+            return self._take_route(new, xy, cmds, "mission: rejoin through a %.0f m connector (robot %.1f m off the route)"
+                                    % (con.length, d.min()))
+        self.tracker.seek(s_join)                 # >= the progress - rejoin_back_m by construction
         return True
+
+    def _take_route(self, new, xy, cmds, why):
+        self.route = new
+        self.door_st = {}                         # a new route: its doors are waited for again (in a doorway: crossed)
+        self.tracker = RC.RouteTracker(new, self.rp)
+        self.tracker.update(xy)
+        cmds.append(("route", new))
+        self.log(self._warn(why))
+        return True
+
+    def _replan_here(self, xy, s):
+        """The route from xy through the waypoints ahead of progress s, or None: no way, a request by edges or a line to
+        follow to the letter, ground that needs a permission it does not have, or much longer than what was left (a
+        connector back to the old route is better then)."""
+        if self.spec["mode"] != "via":
+            return None
+        rem, before = max(self.route.length - s, 0.0), self._pass(s)
+        if before is not None:                    # (counted on the last route: the waypoints before it stay dropped)
+            self.spec["passed"] = max(self.spec["passed"], before)
+        self.spec["passed"] = min(self.spec["passed"], len(self.spec["points"]) - 1)
+        try:
+            new = self._plan_shaped(lambda router: self._plan(xy, router, True), rem)
+        except (ValueError, KeyError):
+            new = None
+        cap = self.reroute_cap(rem)
+        if new is None or (new.inferred_length() > 0 and not self.spec.get("allow_inferred")) or \
+                (cap is not None and new.length > cap):
+            self._unpass(before)
+            return None
+        return new
 
     # ------------------------------------------------------------------ tick
     def tick(self, t, obs):
@@ -500,16 +772,19 @@ class Mission(object):
                 # 3410135: back from 12.9 to 5.6 m, the route resent from there, the loop driven again)
                 k = self.route.index_at(self.s_rejoin)
                 if math.hypot(pose[0] - self.route.x[k], pose[1] - self.route.y[k]) <= p["detour_rejoin_reach_m"]:
-                    self.tracker.seek(self.s_rejoin)
+                    self.tracker.seek(self.s_rejoin, keep=True)
                     s, xt = self.tracker.s, float(math.hypot(pose[0] - self.route.x[k], pose[1] - self.route.y[k]))
             if self.last_xy is not None:
                 self.travelled += math.hypot(pose[0] - self.last_xy[0], pose[1] - self.last_xy[1])
             self.last_xy = (pose[0], pose[1])
+            self.last_pose = tuple(pose)
         else:
             s, xt = self.tracker.s, None
         self.cross_track = xt
         ctrl = obs.get("ctrl") or {}
         ctrl_new = obs.get("ctrl_new", False)
+        if self.state in (PARKING, LEAVING):
+            return self._maneuver_tick(t, pose if pose_ok else None, loc_go, st, obs, cmds)
         # ---- joystick override
         if obs.get("joy"):
             if self.state != OVERRIDE:
@@ -606,6 +881,8 @@ class Mission(object):
             return cmds
         # ---- active states (and DOOR_WAIT)
         v = self._speed(st)
+        if p["seen_speed"] > 0 and self._on_seen(s):
+            v = min(v, p["seen_speed"])
         live = obs.get("live")
         live_ok = live is not None and t - live.get("t", -1e9) <= p["live_timeout_s"]
         lv = live if live_ok else None
@@ -622,10 +899,15 @@ class Mission(object):
         # passage only what is in front of the footprint itself (+ narrow_margin_m) counts, not the passage's walls
         nar = self._narrow_now(s)
         lat = p["narrow_margin_m"] if nar else p["prox_lateral_m"]
-        self.prox_d = RC.front_clearance(pose, live, self.rp, lat) if (live_ok and pose_ok) else None
+        seen = live_ok and pose_ok
+        self.prox_d = RC.front_clearance(pose, live, self.rp, lat, static=self.static_tight,
+                                         margin_m=p["narrow_margin_m"]) if seen else None
         if self.prox_d is not None and self.prox_d < p["prox_slow_m"]:
             a = (self.prox_d - p["prox_stop_m"]) / max(p["prox_slow_m"] - p["prox_stop_m"], 1e-6)
             v = min(v, max(p["prox_min_speed"], p["prox_min_speed"] + a * (v - p["prox_min_speed"])))
+        if seen and not nar and v > p["side_speed"]:
+            a = (RC.side_clearance(pose, live, self.rp) - p["side_gap_lo_m"]) / max(p["side_gap_hi_m"] - p["side_gap_lo_m"], 1e-6)
+            v = min(v, p["side_speed"] + max(a, 0.0) * (v - p["side_speed"]))
         # narrow passage: speed from the side gap; doors: approach / crossing speed
         self.narrow_gap = None
         if nar:
@@ -633,6 +915,14 @@ class Mission(object):
         dr = self._door_next(s) if p["doors"] else None
         if dr is not None:
             v = min(v, self._door_speed(dr, s))
+        q = self._narrow_next(s)
+        if q is not None and q["s"] - s - self.rp["robot_length_m"] / 2.0 <= p["door_approach_m"]:
+            v = min(v, p["door_approach_speed"])
+        if q is not None and q.get("measure_m") and q["at"] != "start" and pose_ok and \
+                q["s"] - s - self.rp["robot_length_m"] / 2.0 <= p["fine_measure_m"]:
+            self._fine_update(t, q, lv, pose)
+        if self._fine_place(s, s + self.rp["robot_length_m"] / 2.0) is not None:
+            v = min(v, p["fine_speed"])
         v = round(v, 2)
         if v != self.speed and self.state in ACTIVE:
             self.speed = v
@@ -641,6 +931,8 @@ class Mission(object):
             return self._align_tick(t, pose if pose_ok else None, ctrl, ctrl_new, cmds)
         if self.state == DOOR_WAIT:
             return self._door_wait_tick(t, s, dr, lv, obs, cmds)
+        if self._narrow_hold(t, s, pose if pose_ok else None, cmds):
+            return cmds
         if self.state == DOOR_CROSS and (dr is None or self._door_state(dr)["state"] != "cleared"):
             self._set(t, FOLLOWING, "door passed")
             self._send_route(cmds)
@@ -658,6 +950,10 @@ class Mission(object):
         if self.state == FOLLOWING and nar != self.narrow_on and self.sent_once:
             self.log("mission: %s narrow-passage mode at %.1f m" % ("entering" if nar else "leaving", s))
             self._send_route(cmds)            # the controller of the new mode
+        elif self.state == FOLLOWING and self.sent_once and \
+                (self._fine_place(s, s + p["narrow_lookahead_m"]) is not None) != self.tight_on:
+            self.log("mission: %s a measured narrow place at %.1f m" % ("entering" if not self.tight_on else "leaving", s))
+            self._send_route(cmds)
         # stuck watchdog: no progress while active (e.g. the controller cannot pass a narrow spot)
         if self.state in ACTIVE:
             if self.prog[1] is None or s > self.prog[0] + p["stuck_min_progress_m"]:
@@ -688,6 +984,7 @@ class Mission(object):
             blk, ncell = RC.first_blocked(self.route, s, live["grid"], live["lethal"], live["T_grid_map"], self.rp,
                                           robot_pose=pose if pose_ok else None, s_max=self.tracker.leg_end)
             blk = self._narrow_blocked(s, live, blk, pose if pose_ok else None)
+            blk = self._fine_blocked(s, live, blk, pose if pose_ok else None)
             blk = self._not_the_door(blk)
             self.block_info = None if blk is None else {"s": blk, "cells": ncell, "dist_m": blk - s}
         elif live_ok and self.state == DETOUR and self.s_rejoin is not None:
@@ -808,6 +1105,173 @@ class Mission(object):
             return blk
         return bn if blk is None else min(blk, bn)
 
+    def _narrow_next(self, s):
+        """The first narrow place of the route (Route.narrow_places) that the robot is not past, or None. The one a route
+        starts in does not count: the robot drives out of it."""
+        for q in self.route.narrow_places if self.route is not None else ():
+            if q["at"] != "start" and s < q["s1"] - 0.15:
+                return q
+        return None
+
+    def _narrow_hold(self, t, s, pose, cmds):
+        """Before a narrow place (or inside, the joystick released there): stopped, BLOCKED (no_alternative
+        "narrow_place") until the joystick has taken the robot past it, or the place is measured wide enough
+        (fine_min_width_m). True when it acted (cmds)."""
+        q, p = self._narrow_next(s), self.p
+        waiting = self.state == BLOCKED and self.no_alt == "narrow_place"
+        if self._fine_ok(q):
+            if not waiting:
+                return False
+            self.prog = (s, None)
+            self._set(t, FOLLOWING, "narrow place measured %.2f m wide: crossing it" % q["fine_ok_m"])
+            self._send_route(cmds)
+            return True
+        if q is not None and (q is self.narrow_wait if waiting else
+                              q["s"] - s - self.rp["robot_length_m"] / 2.0 <= p["door_stop_m"] + 0.1):
+            if q["at"] == "goal" and self._goal_distance(pose) <= p["goal_stuck_tol_m"]:
+                self._at_goal(t, pose, None, cmds, near="the destination is in a narrow place")
+            elif not waiting:
+                self.code = "narrow_place"
+                self._set(t, BLOCKED, RC.warning_text(RC.narrow_warning(q)))
+                self.no_alt, self.narrow_wait = "narrow_place", q
+                cmds.append(("stop",))
+                self.last_sent = None
+            return True
+        if waiting:                                      # past it without a takeover (pushed, another input)
+            self.prog = (s, None)
+            self._set(t, FOLLOWING, "past the narrow place")
+            self._send_route(cmds)
+        return waiting
+
+    # ------------------------------------------------------------------ measured narrow places
+    def _fine_on(self):
+        return self.p["fine_min_width_m"] > 0
+
+    def _fine_ok(self, q):
+        """The narrow place q (a dict of the route's narrow_places) was measured wide enough and is being crossed."""
+        return q is not None and self._fine_on() and q.get("fine_ok_m") is not None
+
+    def _fine_place(self, s0, s1):
+        """The measured narrow place whose stretch (from the robot's length + 1 m before it to its length after it)
+        meets [s0, s1], or None."""
+        if self.route is None:
+            return None
+        hl = self.rp["robot_length_m"] / 2.0
+        for q in self.route.narrow_places:
+            if self._fine_ok(q) and s0 <= q["s1"] + hl and s1 >= q["s"] - hl - 1.0:
+                return q
+        return None
+
+    def _fine_mark(self, route, q):
+        """Plan time: measure_m (the width the robot must measure to cross the place; None: it never does, outdoors or
+        off) and fine_map_m (its width on the version's fine map) of the narrow place q."""
+        q["measure_m"] = self.p["fine_min_width_m"] if self._fine_on() and self._fine_cover_ok(route, q) else None
+        q["fine_map_m"] = self._fine_map_width(route, q) if q["measure_m"] else None
+
+    def _fine_cover_ok(self, route, q):
+        """The route through the narrow place q lies all on cover >= fine_cover (the static map's cover layer)."""
+        if self.p["fine_cover"] <= 0:
+            return True
+        if self.cover is None:
+            return False
+        g, C = self.cover
+        P = route.poses(q["s"] - 0.25, q["s1"] + 0.25)
+        if not len(P):
+            return False
+        i, j, ok = g.index(P[:, :2])
+        return bool(ok.all() and np.all(C[j, i] >= self.p["fine_cover"]))
+
+    def _fine_width(self, points, Q, max_side):
+        """The width the robot has along the poses Q (K, 3) (its width + the room left + right, by its outline by
+        height), the smallest of them, and whether obstacles bound it on both sides there (within max_side): (w,
+        bounded) or (None, False)."""
+        from nav_bringup import near_cloud as NC
+        w, _, _, both = NC.profile_widths_along(points, Q, max_side_m=max_side)
+        if not len(w):
+            return None, False
+        k = int(np.argmin(w))
+        return float(w[k]), bool(both[k])
+
+    def _fine_map_width(self, route, q):
+        """A narrow place measured on the version's fine map (None: no fine map there, or open on a side)."""
+        if self.fine_map is None or not self._fine_on():
+            return None
+        P = route.poses(q["s"] - 0.25, q["s1"] + 0.25)
+        lo, hi = P[:, :2].min(0) - 1.5, P[:, :2].max(0) + 1.5
+        F = self.fine_map[np.all((self.fine_map[:, :2] >= lo) & (self.fine_map[:, :2] <= hi), 1)]
+        if len(F) < 20:
+            return None
+        w, bounded = self._fine_width(F, P, self.p["fine_side_m"])
+        return round(w, 2) if bounded else None
+
+    def _fine_map_ok(self, q):
+        return bool(q.get("measure_m")) and q.get("fine_map_m") is not None and \
+            q["fine_map_m"] >= self.p["fine_min_width_m"]
+
+    def _fine_measure(self, t, q, live, pose, s0=None):
+        """The narrow place q (from s0 on) measured with the live layer's near zone: (width or None, why)."""
+        p = self.p
+        if live is None or live.get("near") is None or t - live.get("near_t", -1e9) > p["live_timeout_s"]:
+            return None, "no fine near zone"
+        a = q["s"] - 0.25 if s0 is None else max(s0, q["s"] - 0.25)
+        P = self.route.poses(a, q["s1"] + 0.25)
+        if len(P) == 0:
+            return None, "past it"
+        Tg = live["T_grid_map"]
+        Q = np.c_[RC.transform_xy(Tg, P[:, :2]), P[:, 2] + math.atan2(Tg[1, 0], Tg[0, 0])]
+        if pose is not None:
+            r = RC.transform_xy(Tg, np.asarray(pose[:2], float)[None])[0]
+            if float(np.max(np.hypot(Q[:, 0] - r[0], Q[:, 1] - r[1]))) > p["fine_reach_m"]:
+                return None, "not all of it within %.1f m" % p["fine_reach_m"]
+        w, bounded = self._fine_width(live["near"], Q, p["fine_side_m"])
+        if s0 is not None:
+            return w, ""                     # crossing: only the width (the floor under and beside it is not in view)
+        _, _, seen = RC.unexpected_in_sweep(self.route, a, q["s1"] + 0.25, live, None, self.rp, 0.0)
+        if seen < p["fine_seen_frac"]:
+            return None, "%.0f %% of its floor seen" % (100.0 * seen)
+        # the narrowest pose must be bounded on both sides: a side open within fine_side_m means that what narrows
+        # the place in the static map is not in the body band (a kerb, a drop, the ground)
+        if w is not None and not bounded:
+            return None, "open on a side: not an obstacle it measures"
+        return w, ""
+
+    def _fine_update(self, t, q, live, pose):
+        """Measures the narrow place ahead: wide enough -> crossed (fine_ok); a place being crossed that measures
+        narrower than fine_min_width_m - fine_hyst_m is not any more (the robot stops: _narrow_hold)."""
+        p = self.p
+        crossing = self._fine_ok(q)
+        w, why = self._fine_measure(t, q, live, pose, self.tracker.s if crossing else None)
+        self.fine_last = {"s_m": round(q["s"], 1), "width_m": None if w is None else round(w, 2), "why": why}
+        if crossing:
+            if w is None and why == "past it":
+                return
+            if w is None or w < p["fine_min_width_m"] - p["fine_hyst_m"]:
+                q.pop("fine_ok_m", None)
+                self.log("mission: measured narrow place at %.1f m now %s: stop" % (
+                    q["s"], "%.2f m wide" % w if w is not None else why))
+            return
+        if w is not None and w >= p["fine_min_width_m"]:
+            q["fine_ok_m"] = round(w, 2)
+            self.log("mission: narrow place at %.1f m measured %.2f m wide (needs %.2f): crossing it at %.2f m/s" % (
+                q["s"], w, p["fine_min_width_m"], p["fine_speed"]))
+
+    def _fine_blocked(self, s, live, blk, pose=None):
+        """In a measured narrow place the 0.2 m cells overlap its walls: their blockages there are left to the near
+        zone's measurement (_fine_update); a blockage beyond the place still counts."""
+        q = self._fine_place(s, s + self.rp["block_check_m"])
+        if q is None or blk is None:
+            return blk
+        hl = self.rp["robot_length_m"] / 2.0
+        b = q["s1"] + hl
+        if blk > b:
+            return blk
+        s1 = min(s + self.rp["block_check_m"], self.tracker.leg_end)
+        if b >= s1:
+            return None
+        nb, _ = RC.first_blocked(self.route, b, live["grid"], live["lethal"], live["T_grid_map"], self.rp,
+                                 robot_pose=pose, s_max=s1)
+        return nb
+
     # ------------------------------------------------------------------ doors
     def _door_key(self, d):
         """One state per pass through the door (the way back waits for it again)."""
@@ -844,9 +1308,12 @@ class Mission(object):
     def _not_the_door(self, blk):
         """A blockage at a door not passed yet is the door itself (closed): the door logic handles it, also when it is
         not the next one (the second door of a vestibule, seen closed while crossing the first)."""
+        hl = self.rp["robot_length_m"] / 2.0
+        q = self._narrow_next(self.tracker.s)
+        if blk is not None and q is not None and not self._fine_ok(q) and blk >= q["s"] - hl - self.p["door_own_m"]:
+            return None                       # at or past a narrow place ahead: the robot stops before it in any case
         if blk is None or not self.p["doors"]:
             return blk
-        hl = self.rp["robot_length_m"] / 2.0
         for d in self.route.doors:
             if self._door_state(d)["state"] != "passed" and d["s"] - hl - self.p["door_own_m"] <= blk <= d["s"] + 0.6:
                 return None
@@ -885,7 +1352,9 @@ class Mission(object):
 
     def _door_hold(self, t, s, obs, cmds):
         """Resuming (hold released, localization back) in front of a door still to be opened: back to DOOR_WAIT
-        instead of sending the route."""
+        instead of sending the route; the same before a narrow place (BLOCKED)."""
+        if self._narrow_hold(t, s, obs.get("pose"), cmds):
+            return True
         if not self.p["doors"] or self.route is None:
             return False
         d = self._door_next(s)
@@ -1004,6 +1473,24 @@ class Mission(object):
         (why it stopped short, within goal_stuck_tol_m): arrived there, code goal_reached_near."""
         fy = self._final_yaw()
         done = "goal reached (%.0f m travelled)" % self.travelled
+        park = (self.spec or {}).get("park")
+        if park is not None and pose is not None:
+            d = math.hypot(pose[0] - park["ax"], pose[1] - park["ay"])
+            if d > self.p["park_reach_m"]:
+                self.man_note = "%.1f m from the approach point" % d
+                return self._finish(t, SUCCEEDED, done + "; not parked: %s" % self.man_note, cmds, "goal_reached_no_park")
+            if live is not None:
+                ok, why = RC.turn_room((park["ax"], park["ay"], pose[2]), park["yaw"], self.rp, live, None,
+                                       self.p["park_turn_margin_m"])
+                if not ok:
+                    self.man_note = "no room to turn at the approach point: " + why
+                    return self._finish(t, SUCCEEDED, done + "; not parked: %s (park with the joystick)" % self.man_note,
+                                        cmds, "goal_reached_no_park")
+            self.man = PK.Maneuver("park", park, self.p.get("parking"), self.rp["robot_length_m"], self.rp["robot_width_m"])
+            self.man_t = None
+            self._set(t, PARKING, "at the parking spot %s: parking" % (park.get("name") or ""))
+            cmds += [("stop",), ("speed_limit", self.p["park_speed"])]
+            return cmds
         if near is not None:
             rem = self.tracker.remaining if self.tracker else 0.0
             done = "goal reached %.1f m short of the end (%s; %.0f m travelled)" % (rem, near, self.travelled)
@@ -1026,6 +1513,53 @@ class Mission(object):
         cmds.append(("send_path", np.array([[pose[0], pose[1], pose[2]], [pose[0], pose[1], fy]]), "align"))
         self.last_sent = "align"
         return cmds
+
+    def _maneuver_tick(self, t, pose, loc_go, st, obs, cmds):
+        """PARKING / LEAVING: the maneuver's own commands (twist) while the localization is good and nothing holds it (the
+        gate's hold, its STOP, a pause request: it waits, its time limit stopped). The joystick ends it: parking, the
+        route ends there (the operator finishes by hand); leaving, the route is taken over as anywhere else (OVERRIDE)."""
+        p = self.p
+        if obs.get("joy"):
+            if self.state == LEAVING:
+                self.man, self.man_note = None, "left to the operator (joystick)"
+                self._set(t, OVERRIDE, "joystick in use: autonomy paused (leaving the parking spot left to the operator)")
+                cmds += [("twist", 0.0, 0.0), ("stop",), ("speed_limit", 0.0)]
+                return cmds
+            return self._man_end(t, False, "joystick in use", cmds)
+        held = obs.get("hold") or not loc_go or obs.get("stop_latched") or self.man_hold
+        if held:
+            if self.man is not None and self.man.t0 is not None and self.man_t is not None:
+                self.man.t0 += t - self.man_t                      # its time limit counts only while it may move
+            self.man_t = t
+            cmds.append(("twist", 0.0, 0.0))
+            return cmds
+        self.man_t = t
+        obst = None
+        live = obs.get("live")
+        if live is not None and t - live.get("t", -1e9) <= p["live_timeout_s"] and pose is not None:
+            obst = RC.live_points(live, pose[:2], 3.0)
+        res, v, w, why = self.man.step(t, pose, obs.get("loc_sigma"), obst)
+        if res == "run":
+            cmds += [("speed_limit", p["park_speed"]), ("twist", v, w)]
+            return cmds
+        return self._man_end(t, res == "done", why, cmds)
+
+    def _man_end(self, t, ok, why, cmds):
+        park = self.state == PARKING
+        self.man_note = why
+        cmds.append(("twist", 0.0, 0.0))
+        if park:
+            if ok:
+                return self._finish(t, SUCCEEDED, "goal reached and parked (%.0f m travelled)" % self.travelled, cmds,
+                                    "parked")
+            return self._finish(t, SUCCEEDED, "goal reached; parking stopped: %s (finish with the joystick)" % why, cmds,
+                                "goal_reached_no_park")
+        if ok:
+            self.man = None
+            self._set(t, WAIT_LOC, "out of the parking spot: starting the route")
+            return cmds
+        return self._finish(t, FAILED, "could not leave the parking spot: %s (drive it out with the joystick)" % why, cmds,
+                            "leave_failed")
 
     def _align_tick(self, t, pose, ctrl, ctrl_new, cmds):
         fy = self._final_yaw()
@@ -1091,7 +1625,7 @@ class Mission(object):
         self.detour_rt = RC.Route(Q[:, 0], Q[:, 1], np.zeros(len(Q)), Q[:, 2], np.full(len(Q), np.nan), [])
         if self._detour_blocked(pose, live):      # already grazing an obstacle when planned: left to the controller
             self.detour_rt = None
-        self.detour_ll = self._latlon(D, tol_m=0.05)
+        self.detour_path, self.detour_ll = D, self._latlon(D, tol_m=0.05)
         self.sent_once = True
         self._set(t, DETOUR, "detour of %.1f m around a blockage %.1f m ahead%s" % (
             len(D) * 0.25, blk - s, " (inside the narrow passage)" if narrow else ""))
@@ -1107,21 +1641,6 @@ class Mission(object):
         k = int(np.argmin(np.hypot(d.x - pose[0], d.y - pose[1])))
         return RC.first_blocked(d, float(d.s[k]), live["grid"], live["lethal"], live["T_grid_map"], self.rp,
                                 robot_pose=pose)[0] is not None
-
-    def _blocked_edge(self, s_b):
-        """The graph edge to exclude for a blockage at arc length s_b: the edge of the route segment there; on a
-        segment without an edge (the approach from an off-graph robot, a connector's ends, the goal approach) the
-        nearest segment with one (ahead first): before 2026-12-03 such a blockage ended "no alternative" at once."""
-        segs, s0 = self.route.segments, self.route.seg_s0
-        if not segs or not len(s0):
-            return None
-        k = int(np.clip(np.searchsorted(s0, s_b, side="right") - 1, 0, len(segs) - 1))
-        if segs[k].get("edge") is not None:
-            return segs[k]["edge"]
-        for j in sorted(range(len(segs)), key=lambda j: (abs(j - k), j < k)):
-            if segs[j].get("edge") is not None:
-                return segs[j]["edge"]
-        return None
 
     def _reroute(self, t, s, pose, blk, cmds, live=None):
         accepted, self.reroute_ok = self.reroute_ok, False      # the operator accepted a long re-route (once)
@@ -1139,66 +1658,60 @@ class Mission(object):
             # re-routes to a goal 0.2-0.4 m from obstacle cells)
             return self._no_alternative(t, "route blocked: an obstacle at the destination itself (no re-route reaches "
                                            "it)", cmds, "goal_blocked")
-        eid = self._blocked_edge(blk if blk is not None else s)
-        if eid is None or self.reroutes >= self.p["max_reroutes"] or pose is None:
-            return self._no_alternative(t, "route blocked and no alternative (edge %s, %d re-routes)"
-                                        % (eid, self.reroutes), cmds, "blocked")
-        if int(eid) in self.excluded:
-            # blocked again on the edge already excluded (on the way back along it): a re-route without it changes
-            # nothing (the fuzz's "wasted re-route"): the robot is boxed in on that edge
-            return self._no_alternative(t, "route blocked on both sides along edge %s (already excluded, %d re-routes)"
-                                        % (eid, self.reroutes), cmds, "blocked")
-        self.excluded.add(int(eid))
+        zone = self._blocked_zone(s, blk, live)
+        if zone is None or self.reroutes >= self.p["max_reroutes"] or pose is None:
+            return self._no_alternative(t, "route blocked and no alternative (%s%d re-routes)"
+                                        % ("nothing to close, " if zone is None else "", self.reroutes), cmds, "blocked")
+        if not self._ground().adds(zone):
+            # blocked again where it is closed already (on the way back from it): a re-route changes nothing (the fuzz's
+            # "wasted re-route"): the robot is boxed in
+            return self._no_alternative(t, "route blocked on both sides at %s (closed already, %d re-routes)"
+                                        % (RC.zone_name(zone), self.reroutes), cmds, "blocked")
+        self.closed.append(zone)
         self.reroutes += 1
-        passed0 = self.spec.get("passed")
-        if self.spec["mode"] == "via":
-            # waypoints already passed are dropped
-            passed = 0
-            for k, q in enumerate(self.spec["points"]):
-                d = (self.route.x - q[0]) ** 2 + (self.route.y - q[1]) ** 2
-                if self.route.s[int(d.argmin())] <= s:
-                    passed = k + 1
-            self.spec["passed"] = passed
+        passed0 = self._pass(s)
         try:
-            # back along the blocked edge to the node behind the robot, then the graph without that edge
-            k = self.route.index_at(blk if blk is not None else s)
-            leg, node_xy = self.router.back_to_node(eid, pose[:2], (self.route.x[k], self.route.y[k]))
-            rest = self._plan(node_xy)
-            new = self._shape(RC.Route.from_legs([leg, {"x": rest.x, "y": rest.y, "z": rest.z, "yaw": rest.yaw,
-                                                        "corridor_width_m": rest.width, "segments": rest.segments}],
-                                                 rest.map_version, rest.mode))
+            # out of the blockage (on the graph, back along the blocked edge to the node behind the robot), then the
+            # ground without it
+            leg, xy0 = self.router.way_out(zone, pose[:2])
+            rem = max(self.route.length - s, 0.0)
+
+            def plan(router):
+                rest = self._plan(xy0, router, True)
+                return rest if leg is None else RC.Route.from_legs(
+                    [leg, {"x": rest.x, "y": rest.y, "z": rest.z, "yaw": rest.yaw, "corridor_width_m": rest.width,
+                           "segments": rest.segments}], rest.map_version, rest.mode)
+            new = self._plan_shaped(plan, rem)
         except (ValueError, KeyError) as e:
             code = "blocked"
             if getattr(e, "code", None) == "snap" and (getattr(e, "point", None) or 0) > 0:
-                # a waypoint (the destination) was only reachable through the excluded edge: the only known way there
-                # is blocked (2026-12-02 in the sim: "waypoint 1 is 88.1 m from the graph" after excluding edge 86)
+                # a waypoint (the destination) was only reachable through the closed zone: the only known way there is
+                # blocked (2026-12-02 in the sim: "waypoint 1 is 88.1 m from the graph" after excluding edge 86)
                 code = "dest_blocked"
                 self.error = {"kind": "snap", "point": e.point, "name": e.name, "dist_m": e.dist_m, "max_m": e.max_m,
-                              "edge": int(eid)}
+                              "zone": self._zone_out(zone)}
             if code == "dest_blocked":
-                return self._no_alternative(t, "route blocked at edge %s, the only way to %s (without it the nearest "
-                                               "path is %.0f m from it)" % (eid, e.name, e.dist_m), cmds, code)
-            return self._no_alternative(t, "route blocked at edge %s and no alternative: %s" % (eid, e), cmds, code)
+                return self._no_alternative(t, "route blocked at %s, the only way to %s (without it the nearest "
+                                               "path is %.0f m from it)" % (RC.zone_name(zone), e.name, e.dist_m), cmds,
+                                            code)
+            return self._no_alternative(t, "route blocked at %s and no alternative: %s" % (RC.zone_name(zone), e), cmds,
+                                        code)
         if new.inferred_length() > 0 and not self.spec.get("allow_inferred"):
-            return self._no_alternative(t, "the only alternative needs not-yet-driven edges", cmds,
+            return self._no_alternative(t, "the only alternative needs ground not driven yet", cmds,
                                         "alternative_inferred")
-        rem = max(self.route.length - s, 0.0)
         cap = self.reroute_cap(rem)
         if cap is not None and new.length > cap and not accepted:
             # not taken silently: the operator accepts it, takes the joystick or cancels (or the blockage clears)
-            self.excluded.discard(int(eid))
+            self.closed.pop()
             self.reroutes -= 1
-            if passed0 is None:
-                self.spec.pop("passed", None)
-            else:
-                self.spec["passed"] = passed0
+            self._unpass(passed0)
             self.long_reroute = {"length_m": round(new.length, 1), "remaining_m": round(rem, 1),
-                                 "cap_m": round(cap, 1), "edge": int(eid),
+                                 "cap_m": round(cap, 1), "zone": self._zone_out(zone),
                                  "path_latlon": self._latlon(np.c_[new.x, new.y])}
             self.code = "long_reroute"
-            self._set(t, BLOCKED, "route blocked at edge %d; the re-route without it is %.0f m (%.0f m were left; "
+            self._set(t, BLOCKED, "route blocked at %s; the re-route without it is %.0f m (%.0f m were left; "
                                   "limit %.0f m): waiting for the operator to accept it (or joystick past it, or "
-                                  "cancel; continues if it clears)" % (eid, new.length, rem, cap))
+                                  "cancel; continues if it clears)" % (RC.zone_name(zone), new.length, rem, cap))
             self.no_alt = "long_reroute"
             cmds.append(("stop",))
             self.last_sent = None
@@ -1207,16 +1720,35 @@ class Mission(object):
             self.code = None
         self.long_reroute = None
         self.route = new
-        self.warnings = new.warnings()
         self.door_st = {}                         # e.g. back through a door just passed: wait for it again
         self.block_ep = None
         self.tracker = RC.RouteTracker(new, self.rp)
         self.tracker.update(pose[:2])
         self.prog = (self.tracker.s, None)        # the no-progress watchdog restarts with the new route's arc length
-        self._set(t, FOLLOWING, "re-routed without edge %d (%.0f m)" % (eid, new.length))
+        self._set(t, FOLLOWING, self._warn("re-routed round the blockage at %s (%.0f m)" % (RC.zone_name(zone),
+                                                                                          new.length)))
         cmds.append(("route", new))
         self._send_route(cmds)
         return cmds
+
+    def _blocked_zone(self, s, blk, live):
+        """The zone to close for the blockage at arc length blk, or, with blk None or the robot stuck at s, for a place it
+        does not pass whatever the live layer shows."""
+        cells = None if live is None or blk is None else \
+            RC.blocking_cells(self.route, blk, live, self.rp, self.static_tight)
+        return self.router.blockage(self.route, s if blk is None else blk, cells,
+                                    stuck_at=s if blk is None or self.stuck else None)
+
+    def _zone_out(self, z):
+        """A closed zone for the status: where it is (map xy, lat / lon) and, when they apply, its edge and the distance the
+        route keeps from it."""
+        out = {"kind": z["kind"], "x": round(z["x"], 2), "y": round(z["y"], 2), "latlon": None, "edge": z.get("edge"),
+               "keep_m": z.get("keep")}
+        enu = getattr(self.router, "enu", None)
+        if enu is not None:
+            a, b, _ = enu.to_geodetic(np.array([[z["x"], z["y"], 0.0]]))
+            out["latlon"] = [round(float(a[0]), 7), round(float(b[0]), 7)]
+        return out
 
     def _goal_blocked(self, live):
         """The footprint at the route's end overlaps a live obstacle (False when the end is outside the live grid)."""
@@ -1255,13 +1787,15 @@ class Mission(object):
 
     def feedback(self):
         r = self.route
+        sg = (r.segment_at(self.tracker.s) if r is not None and self.tracker else None) or {}
         return {"state": self.state, "message": self.message,
                 "progress_m": round(self.tracker.s, 1) if self.tracker else 0.0,
                 "remaining_m": round(self.tracker.remaining, 1) if self.tracker else 0.0,
                 "length_m": round(r.length, 1) if r else 0.0, "speed_limit": self.speed,
                 "cross_track_m": None if getattr(self, "cross_track", None) is None else round(self.cross_track, 2),
-                "current_edge": (r.segment_at(self.tracker.s) or {}).get("edge") if r and self.tracker else None,
-                "excluded_edges": sorted(self.excluded), "reroutes": self.reroutes,
+                "current_edge": sg.get("edge"), "current_ground": sg.get("ground"),
+                "excluded_edges": sorted(z["edge"] for z in self.closed if z.get("edge") is not None),
+                "closed_zones": [self._zone_out(z) for z in self.closed], "reroutes": self.reroutes,
                 "travelled_m": round(self.travelled, 1), "blockage": self.block_info,
                 "front_clearance_m": None if self.prox_d is None or not math.isfinite(self.prox_d) else
                 round(float(self.prox_d), 2),
@@ -1270,6 +1804,8 @@ class Mission(object):
                 "hold": self.hold if self.state == HELD else None,
                 "no_alternative": self.no_alt if self.state == BLOCKED else None,
                 "long_reroute": self.long_reroute if self.state == BLOCKED else None,
+                "narrow_place": RC.narrow_warning(self.narrow_wait)
+                if self.state == BLOCKED and self.no_alt == "narrow_place" else None,
                 "detour_latlon": self.detour_ll if self.state == DETOUR and self.last_sent == "detour" else None,
                 "final_yaw_deg": None if (self.spec or {}).get("final_yaw_deg") is None else
                 round(float(self.spec["final_yaw_deg"]), 1), "turn_note": self.turn_note,
@@ -1282,7 +1818,12 @@ class Mission(object):
                 # the smaller free space beside the footprint (static map ahead / live obstacles beside), >= 0: 0 = none
                 # (a door leaf / wall of the static map on the path, or the path off the passage's centre)
                 "narrow_gap_m": None if self.narrow_gap is None else round(max(float(self.narrow_gap), 0.0), 2),
+                "narrow_measured": self.fine_last if self.state not in TERMINAL else None,
+                "tight": bool(self.tight_on) if self.state in ACTIVE else False,
                 "warnings": self.warnings if self.state not in TERMINAL else [],
                 "block_narrow": bool(self.block_narrow) if self.state == BLOCKED else False,
                 "door": self.door_fb if self.state not in TERMINAL else None,
+                "parking": dict(self.man.progress(self.last_pose) if self.man is not None and self.last_pose else {},
+                                kind=self.man.kind, spot=self.man.s.get("name")) if self.state in (PARKING, LEAVING) and
+                self.man is not None else None, "park_note": self.man_note,
                 "shaped": bool(r is not None and (r.shape_info or {}).get("shaped"))}

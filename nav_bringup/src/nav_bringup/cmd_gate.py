@@ -10,6 +10,8 @@ The single place where autonomy commands are limited / zeroed, independent of th
   layer_timeout_s; the route manager heartbeat missing / inactive; the joystick in use (a joystick command within
   joy_hold_s, so that autonomy never resumes with a stale command when the operator lets go); the e-stop lock topic
   true; optional autonomy dead-man (a joystick button, or an analog trigger axis, that must be held);
+- two speeds: with a second dead-man (deadman_fast_*, R2) the first one (L2) drives at slow_speed at most and the second
+  one up to max_speed; with both held, slow. Every other limit and stop is the same for both;
 - acceleration limit on speed increases (decreases pass immediately);
 - no controller command for cmd_timeout_s: one zero command, then silence (twist_mux then times out the input).
 Dead-man: held only while fresh /joy messages (arrival AND header stamp within deadman_timeout_s; the robot's joy_node
@@ -40,6 +42,9 @@ GATE_DEFAULTS = {
     "deadman_button": -1,       # >= 0: autonomy only while this /joy button is held
     "deadman_axis": -1,         # >= 0: autonomy only while this /joy axis is <= deadman_axis_threshold (DS4 trigger
     "deadman_axis_threshold": -0.5,   # via ds4drv: +1 released, -1 fully pressed; -0.5 = pressed beyond 3/4)
+    "deadman_fast_button": -1,  # >= 0: a second dead-man (button or axis, as the first one) that drives up to max_speed;
+    "deadman_fast_axis": -1,    # the first one then drives at slow_speed at most
+    "slow_speed": 0.3,
     "deadman_timeout_s": 0.5,
     "stop_button": -1,          # >= 0: this /joy button latches the autonomy STOP
     "resume_button": -1,        # >= 0: this /joy button held resume_hold_s releases the STOP (and resumes the route)
@@ -68,6 +73,7 @@ def merged(params):
                                                                            GATE_DEFAULTS["max_yaw_rate"]))
         p["max_yaw_rate"] = GATE_DEFAULTS["max_yaw_rate"]
     p["degraded_speed"] = min(float(p["degraded_speed"]), float(p["max_speed"]))
+    p["slow_speed"] = min(max(float(p["slow_speed"]), 0.0), float(p["max_speed"]))
     return p, errors
 
 
@@ -79,7 +85,7 @@ class CmdGate(object):
         self.layer_t = None
         self.hb = None             # (t, active, speed_limit)
         self.joy_t = None
-        self.deadman = None        # (t, pressed)
+        self.deadman = None        # (t, pressed, fast)
         self.deadman_presses = 0   # fresh presses (released / silent -> pressed)
         self.stop = {"latched": False, "source": "", "t": None, "resume": False}
         self.resume_t0 = None      # resume button pressed since
@@ -108,22 +114,29 @@ class CmdGate(object):
 
     def uses_joy(self):
         p = self.p
-        return max(int(p["deadman_button"]), int(p["deadman_axis"]), int(p["stop_button"]), int(p["resume_button"])) >= 0
+        return self.deadman_configured() or max(int(p["stop_button"]), int(p["resume_button"])) >= 0
+
+    def fast_configured(self):
+        return int(self.p["deadman_fast_button"]) >= 0 or int(self.p["deadman_fast_axis"]) >= 0
 
     def deadman_configured(self):
-        return int(self.p["deadman_button"]) >= 0 or int(self.p["deadman_axis"]) >= 0
+        return int(self.p["deadman_button"]) >= 0 or int(self.p["deadman_axis"]) >= 0 or self.fast_configured()
+
+    def _held(self, button, axis, buttons, axes):
+        b, a = int(self.p[button]), int(self.p[axis])
+        return (0 <= b < len(buttons) and bool(buttons[b])) or \
+               (0 <= a < len(axes) and float(axes[a]) <= float(self.p["deadman_axis_threshold"]))
 
     def on_joy(self, t, buttons, axes=(), stamp=None):
         """A sensor_msgs/Joy message (stamp: its header stamp, s; an old stamp does not refresh the dead-man): dead-man,
         STOP and resume buttons. Returns 'stop' / 'resume' when this message latched / released the STOP, else None."""
         p = self.p
-        b, a = int(p["deadman_button"]), int(p["deadman_axis"])
-        if b >= 0 or a >= 0:
-            pressed = (b >= 0 and b < len(buttons) and bool(buttons[b])) or \
-                      (a >= 0 and a < len(axes) and float(axes[a]) <= float(p["deadman_axis_threshold"]))
+        if self.deadman_configured():
+            slow = self._held("deadman_button", "deadman_axis", buttons, axes)
+            fast = self._held("deadman_fast_button", "deadman_fast_axis", buttons, axes)
             was = self.deadman_state(t)
-            self.deadman = (min(t, stamp) if stamp else t, pressed)
-            if pressed and not was and self.deadman_state(t):
+            self.deadman = (min(t, stamp) if stamp else t, slow or fast, fast and not slow)
+            if self.deadman[1] and not was and self.deadman_state(t):
                 self.deadman_presses += 1
         sb, rb = int(p["stop_button"]), int(p["resume_button"])
         if 0 <= sb < len(buttons) and buttons[sb]:
@@ -170,6 +183,10 @@ class CmdGate(object):
             return None
         return bool(self.deadman is not None and self.deadman[1] and t - self.deadman[0] <= self.p["deadman_timeout_s"])
 
+    def slow(self, t):
+        """True while slow_speed is the limit: two dead-men configured and the fast one not held alone."""
+        return self.fast_configured() and not (self.deadman_state(t) and self.deadman[2])
+
     def state(self, t):
         """Summary for the ~state topic (GUI, route manager)."""
         lim, reason = self.limit(t)
@@ -178,8 +195,9 @@ class CmdGate(object):
                 [round(self.cmd[1], 3), round(self.cmd[2], 3)],
                 "last_reason": self.reason, "armed": self.armed, "stop": dict(self.stop),
                 "deadman": {"configured": self.deadman_configured(), "held": self.deadman_state(t),
-                            "presses": self.deadman_presses},
-                "max_speed": self.p["max_speed"]}
+                            "presses": self.deadman_presses, "two_speeds": self.fast_configured(),
+                            "fast": bool(self.deadman_state(t)) and not self.slow(t)},
+                "max_speed": self.p["max_speed"], "slow_speed": self.p["slow_speed"]}
 
     def on_estop(self, t, locked):
         self.estop = bool(locked)
@@ -203,8 +221,9 @@ class CmdGate(object):
             return 0.0, "localization_%s" % st.lower()
         if p["require_layer"] and (self.layer_t is None or t - self.layer_t > p["layer_timeout_s"]):
             return 0.0, "obstacle_layer_stale"
-        v = float(p["max_speed"])
-        reason = "ok"
+        v, reason = float(p["max_speed"]), "ok"
+        if self.slow(t):
+            v, reason = float(p["slow_speed"]), "slow_trigger"
         if p["require_heartbeat"]:
             if self.hb is None or t - self.hb[0] > p["heartbeat_timeout_s"]:
                 return 0.0, "route_manager_stale"

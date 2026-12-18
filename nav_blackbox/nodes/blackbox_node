@@ -98,7 +98,7 @@ class BlackBox(object):
         # the controller's local trajectory (TEB, one topic per move_base_flex controller; one runs at a time)
         relays += [(t, "/blackbox/local_plan", gp("~local_plan_hz", 2.0), Path) for t in _split(gp(
             "~local_plan_topics", "/move_base_flex/TebLocalPlannerROS/local_plan /move_base_flex/TebNarrow/local_plan "
-                                  "/move_base_flex/TebAlign/local_plan"))]
+                                  "/move_base_flex/TebAlign/local_plan /move_base_flex/TebTight/local_plan"))]
         pubs = {}
         for src, dst, hz, cls in relays:
             if src and float(hz) > 0:

@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
-"""route_manager_node (ROS1 rospy; Python 3.8 robot / 3.12 RoboStack): routes on the UMH path graph for move_base_flex.
-Thin wrapper around nav_bringup.mission.Mission / route_core (all logic there, no ROS).
+"""route_manager_node (ROS1 rospy; Python 3.8 robot / 3.12 RoboStack): routes on the UMH map for move_base_flex.
+Thin wrapper around nav_bringup.mission.Mission / route_core / grid_router (all logic there, no ROS).
+
+~planner: grid (the version's navigation grid, default) | air (the same plus the paths known only from above, always with
+        permission; without a robot's map there the live layer decides) | graph (its path graph, the baseline of comparisons). A version
+        without a navigation grid is planned on the graph (warning at start-up; ~status "planner" says which one runs).
 
 Action  ~follow_route (nav_bringup/FollowRoute): drive a route (GeoJSON line / points, lat/lon or map waypoints, or a
         graph edge sequence), re-snapped to the current map version; feedback = state, progress, speed limit ...
@@ -8,8 +12,12 @@ Action  ~follow_route (nav_bringup/FollowRoute): drive a route (GeoJSON line / p
         robot turns in place to it when there is room (mission ALIGNING; exe_path goal with an angle tolerance).
         Routes are shaped inside the version's static configuration space (path_shape: shorter, smoother, away from
         the edges of the walkable ground; narrow passages on the free-space centreline; doors crossed perpendicular);
-        doors (POI kind puerta) and narrow zones (kind estrecho) come from ~annotations (map annotations file,
-        re-read when it changes). Narrow passages / door crossings use the controller ~narrow_controller (TebNarrow).
+        doors (POI kind puerta) come from ~annotations (map annotations file, re-read when it changes). Narrow passages /
+        door crossings use the controller ~narrow_controller (TebNarrow).
+        Parking spots (POI kind aparcamiento, or home, with a heading) come from the same file: a route whose goal is
+        one of them ends at its approach point and parks (mission PARKING, nav_bringup.parking: its own commands on
+        ~cmd_out at ~maneuver_hz); a route started with the robot parked in one leaves it first (LEAVING). GeoJSON
+        "park" (top-level key or line property): a spot id / name, or false (never park).
 Services ~plan_route (nav_bringup/PlanRoute): plan only, GeoJSON out (GUI preview); ~get_path_graph
         (nav_bringup/GetPathGraph): the graph as GeoJSON; ~pause / ~resume / ~door_confirm / ~accept_reroute
         (std_srvs/Trigger; door_confirm: the operator says the door the robot waits for is open; accept_reroute: the
@@ -37,12 +45,16 @@ from diagnostic_msgs.msg import DiagnosticStatus
 from geometry_msgs.msg import PoseStamped, Twist
 from mbf_msgs.msg import ExePathAction, ExePathGoal
 from nav_msgs.msg import OccupancyGrid, Path
+from sensor_msgs.msg import PointCloud2
 from std_msgs.msg import Bool, Float32, String
 from std_srvs.srv import Trigger, TriggerResponse
 
 from map_session_logger.geometry import pose_matrix
 from nav_bringup import cmd_gate as CG
+from nav_bringup import grid_router as GR
 from nav_bringup import mission as M
+from nav_bringup import near_cloud as NC
+from nav_bringup import parking as PK
 from nav_bringup import path_shape as PS
 from nav_bringup import route_core as RC
 from nav_bringup.msg import FollowRouteAction, FollowRouteFeedback, FollowRouteResult
@@ -71,29 +83,47 @@ class RouteManager(object):
         self.base_frame = gp("~base_frame", "base_link")
         self.map_root = os.path.expanduser(gp("~map_root", "/home/administrator/maps/umh"))
         self.version = resolve_version(self.map_root, gp("~map_version", "LATEST"))
-        gpath = gp("~graph", "") or os.path.join(self.map_root, self.version, "products", "path_graph",
-                                                  "path_graph.yaml")
-        self.router = RC.GraphRouter.from_file(gpath, gp("~route", {}), gp("~routing", {}))
+        t0 = time.time()
+        self.router = GR.load_router(os.path.join(self.map_root, self.version), gp("~planner", "grid"), gp("~route", {}),
+                                     gp("~routing", {}), log=rospy.logwarn)
         self.router.version = self.version
-        self.graph_geojson_path = os.path.join(os.path.dirname(gpath), "path_graph.geojson")
+        self.planner = "grid" if isinstance(self.router, GR.GridRouter) else "graph"
+        rospy.loginfo("route_manager: planner %s ready in %.1f s", self.planner, time.time() - t0)
+        self.graph_geojson_path = os.path.join(self.map_root, self.version, "products", "path_graph",
+                                               "path_graph.geojson")
         self.mission = M.Mission(self.router, gp("~mission", {}), gp("~route", {}), log=self.log,
                                  shape_params=gp("~shape", {}))
         self.annotations = os.path.expanduser(gp("~annotations", "") or os.path.join(self.map_root, "annotations",
                                                                                      "pois.json"))
         self.features_mtime = None
         self.load_static(os.path.join(self.map_root, self.version))
+        if self.mission.p["fine_min_width_m"] > 0:
+            t1 = time.time()
+            try:
+                F = NC.load_fine_map(os.path.join(self.map_root, self.version))
+                self.mission.set_fine_map(F)
+                if F is None:
+                    rospy.loginfo("route_manager: no fine map in this version: narrow places measured on the robot only")
+                else:
+                    rospy.loginfo("route_manager: fine map %d points in %.1f s (narrow places measured at plan time)",
+                                  len(F), time.time() - t1)
+            except Exception as e:
+                rospy.logwarn("route_manager: fine map not loaded (%s): narrow places measured on the robot only", e)
         self.refresh_features()
         self.tick_hz = float(gp("~tick_hz", 5.0))
         self.controller = gp("~controller", "TebLocalPlannerROS")
         self.align_controller = gp("~align_controller", "TebAlign")       # final turn in place (mbf.yaml, teb.yaml)
         self.narrow_controller = gp("~narrow_controller", "TebNarrow")    # narrow passages / doors (mbf, teb.yaml)
+        self.tight_controller = gp("~tight_controller", "TebTight")       # measured narrow places (mbf, teb.yaml)
         self.dist_tol = float(gp("~dist_tolerance", 0.6))
         self.corridor_size = float(gp("~corridor_size_m", 40.0))
         self.lock = threading.RLock()
         self.loc = (None, -1e9)            # status, time
+        self.loc_sigma = None              # its sigma_xy (m)
         self.joy_t = -1e9
         self.joy_hold = float(gp("~joy_hold_s", 0.5))
         self.live = None
+        self.live_frame = None
         self.ctrl = {"state": "idle"}
         self.ctrl_new = False
         self.corridor_ctr = None
@@ -108,11 +138,17 @@ class RouteManager(object):
         self.pub_speed = rospy.Publisher("~speed_limit", Float32, queue_size=2)
         self.pub_corr = rospy.Publisher("~corridor", OccupancyGrid, queue_size=1, latch=True)
         self.pub_events = rospy.Publisher("~events", String, queue_size=20)
+        self.pub_twist = rospy.Publisher(gp("~cmd_out", "/nav/cmd_vel_raw"), Twist, queue_size=2)   # parking maneuvers
+        self.maneuver_hz = float(gp("~maneuver_hz", 10.0))
         rospy.Subscriber(gp("~status_topic", "/localization/status"), DiagnosticStatus, self.on_status, queue_size=5)
         if gp("~joy_topic", "/joy_teleop/cmd_vel"):      # "" = ignore the joystick (shadow evaluation only)
             rospy.Subscriber(gp("~joy_topic", "/joy_teleop/cmd_vel"), Twist, self.on_joy, queue_size=5)
         rospy.Subscriber(gp("~live_grid_topic", "/nav/live_traversability/grid"), OccupancyGrid, self.on_grid,
                          queue_size=1, buff_size=2 ** 22)
+        self.near = None                       # (points (N, 3), frame, time) of the live layer's fine near zone
+        if self.mission.p["fine_min_width_m"] > 0:     # narrow places measured before crossing them
+            rospy.Subscriber(gp("~near_topic", "/nav/live_traversability/near"), PointCloud2, self.on_near,
+                             queue_size=1, buff_size=2 ** 23)
         self.stop_latched = False
         self.gate_hold = (None, -1e9)          # hold reason of the velocity gate, time
         self.gate_presses = None               # the gate's count of fresh dead-man presses
@@ -144,23 +180,35 @@ class RouteManager(object):
         self.speed = 0.0
         self.t_status = 0.0
         rospy.Timer(rospy.Duration(1.0 / 5.0), self.heartbeat)
-        rospy.loginfo("route_manager: map %s, graph %d edges (%s)", self.version, len(self.router.edges), gpath)
+        rospy.loginfo("route_manager: map %s, planner %s", self.version, self.planner)
 
     def load_static(self, vdir):
         """The version's products, read once: obstacles of the static map (cap near unexpected obstacles, room for the
         final turn, walls of narrow passages) and the static configuration space (route shaping, corridor, narrow
-        passages). Without them routes follow the graph as is and every live obstacle near the robot caps the speed."""
+        passages). Without them routes are driven as planned and every live obstacle near the robot caps the speed."""
         t0 = time.time()
+        ng = self.router.grid if self.planner == "grid" else None
         try:
-            g, L = PS.read_static(vdir)
+            g, L = PS.read_static(vdir) if ng is None else \
+                PS.read_static(vdir, (ng.x0, ng.y0), (ng.x0 + ng.nx * ng.res, ng.y0 + ng.ny * ng.res))
+            if ng is not None:
+                if g != ng:
+                    raise ValueError("their grid is not that of the navigation grid")
+                GR.agree(self.router, L)
         except Exception as e:
-            rospy.logwarn("route_manager: static map layers not loaded (%s): no route shaping, every live obstacle near "
+            rospy.logwarn("route_manager: static map layers not loaded (%s): every live obstacle near "
                           "the robot caps the speed at %.2f m/s", e, self.mission.p["near_speed"])
+            if ng is not None:                   # corridor and detours on the planner's ground all the same
+                W, Wt, centre = GR.traversable_masks(self.router)
+                cs = PS.CSpace(ng, W, None, self.mission.shp, traversable=Wt)
+                cs.centre = centre
+                self.mission.set_cspace(cs)
             return
         tol = self.mission.p["near_static_tol_m"]
         mask = RC.static_obstacle_mask(L["cls"], L["reasons"], g.res, tol)
         raw = RC.static_obstacle_mask(L["cls"], L["reasons"], g.res, 0.0)
         self.mission.set_static_obstacles(g, mask, raw)
+        self.mission.set_cover(g, L.get("cover"))
         rospy.loginfo("route_manager: static obstacles %dx%d @ %.1f m (%d cells, tolerance %.1f m) explain live obstacles",
                       g.nx, g.ny, g.res, int(mask.sum()), tol)
         try:
@@ -168,13 +216,15 @@ class RouteManager(object):
                 gparams = (yaml.safe_load(f).get("params") or {}).get("graph") or {}
         except (OSError, ValueError):
             gparams = {}
-        cs = PS.CSpace.from_layers(g, L, self.mission.shp, gparams)
+        masks = None if ng is None else GR.traversable_masks(self.router)
+        cs = PS.CSpace.from_layers(g, L, self.mission.shp, gparams, masks)
         self.mission.set_cspace(cs)
-        rospy.loginfo("route_manager: static c-space (walkable %s: %.0f m2) for route shaping / corridor in %.1f s",
-                      self.mission.shp["walkable"], cs.W.sum() * g.res ** 2, time.time() - t0)
+        rospy.loginfo("route_manager: static c-space (walkable: %s, %.0f m2) for route shaping / corridor in %.1f s",
+                      self.mission.shp["walkable"] if masks is None else "the navigation grid", cs.W.sum() * g.res ** 2,
+                      time.time() - t0)
 
     def refresh_features(self):
-        """Doors / narrow zones of the map annotations, re-read when the file changed (the GUI adds points)."""
+        """Doors of the map annotations, re-read when the file changed (the GUI adds points)."""
         try:
             mt = os.path.getmtime(self.annotations)
         except OSError:
@@ -183,13 +233,20 @@ class RouteManager(object):
             return
         self.features_mtime = mt
         try:
-            doors, zones = PS.load_features(self.annotations, os.path.join(self.map_root, self.version),
-                                            self.router.enu, self.version)
+            doors = PS.load_features(self.annotations, os.path.join(self.map_root, self.version), self.router.enu,
+                                     self.version)
         except Exception as e:
             rospy.logwarn("route_manager: annotations %s not read (%s)", self.annotations, e)
             return
-        self.mission.set_cspace(self.mission.cs, doors, zones)
-        rospy.loginfo("route_manager: %d doors, %d narrow zones from %s", len(doors), len(zones), self.annotations)
+        self.mission.set_cspace(self.mission.cs, doors)
+        try:
+            spots = PK.load_spots(self.annotations, os.path.join(self.map_root, self.version), self.router.enu,
+                                  self.version, self.mission.p.get("parking"))
+        except Exception as e:
+            rospy.logwarn("route_manager: parking spots of %s not read (%s)", self.annotations, e)
+            spots = []
+        self.mission.set_spots(spots)
+        rospy.loginfo("route_manager: %d doors, %d parking spots from %s", len(doors), len(spots), self.annotations)
 
     def global_costmap(self, yml):
         """products/costmap/global_costmap (map_server 'raw' semantics: 0..99 cost, 100 lethal, 255 -> -1 unknown)."""
@@ -219,6 +276,14 @@ class RouteManager(object):
     # ------------------------------------------------------------------ inputs
     def on_status(self, msg):
         self.loc = (msg.message.strip().upper(), rospy.get_time())
+        sig = None
+        for kv in msg.values:
+            if kv.key == "sigma_xy":
+                try:
+                    sig = float(kv.value)
+                except ValueError:
+                    pass
+        self.loc_sigma = sig
 
     def on_joy(self, msg):
         if abs(msg.linear.x) > 1e-3 or abs(msg.angular.z) > 1e-3 or self.joy_counts_zero:
@@ -237,7 +302,8 @@ class RouteManager(object):
                     self.ctrl = {"state": "idle"}
                 self.log("autonomy STOP latched by the velocity gate")
             elif was and not self.stop_latched:
-                if self.mission.state == M.PAUSED and self.mission.paused_by == "stop":
+                if (self.mission.state == M.PAUSED and self.mission.paused_by == "stop") or \
+                        (self.mission.state in (M.PARKING, M.LEAVING) and self.mission.man_hold == "stop"):
                     self.mission.resume(t)
                 self.log("autonomy STOP released")
 
@@ -264,6 +330,12 @@ class RouteManager(object):
                 return
         with self.lock:
             self.live = {"grid": g, "lethal": d >= 100, "unknown": d < 0, "T_grid_map": T, "t": rospy.get_time()}
+            self.live_frame = msg.header.frame_id
+
+    def on_near(self, msg):
+        P = NC.from_cloud(msg)
+        with self.lock:
+            self.near = (P, msg.header.frame_id, rospy.get_time())
 
     def robot_pose(self):
         try:
@@ -284,10 +356,15 @@ class RouteManager(object):
             spec.update(mode=mode, points=pts)
             if props.get("allow_inferred") is not None:
                 spec["allow_inferred"] = spec["allow_inferred"] or bool(props["allow_inferred"])
+            if mode == "follow" and props.get("drawn") and hasattr(self.router, "line_points"):
+                pts, guides = self.router.line_points(pts, spec["allow_inferred"])
+                spec.update(mode="via", points=pts, guides=guides)
             if props.get("max_speed"):
                 spec["max_speed"] = float(props["max_speed"])
             if props.get("final_yaw_deg") is not None:
                 spec["final_yaw_deg"] = float(props["final_yaw_deg"])
+            if props.get("park") is not None:
+                spec["park"] = False if props["park"] is False else str(props["park"])
         elif len(req.waypoints_lat):
             spec.update(mode="via", points=RC.latlon_to_xy(self.router.enu, req.waypoints_lat, req.waypoints_lon))
         elif len(req.waypoints_map):
@@ -316,13 +393,14 @@ class RouteManager(object):
             pose, _ = self.robot_pose()
             m = M.Mission(self.router, self.mission.p, self.mission.rp, log=lambda s: None,
                           shape_params=self.mission.shp)
-            m.set_cspace(self.mission.cs, self.mission.doors, self.mission.zones)
-            ok, msg, route = m.start(rospy.get_time(), spec, None if pose is None else pose[:2])
+            m.set_cspace(self.mission.cs, self.mission.doors)
+            m.set_spots(self.mission.spots)
+            ok, msg, route = m.start(rospy.get_time(), spec, pose)
         except Exception as e:
             return PlanRouteResponse(ok=False, message=str(e), map_version=self.version)
         if not ok:
             return PlanRouteResponse(ok=False, message=msg, map_version=self.version)
-        return PlanRouteResponse(ok=True, message=msg, route_geojson=json.dumps(self.geojson(route)),
+        return PlanRouteResponse(ok=True, message=msg, route_geojson=json.dumps(self.geojson(route, m.spec)),
                                  length_m=route.length, driven_length_m=route.driven_length(),
                                  inferred_length_m=route.inferred_length(), edge_ids=route.edges(),
                                  map_version=self.version)
@@ -361,12 +439,19 @@ class RouteManager(object):
         return TriggerResponse(success=ok, message=self.mission.state)
 
     # ------------------------------------------------------------------ action
-    def geojson(self, route):
-        return route.geojson(self.router.enu, {"corridor_half_width_m":
-                                               [round(float(v), 2) for v in route.halfwidth(self.mission.rp)[::4]]},
-                             step=4)
+    def geojson(self, route, spec=None):
+        """The route as GeoJSON; spec (the mission's): park / leave = the parking spot it ends parked in / leaves first
+        (name, id, lat / lon of the spot and of its approach point, heading)."""
+        props = {"corridor_half_width_m": [round(float(v), 2) for v in route.halfwidth(self.mission.rp)[::4]]}
+        for key in ("park", "leave"):
+            q = (spec or {}).get(key)
+            if q:
+                la, lo, _ = self.router.enu.to_geodetic(np.array([[q["x"], q["y"], 0.0], [q["ax"], q["ay"], 0.0]]))
+                props[key] = {"name": q.get("name"), "id": q.get("id"), "lat": float(la[0]), "lon": float(lo[0]),
+                              "approach": [float(la[1]), float(lo[1])], "yaw_deg": round(float(np.degrees(q["yaw"])), 1)}
+        return route.geojson(self.router.enu, props, step=4)
 
-    def publish_route(self, route):
+    def publish_route(self, route, spec=None):
         path = Path()
         path.header.frame_id = self.map_frame
         path.header.stamp = rospy.Time.now()
@@ -377,7 +462,7 @@ class RouteManager(object):
             ps.pose.orientation.z, ps.pose.orientation.w = float(np.sin(a / 2)), float(np.cos(a / 2))
             path.poses.append(ps)
         self.pub_route.publish(path)
-        self.pub_geo.publish(String(data=json.dumps(self.geojson(route))))
+        self.pub_geo.publish(String(data=json.dumps(self.geojson(route, spec if spec is not None else self.mission.spec))))
         self.corridor_ctr = None
 
     def send_path(self, P, tag):
@@ -394,7 +479,8 @@ class RouteManager(object):
             path.poses.append(ps)
         # the final turn in place (tag "align") is the only goal whose orientation matters
         ang = np.radians(self.mission.p["final_turn_tol_deg"]) * 0.8 if tag == "align" else 3.14
-        ctl = {"align": self.align_controller, "narrow": self.narrow_controller}.get(tag, self.controller)
+        ctl = {"align": self.align_controller, "narrow": self.narrow_controller,
+               "tight": self.tight_controller}.get(tag, self.controller)
         goal = ExePathGoal(path=path, controller=ctl,
                            tolerance_from_action=True,
                            dist_tolerance=self.dist_tol, angle_tolerance=float(ang))
@@ -426,11 +512,11 @@ class RouteManager(object):
                 self.server.set_aborted(FollowRouteResult(outcome=3, message=str(e)))
                 return
             pose, _ = self.robot_pose()
-            ok, msg, route = self.mission.start(t0, spec, None if pose is None else pose[:2])
+            ok, msg, route = self.mission.start(t0, spec, pose)
             if not ok:
                 self.server.set_aborted(FollowRouteResult(outcome=3, message=msg))
                 return
-            self.publish_route(route)
+            self.publish_route(route, self.mission.spec)
         if not self.exe.wait_for_server(rospy.Duration(5.0)):
             with self.lock:
                 self.mission.cancel(rospy.get_time())
@@ -466,11 +552,15 @@ class RouteManager(object):
             if done:
                 result = done[0][1:]
                 break
-            rate.sleep()
+            if fb["state"] in (M.PARKING, M.LEAVING):
+                rospy.sleep(1.0 / self.maneuver_hz)          # the gate drops commands older than its cmd_timeout_s
+            else:
+                rate.sleep()
         res = FollowRouteResult(outcome=OUTCOME.get(result[0], 1) if result else 1,
                                 message=result[1] if result else "shutdown",
                                 distance_travelled_m=self.mission.travelled, duration_s=rospy.get_time() - t0,
-                                route_geojson=json.dumps(self.geojson(self.mission.route)) if self.mission.route else "")
+                                route_geojson=json.dumps(self.geojson(self.mission.route, self.mission.spec))
+                                if self.mission.route else "")
         if result and result[0] == M.SUCCEEDED:
             self.server.set_succeeded(res)
         elif result and result[0] == M.CANCELED:
@@ -482,10 +572,13 @@ class RouteManager(object):
         t = rospy.get_time()
         pose, pose_t = self.robot_pose()
         hold = self.gate_hold[0] if t - self.gate_hold[1] <= self.gate_state_timeout else None
+        live = self.live
+        if live is not None and self.near is not None and self.near[1] == self.live_frame:
+            live = dict(live, near=self.near[0], near_t=self.near[2])
         obs = {"pose": pose, "pose_t": pose_t, "loc_status": self.loc[0], "loc_t": self.loc[1],
                "joy": t - self.joy_t <= self.joy_hold, "ctrl": dict(self.ctrl), "ctrl_new": self.ctrl_new,
-               "live": self.live, "hold": hold, "deadman_presses": self.gate_presses,
-               "stop_latched": self.stop_latched}
+               "live": live, "hold": hold, "deadman_presses": self.gate_presses,
+               "stop_latched": self.stop_latched, "loc_sigma": self.loc_sigma}
         self.ctrl_new = False
         cmds = self.mission.tick(t, obs)
         self.execute_cmds(cmds)
@@ -504,6 +597,10 @@ class RouteManager(object):
                 self.speed = float(c[1])
             elif c[0] == "route":
                 self.publish_route(c[1])
+            elif c[0] == "twist":
+                tw = Twist()
+                tw.linear.x, tw.angular.z = float(c[1]), float(c[2])
+                self.pub_twist.publish(tw)
 
     def update_corridor(self, pose):
         if self.corridor_ctr is not None and np.hypot(pose[0] - self.corridor_ctr[0],
@@ -525,7 +622,7 @@ class RouteManager(object):
     def heartbeat(self, _):
         with self.lock:
             st = self.mission.state
-            active = st in M.ACTIVE
+            active = st in M.DRIVING
             self.pub_active.publish(Bool(data=active))
             self.pub_speed.publish(Float32(data=self.speed if active else 0.0))
             if rospy.get_time() - self.t_status >= 0.5:
@@ -533,6 +630,7 @@ class RouteManager(object):
                 fb = self.mission.feedback()
                 fb["localization"] = self.loc[0]
                 fb["map_version"] = self.version
+                fb["planner"] = self.planner
                 fb["stop_latched"] = self.stop_latched
                 self.pub_status.publish(String(data=json.dumps(fb)))
 

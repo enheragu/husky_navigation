@@ -9,6 +9,7 @@
        rule, checked by the gate). -->
   <arg name="map_root" default="/home/administrator/maps/umh"/>
   <arg name="map_version" default="LATEST"/>
+  <arg name="planner" default="" doc="grid (navigation grid), air (the same plus the paths known only from above) or graph (path graph); empty: config/route_manager.yaml"/>
   <arg name="cmd_vel_out" default="/cmd_vel"
        doc="twist_mux input of the robot: /cmd_vel ('external', priority 1) or /nav/cmd_vel (the autonomy's own input,
             priority 5)"/>
@@ -20,44 +21,56 @@
   <arg name="deadman_button" default="-1" doc="joystick button that must be held for autonomy (-1: none)"/>
   <arg name="deadman_axis" default="-1" doc="joystick axis (analog trigger) that must be held for autonomy (-1: none)"/>
   <arg name="deadman_axis_threshold" default="-0.5" doc="axis value at or below which the trigger counts as held"/>
+  <arg name="deadman_fast_button" default="-1" doc="second dead-man, up to max_speed: the first one then drives at slow_speed at most (-1: none)"/>
+  <arg name="deadman_fast_axis" default="-1" doc="... the same, an axis"/>
+  <arg name="slow_speed" default="0.3" doc="speed cap of the first dead-man when there are two"/>
   <arg name="stop_button" default="-1" doc="joystick button that latches the autonomy STOP (-1: none)"/>
   <arg name="resume_button" default="-1" doc="joystick button held 1 s that releases the STOP and resumes (-1: none)"/>
   <arg name="max_speed" default="0.5"/>
   <arg name="near_speed" default="0.3" doc="speed cap near live obstacles the static map does not explain (0: off)"/>
   <arg name="near_slow_m" default="3.0" doc="... within this distance of the footprint (ahead and to the sides)"/>
-  <arg name="shape" default="true" doc="shape routes in the static c-space (false: follow the graph edges as is)"/>
+  <arg name="shape" default="true" doc="shape routes in the static c-space (false: drive them as planned)"/>
   <arg name="narrow_mode" default="true" doc="narrow-passage mode (centreline, slow, TebNarrow, no detour out of it)"/>
   <arg name="doors" default="true" doc="door behaviour for annotated doors on the route (stop, wait, cross slowly)"/>
-  <arg name="annotations" default="" doc="map annotations file (doors, narrow zones); empty: map_root/annotations/pois.json"/>
+  <arg name="fine_min_width" default="0.80" doc="indoor narrow places the live layer's 5 cm near zone measures at least this wide are crossed slowly (0: none, the joystick)"/>
+  <arg name="near_costmap" default="false" doc="near the robot the costmaps get the live layer's 5 cm points instead of its 0.2 m cells"/>
+  <arg name="local_costmap_res" default="0.1" doc="local costmap resolution (m)"/>
+  <arg name="annotations" default="" doc="map annotations file (doors); empty: map_root/annotations/pois.json"/>
   <arg name="live_layer" default="true"/>
   <arg name="mbf" default="true"/>
   <arg name="odom_topic" default="/odometry/wheel_fixed"/>
   <arg name="live_process_every" default="2" doc="use every Nth Ouster scan (10 Hz sensor)"/>
   <arg name="live_update_every" default="2" doc="classify every Nth processed scan"/>
   <arg name="live_window_m" default="24.0" doc="classified window side (20: less CPU)"/>
+  <arg name="low_priority" default="nice -n 5" doc="prefix of the heavy nodes: when the CPU is short, capture, localization and
+       cmd_gate (it stops the robot when commands are late) go first; 'nice -n 0': the same priority for all"/>
   <!-- argument checks (a wrong combination aborts the launch with the message) -->
   <arg name="_armed_ok" value="$(eval not armed or deadman_button &gt;= 0 or deadman_axis &gt;= 0 or no_deadman or int('armed:=true needs a dead-man: deadman_axis:=N or deadman_button:=N (or no_deadman:=true)'))"/>
   <arg name="_shadow_ok" value="$(eval not (armed and shadow) or int('shadow:=true and armed:=true exclude each other'))"/>
 
   <group ns="nav">
     <node pkg="nav_bringup" type="live_traversability_node" name="live_traversability" output="screen" respawn="true"
-          if="$(arg live_layer)">
+          launch-prefix="$(arg low_priority)" if="$(arg live_layer)">
       <rosparam command="load" file="$(find nav_bringup)/config/live_layer.yaml"/>
       <param name="process_every" value="$(arg live_process_every)"/>
       <param name="update_every" value="$(arg live_update_every)"/>
       <param name="layer/window_m" value="$(arg live_window_m)"/>
+      <param name="near_costmap" value="$(arg near_costmap)"/>
       <env name="OMP_NUM_THREADS" value="1"/>
     </node>
-    <node pkg="nav_bringup" type="route_manager_node" name="route_manager" output="screen" respawn="true">
+    <node pkg="nav_bringup" type="route_manager_node" name="route_manager" output="screen" respawn="true"
+          launch-prefix="$(arg low_priority)">
       <rosparam command="load" file="$(find nav_bringup)/config/route_manager.yaml"/>
       <param name="map_root" value="$(arg map_root)"/>
       <param name="map_version" value="$(arg map_version)"/>
+      <param name="planner" value="$(arg planner)" unless="$(eval arg('planner') == '')"/>
       <param name="mission/max_speed" value="$(arg max_speed)"/>
       <param name="mission/near_speed" value="$(arg near_speed)"/>
       <param name="mission/near_slow_m" value="$(arg near_slow_m)"/>
       <param name="shape/enable" value="$(arg shape)"/>
       <param name="mission/narrow_mode" value="$(arg narrow_mode)"/>
       <param name="mission/doors" value="$(arg doors)"/>
+      <param name="mission/fine_min_width_m" value="$(arg fine_min_width)"/>
       <param name="annotations" value="$(arg annotations)"/>
       <param name="joy_topic" value="" if="$(arg shadow)"/>
       <env name="OMP_NUM_THREADS" value="1"/>
@@ -68,6 +81,9 @@
       <param name="deadman_button" value="$(arg deadman_button)"/>
       <param name="deadman_axis" value="$(arg deadman_axis)"/>
       <param name="deadman_axis_threshold" value="$(arg deadman_axis_threshold)"/>
+      <param name="deadman_fast_button" value="$(arg deadman_fast_button)"/>
+      <param name="deadman_fast_axis" value="$(arg deadman_fast_axis)"/>
+      <param name="slow_speed" value="$(arg slow_speed)"/>
       <param name="stop_button" value="$(arg stop_button)"/>
       <param name="resume_button" value="$(arg resume_button)"/>
       <param name="no_deadman" value="$(arg no_deadman)"/>
@@ -83,18 +99,21 @@
     </node>
   </group>
 
-  <node pkg="mbf_costmap_nav" type="mbf_costmap_nav" name="move_base_flex" output="screen" respawn="false" if="$(arg mbf)">
+  <node pkg="mbf_costmap_nav" type="mbf_costmap_nav" name="move_base_flex" output="screen" respawn="false"
+        launch-prefix="$(arg low_priority)" if="$(arg mbf)">
     <rosparam command="load" file="$(find nav_bringup)/config/mbf.yaml"/>
     <rosparam command="load" file="$(find nav_bringup)/config/teb.yaml"/>
     <rosparam command="load" file="$(find nav_bringup)/config/costmap_common.yaml" ns="global_costmap"/>
     <rosparam command="load" file="$(find nav_bringup)/config/costmap_global.yaml" ns="global_costmap"/>
     <rosparam command="load" file="$(find nav_bringup)/config/costmap_common.yaml" ns="local_costmap"/>
     <rosparam command="load" file="$(find nav_bringup)/config/costmap_local.yaml" ns="local_costmap"/>
+    <param name="local_costmap/resolution" value="$(arg local_costmap_res)"/>
     <param name="TebLocalPlannerROS/max_vel_x" value="$(arg max_speed)"/>
     <param name="TebLocalPlannerROS/odom_topic" value="$(arg odom_topic)"/>
     <param name="TebAlign/max_vel_x" value="$(arg max_speed)"/>
     <param name="TebAlign/odom_topic" value="$(arg odom_topic)"/>
     <param name="TebNarrow/odom_topic" value="$(arg odom_topic)"/>
+    <param name="TebTight/odom_topic" value="$(arg odom_topic)"/>
     <!-- SAFETY: mbf publishes on the public "cmd_vel" (= /cmd_vel, the robot's twist_mux input): only the gate may -->
     <remap from="cmd_vel" to="/nav/cmd_vel_raw"/>
   </node>

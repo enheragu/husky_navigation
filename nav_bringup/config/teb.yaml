@@ -94,3 +94,17 @@ TebNarrow:
   global_plan_viapoint_sep: 0.25
   weight_viapoint: 10.0
   max_global_plan_lookahead_dist: 2.0
+
+# Narrow places measured wide enough by the live layer's 5 cm near zone (route manager ~tight_controller, mission
+# fine_min_width_m 0.80 m): 6.5 cm a side at 0.80 m, so the clearance kept is 3 cm and the speed 0.15 m/s; the route
+# manager stops the robot if the measured width drops (someone steps in).
+TebTight:
+  <<: *teb
+  max_vel_x: 0.15
+  max_vel_x_backwards: 0.1
+  max_vel_theta: 0.3
+  min_obstacle_dist: 0.03
+  inflation_dist: 0.08
+  global_plan_viapoint_sep: 0.25
+  weight_viapoint: 10.0
+  max_global_plan_lookahead_dist: 2.0

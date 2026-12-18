@@ -1,5 +1,6 @@
-"""Route manager core (ROS-free; Python 3.8+): route specifications -> a route on the CURRENT map version's path graph
-(umh_map_builder.routing), progress along it, its corridor, blockage checks and corridor-restricted detours.
+"""Route manager core (ROS-free; Python 3.8+): route specifications, the route object, progress along it, its corridor,
+blockage checks and corridor-restricted detours; and GraphRouter, the planner on the path graph of the map version
+(umh_map_builder.routing), the baseline of the one on the navigation grid (grid_router.GridRouter, same interface).
 
 Map coordinates are stable only to a few metres between map versions, so every stored route is re-snapped:
 - `via` waypoints (lat/lon or map xy, e.g. clicks on the OSM frontend): leg by leg through the waypoints, each snapped
@@ -8,7 +9,13 @@ Map coordinates are stable only to a few metres between map versions, so every s
   another map version): map matching = cheapest route whose edges stay close to the line (edge factor x
   (1 + (mean distance / follow_dev_scale_m)^2), edges farther than follow_max_dev_m on average excluded);
 - `edges`: a node-connected edge id sequence of the current version is used as is.
-Not-yet-driven (inferred) edges are refused unless allowed (routing driven_only)."""
+Not-yet-driven (inferred) edges are refused unless allowed (routing driven_only).
+
+Closed zones: what the mission keeps a route out of (a blockage, a narrow place). A router makes the zone (blockage,
+narrow), says whether it is closed already (adds) and returns itself with zones closed (close). A zone is a dict with kind
+(obstacle | stuck | narrow), x, y and what its router needs: here the edge, on the grid points and the distance kept from
+them."""
+import copy
 import heapq
 import json
 import math
@@ -89,12 +96,26 @@ def arclen(x, y):
     return np.r_[0.0, np.cumsum(np.hypot(np.diff(x), np.diff(y)))]
 
 
+def project_s(P, q):
+    """Arc length of the point of the polyline P (N, >= 2) nearest to q."""
+    P = np.asarray(P, float)[:, :2]
+    A, d = P[:-1], np.diff(P, axis=0)
+    L2 = np.maximum(np.sum(d * d, 1), 1e-12)
+    t = np.clip(np.sum((np.asarray(q, float)[:2] - A) * d, 1) / L2, 0, 1)
+    X = A + t[:, None] * d
+    k = int(np.argmin(np.hypot(X[:, 0] - q[0], X[:, 1] - q[1])))
+    return float(arclen(P[:, 0], P[:, 1])[k] + t[k] * np.sqrt(L2[k]))
+
+
 # ------------------------------------------------------------------------------------------------ route object
 class Route(object):
-    """Route polyline in the map frame (poses every ~0.25 m) with per-pose corridor width and graph segments. Shaped
+    """Route polyline in the map frame (poses every ~0.25 m) with per-pose corridor width and segments: graph edges (kind
+    "edge"), stretches by kind of ground (kind "ground", on the grid) and approaches off the planner's ground. Shaped
     routes (path_shape.shape_route) also carry per pose: clear (m to non-walkable ground), gclear (m to geometric
-    obstacles), narrow (narrow-passage mode), and the doors on the route (dicts with their arc length s); anchors =
-    pose indices that shaping keeps (the waypoints between legs)."""
+    obstacles), narrow (narrow-passage mode), free (free width between obstacles), and the doors on the route (dicts with
+    their arc length s); anchors = pose indices that shaping keeps (the waypoints between legs). The mission adds
+    narrow_runs / narrow_places (path_shape.narrow_places, every one / joined: the autonomy stops before them) and
+    goes_round (the warning of a route that goes round such places)."""
 
     def __init__(self, x, y, z, yaw, width, segments, map_version="", mode="", seg_s0=None, anchors=None):
         self.x, self.y = np.asarray(x, float), np.asarray(y, float)
@@ -118,9 +139,13 @@ class Route(object):
         self.gclear = np.full(n, np.nan)
         self.side_l = np.full(n, np.nan)          # free space left / right of the pose to geometric obstacles
         self.side_r = np.full(n, np.nan)
+        self.free_l = np.full(n, np.nan)          # ... to the static map's obstacles alone (unknown ground: free)
+        self.free_r = np.full(n, np.nan)
         self.narrow = np.zeros(n, bool)
         self.narrow_core = np.zeros(n, bool)
         self.doors = []
+        self.narrow_runs, self.narrow_places = [], []
+        self.goes_round = None
         self.shape_info = None
 
     def copy(self):
@@ -128,8 +153,11 @@ class Route(object):
                   self.seg_s0, self.anchors)
         r.clear, r.gclear, r.narrow, r.narrow_core = (self.clear.copy(), self.gclear.copy(), self.narrow.copy(),
                                                       self.narrow_core.copy())
-        r.side_l, r.side_r = self.side_l.copy(), self.side_r.copy()
+        r.side_l, r.side_r, r.free_l, r.free_r = (self.side_l.copy(), self.side_r.copy(), self.free_l.copy(),
+                                                  self.free_r.copy())
         r.doors = [dict(d) for d in self.doors]
+        r.narrow_runs, r.narrow_places = [dict(q) for q in self.narrow_runs], [dict(q) for q in self.narrow_places]
+        r.goes_round = self.goes_round
         r.shape_info = self.shape_info
         return r
 
@@ -146,6 +174,11 @@ class Route(object):
         anchors = list(np.flatnonzero(mark[keep]))
         return cls(cat["x"][keep], cat["y"][keep], cat["z"][keep], cat["yaw"][keep], cat["corridor_width_m"][keep],
                    segs, map_version, mode, anchors=anchors)
+
+    @property
+    def free(self):
+        """Free width across each pose between the static map's obstacles."""
+        return self.free_l + self.free_r
 
     def narrow_at(self, s0, s1=None):
         """Narrow-passage mode anywhere in [s0, s1] (s1 = s0: at s0)."""
@@ -173,9 +206,12 @@ class Route(object):
 
     def warnings(self):
         """Plan-time warnings (route GeoJSON "warnings", mission feedback "warnings"): the doors marked too narrow by
-        mark_doors, [{"kind": "door_narrow", "name", "id", "width_m", "need_m", "s_m"}]."""
-        return [{"kind": "door_narrow", "name": d.get("name"), "id": d.get("id"), "width_m": round(float(d["width_m"]), 2),
-                 "need_m": d["need_m"], "s_m": round(float(d["s"]), 1)} for d in self.doors if d.get("too_narrow")]
+        mark_doors, {"kind": "door_narrow", "name", "id", "width_m", "need_m", "s_m"}; the narrow places the route goes
+        round, {"kind": "narrow_round", "width_m", "need_m", "length_m", "direct_m"}; those on the route, {"kind":
+        "narrow_place", "width_m", "need_m", "s_m", "s1_m" (its ends), "at"}. In words: warning_text."""
+        out = [{"kind": "door_narrow", "name": d.get("name"), "id": d.get("id"), "width_m": round(float(d["width_m"]), 2),
+                "need_m": d["need_m"], "s_m": round(float(d["s"]), 1)} for d in self.doors if d.get("too_narrow")]
+        return out + ([self.goes_round] if self.goes_round else []) + [narrow_warning(q) for q in self.narrow_places]
 
     def narrow_intervals(self):
         """[(s0, s1)] stretches in narrow-passage mode."""
@@ -201,12 +237,21 @@ class Route(object):
         return np.array([float(sg.get("length_m") or 0.0) for sg in self.segments])
 
     def driven_length(self):
+        """Metres that need no permission: driven edges, or ground driven or known."""
         return float(sum(L for L, sg in zip(self._seg_lengths(), self.segments)
-                         if sg.get("kind") == "edge" and sg.get("driven")))
+                         if sg.get("kind") != "approach" and sg.get("driven")))
 
     def inferred_length(self):
         return float(sum(L for L, sg in zip(self._seg_lengths(), self.segments)
-                         if sg.get("kind") == "edge" and not sg.get("driven")))
+                         if sg.get("kind") != "approach" and not sg.get("driven")))
+
+    def ground_lengths(self):
+        """Metres by kind of ground (driven / known / seen / doubtful) of a route planned on the grid; {} on the graph."""
+        out = {}
+        for L, sg in zip(self._seg_lengths(), self.segments):
+            if sg.get("kind") == "ground":
+                out[sg["ground"]] = round(out.get(sg["ground"], 0.0) + float(L), 1)
+        return out
 
     def segment_at(self, s):
         if len(self.seg_s0) == 0:
@@ -271,7 +316,8 @@ class Route(object):
                         "latlon0": ll(self.x[i], self.y[i]), "latlon1": ll(self.x[j], self.y[j])})
         pr = {"kind": "route", "map_version": self.map_version, "mode": self.mode, "length_m": round(self.length, 2),
               "driven_length_m": round(self.driven_length(), 2), "inferred_length_m": round(self.inferred_length(), 2),
-              "edges": self.edges(), "narrow_m": [[round(a, 1), round(b, 1)] for a, b in self.narrow_intervals()],
+              "edges": self.edges(), "ground_m": self.ground_lengths(),
+              "narrow_m": [[round(a, 1), round(b, 1)] for a, b in self.narrow_intervals()],
               "narrow_stretches": nar,
               "doors": [{"name": d.get("name"), "id": d.get("id"), "s": round(float(d["s"]), 1),
                          "glass": bool(d.get("glass")), "door": d.get("door"),
@@ -286,6 +332,32 @@ class Route(object):
                                              "coordinates": [[round(float(a), 8), round(float(b), 8)]
                                                              for a, b in zip(lon, lat)]},
              "properties": pr}]}
+
+
+def narrow_warning(q):
+    """The warning of a narrow place of the route (path_shape.narrow_places); measure_m: the width the fine near zone
+    must measure for the robot to cross it (None: it never does), fine_map_m: its width on the version's fine map."""
+    return {"kind": "narrow_place", "width_m": q["width_m"], "need_m": q["need_m"], "s_m": round(q["s"], 1),
+            "s1_m": round(q["s1"], 1), "at": q["at"], "measure_m": q.get("measure_m"), "fine_map_m": q.get("fine_map_m")}
+
+
+def warning_text(w):
+    """A plan-time warning in words (mission messages, log)."""
+    if w["kind"] == "door_narrow":
+        return "door «%s» is %.2f m wide (the robot needs %.2f m)" % (w["name"], w["width_m"], w["need_m"])
+    if w["kind"] == "narrow_round":
+        return "goes round a narrow place %.2f m wide: %.0f m instead of %.0f m" % (
+            w["width_m"], w["length_m"], w["direct_m"])
+    if w["at"] == "start":
+        return "starts inside a narrow place %.2f m wide: the robot drives out of it slowly" % w["width_m"]
+    long_ = w["s1_m"] - w["s_m"]
+    how = "cross it with the joystick"
+    if w.get("measure_m"):
+        how = "the robot measures it before entering (it needs %.2f m%s), else cross it with the joystick" % (
+            w["measure_m"], "; the fine map says %.2f m" % w["fine_map_m"] if w.get("fine_map_m") is not None else "")
+    return "narrow place %.2f m wide at %.0f m%s%s: %s" % (
+        w["width_m"], w["s_m"], " (%.0f m long)" % long_ if long_ >= 2.0 else "",
+        ", at the destination" if w["at"] == "goal" else "", how)
 
 
 def simplify(P, tol):
@@ -345,7 +417,7 @@ def parse_geojson(obj, enu):
             for q, c in enumerate(g["coordinates"]):
                 points.append((k + q * 1e-3, c))
             props.update(pr)
-    for key in ("allow_inferred", "max_speed", "map_version", "edge_ids", "final_yaw_deg"):
+    for key in ("allow_inferred", "max_speed", "map_version", "edge_ids", "final_yaw_deg", "park"):
         if key in obj and key not in props:
             props[key] = obj[key]
 
@@ -383,7 +455,8 @@ def polyline_distance(P, A, B):
 
 # ------------------------------------------------------------------------------------------------ planner
 class _Planner(R.RoutePlanner):
-    """RoutePlanner with excluded edges and per-edge extra factors (map matching)."""
+    """RoutePlanner with excluded edges and per-edge extra factors (map matching); the pieces of a cut edge
+    (GraphRouter.cut) are excluded and reported under its id."""
 
     def __init__(self, graph, params, excluded=(), extra=None):
         self._excluded = set(int(e) for e in excluded)
@@ -391,12 +464,30 @@ class _Planner(R.RoutePlanner):
         R.RoutePlanner.__init__(self, graph, params)
 
     def usable(self, e):
-        if int(e["id"]) in self._excluded or self._extra.get(int(e["id"]), 1.0) == float("inf"):
+        if int(e.get("of", e["id"])) in self._excluded or self._extra.get(int(e["id"]), 1.0) == float("inf"):
             return False
         return R.RoutePlanner.usable(self, e)
 
+    def to_path(self, *args):
+        r = R.RoutePlanner.to_path(self, *args)
+        for sg in r["segments"]:
+            if sg["edge"] is not None:
+                sg["edge"] = self.edges[sg["edge"]].get("of", sg["edge"])
+        return r
+
     def edge_factor(self, e):
         return R.RoutePlanner.edge_factor(self, e) * self._extra.get(int(e["id"]), 1.0)
+
+
+def approach_length(route):
+    """Length of the route off the planner's ground (from the robot to it; on the graph, also from the last edge to the
+    destination)."""
+    return sum(float(sg.get("length_m") or 0.0) for sg in route.segments if sg.get("kind") == "approach")
+
+
+def zone_name(z):
+    """Where a closed zone is, in words."""
+    return "edge %s" % z["edge"] if z.get("edge") is not None else "(%.1f, %.1f)" % (z["x"], z["y"])
 
 
 def route_leg(planner, a, b, names, k):
@@ -425,6 +516,8 @@ class GraphRouter(object):
         self.edges = {int(e["id"]): e for e in graph["edges"]}
         self.max_snap_m = float(R.merged(self.rp)["max_snap_m"])
         self._snap_planners = {}
+        self.excluded = frozenset()                         # edges closed whole (close)
+        self._open, self._zones = None, []
 
     @classmethod
     def from_file(cls, path, params=None, route_params=None):
@@ -434,11 +527,12 @@ class GraphRouter(object):
         rp = dict(self.rp)
         ai = self.p["allow_inferred"] if allow_inferred is None else allow_inferred
         rp["driven_only"] = not ai
-        return _Planner(self.g, rp, excluded, extra)
+        return _Planner(self.g, rp, self.excluded | set(excluded), extra)
 
-    def plan_via(self, points, excluded=(), allow_inferred=None, mode="via", names=None):
+    def plan_via(self, points, excluded=(), allow_inferred=None, mode="via", names=None, robot=True):
         """Leg by leg through the points (N, 2). names: one per point for the errors (default 'point <k>'): a
-        routing.RouteError names the offending point (its index in .point)."""
+        routing.RouteError names the offending point (its index in .point). robot: of GridRouter; here the first point is
+        like the others."""
         pl = self.planner(excluded, allow_inferred)
         P = np.asarray(points, float)[:, :2]
         if len(P) < 2:
@@ -510,22 +604,93 @@ class GraphRouter(object):
         return self.plan_follow(self.edges_polyline(edge_ids), excluded, allow_inferred, start=start,
                                 start_name=start_name)
 
+    def cut(self, cuts):
+        """This router with its graph cut at cuts = [(edge id, xy)]: no route passes there, and each side of the edge is
+        still reached from its own side (excluding the edge would take a start or a destination on it to another path).
+        Routes keep the edge ids of the version."""
+        at = {}
+        for eid, xy in cuts:
+            at.setdefault(int(eid), []).append(project_s(self.edges[int(eid)]["points"], xy))
+        nodes, edges = list(self.g["nodes"]), []
+        nid, new = max(n["id"] for n in nodes), max(self.edges)
+        for e in self.g["edges"]:
+            if int(e["id"]) not in at:
+                edges.append(e)
+                continue
+            P = np.asarray(e["points"], float)
+            b = [0.0] + sorted(at[int(e["id"])]) + [float(arclen(P[:, 0], P[:, 1])[-1])]
+            for j, (s0, s1) in enumerate(zip(b[:-1], b[1:])):
+                if s1 - s0 < 1e-3:
+                    continue
+                Q = R.cut(P, s0, s1)
+                new += 1
+                piece = dict(e, id=new, of=int(e["id"]), points=Q, length_m=float(s1 - s0))
+                for end, q, free in (("u", Q[0], j > 0), ("v", Q[-1], j < len(b) - 2)):
+                    if free:                              # a dead end of its own at the cut
+                        nid += 1
+                        piece[end] = nid
+                        nodes.append({"id": nid, "x": float(q[0]), "y": float(q[1]), "z": float(q[2]), "degree": 1,
+                                      "kind": "end"})
+                edges.append(piece)
+        r = GraphRouter(dict(self.g, nodes=nodes, edges=edges), self.p, self.rp)
+        r.version = self.version
+        r.edges.update(self.edges)                        # a sequence of the version's edges still has its geometry
+        return r
+
+    def close(self, zones):
+        """This router with the zones closed: the edge of a narrow place is cut there (cut), that of a blockage is not
+        used at all."""
+        if not zones:
+            return self
+        base, zones = self._open or self, self._zones + list(zones)
+        cuts = [(z["edge"], (z["x"], z["y"])) for z in zones if z["kind"] == "narrow"]
+        r = base.cut(cuts) if cuts else copy.copy(base)
+        r._snap_planners, r._open, r._zones = {}, base, zones
+        r.excluded = frozenset(z["edge"] for z in zones if z["kind"] != "narrow")
+        return r
+
+    def adds(self, zone):
+        """Whether closing the zone changes anything."""
+        return zone["edge"] not in self.excluded
+
+    def blockage(self, route, s, cells=None, stuck_at=None):
+        """The zone to close for a blockage of the route at arc length s (see GridRouter.blockage), or None: the edge of the
+        route segment there; on a segment without an edge (the approach from an off-graph robot, a connector's ends, the
+        goal approach) the nearest segment with one (ahead first)."""
+        segs, s0 = route.segments, route.seg_s0
+        if not segs or not len(s0):
+            return None
+        k = int(np.clip(np.searchsorted(s0, s, side="right") - 1, 0, len(segs) - 1))
+        for j in sorted(range(len(segs)), key=lambda j: (abs(j - k), j < k)):
+            if segs[j].get("edge") is not None:
+                i = route.index_at(s)
+                return {"kind": "obstacle", "x": float(route.x[i]), "y": float(route.y[i]), "edge": int(segs[j]["edge"])}
+        return None
+
+    def narrow(self, route, q):
+        """The zone to close for a narrow place of the route (path_shape.narrow_places)."""
+        return {"kind": "narrow", "x": q["x"], "y": q["y"], "edge": q["edge"]}
+
+    def way_out(self, zone, robot_xy):
+        """How the robot leaves a blockage: the leg back along the blocked edge to the node behind it and that node's
+        xy, from where the rest is planned."""
+        return self.back_to_node(zone["edge"], robot_xy, (zone["x"], zone["y"]))
+
+    def direct(self, a, b):
+        """Whether the robot may drive straight from a to b (GridRouter.direct): the graph does not know."""
+        return True
+
+    def ground(self):
+        """The grid router's ground for the route shaping (GridRouter.ground); the graph has none."""
+        return None
+
     def back_to_node(self, eid, robot_xy, block_xy):
         """The robot is on edge eid and the edge is blocked at block_xy: the leg back along the edge to the node behind
         the robot (a routing.to_path-like dict) and that node's xy."""
         e = self.edges[int(eid)]
         P = np.asarray(e["points"], float)
         s = arclen(P[:, 0], P[:, 1])
-        A, B = P[:-1, :2], P[1:, :2]
-
-        def proj(q):
-            d = B - A
-            L2 = np.maximum(np.sum(d * d, 1), 1e-12)
-            t = np.clip(np.sum((np.asarray(q, float)[:2] - A) * d, 1) / L2, 0, 1)
-            X = A + t[:, None] * d
-            k = int(np.argmin(np.hypot(X[:, 0] - q[0], X[:, 1] - q[1])))
-            return float(s[k] + t[k] * np.sqrt(L2[k]))
-        sr, sb = proj(robot_xy), proj(block_xy)
+        sr, sb = project_s(P, robot_xy), project_s(P, block_xy)
         to_u = sb >= sr
         Q = R.cut(P, sr, 0.0 if to_u else s[-1])
         node = self.g["nodes"][[n["id"] for n in self.g["nodes"]].index(e["u"] if to_u else e["v"])]
@@ -574,6 +739,7 @@ class RouteTracker(object):
         self.started = False
         self.legs = [0.0] + route.folds(self.p) + [route.length]
         self.leg = 0
+        self.s_min = 0.0                # the progress does not go back past this (seek)
 
     @property
     def leg_start(self):
@@ -601,9 +767,11 @@ class RouteTracker(object):
             self.leg += 1
             self.s = self.leg_start
 
-    def seek(self, s):
-        """Set the progress (and its leg)."""
+    def seek(self, s, keep=False):
+        """Set the progress (and its leg); keep: it does not go back from there, also when an earlier stretch of the route
+        is nearer (the end of a detour)."""
         self.s = float(s)
+        self.s_min = self.s if keep else 0.0
         self.leg = int(np.clip(np.searchsorted(self.legs, self.s, side="right") - 1, 0, len(self.legs) - 2))
 
     def update(self, xy):
@@ -614,7 +782,7 @@ class RouteTracker(object):
             lo, hi = 0.0, r.length
             self.started = True
         else:
-            lo, hi = self.s - self.p["track_back_m"], self.s + self.p["track_ahead_m"]
+            lo, hi = max(self.s - self.p["track_back_m"], self.s_min), self.s + self.p["track_ahead_m"]
         k0 = max(int(np.searchsorted(r.s, lo)) - 1, 0)
         k1 = min(int(np.searchsorted(r.s, hi)) + 1, len(self.A))
         k0, k1 = max(k0, r.index_at(self.leg_start)), min(k1, r.index_at(self.leg_end))
@@ -642,7 +810,7 @@ class RouteTracker(object):
                 if best is None or cost < best[0]:
                     best = (cost, j)
             k = best[1]
-        self.s = float(sk[k])
+        self.s = max(float(sk[k]), self.s_min)
         if self.fold_distance(q) <= self.p["fold_reach_m"]:
             self.advance()
         return self.s, float(dist[k])
@@ -700,9 +868,21 @@ def first_blocked(route, s0, grid, lethal, T_grid_map, p, robot_pose=None, s_max
     return float(s_pts[min(k, len(s_pts) - 1)]), int(hit.sum())
 
 
-def front_clearance(pose, live, p, lateral_m=0.6, ahead_m=3.0):
+def live_points(live, xy, radius):
+    """Centres of the live lethal cells within radius of xy, in the map frame ((K, 2))."""
+    grid, lethal, T = live["grid"], live["lethal"], live["T_grid_map"]
+    jj, ii = np.nonzero(lethal)
+    if not len(ii):
+        return np.zeros((0, 2))
+    P = transform_xy(np.linalg.inv(T), np.c_[grid.x0 + (ii + 0.5) * grid.res, grid.y0 + (jj + 0.5) * grid.res])
+    return P[np.hypot(P[:, 0] - xy[0], P[:, 1] - xy[1]) <= radius]
+
+
+def front_clearance(pose, live, p, lateral_m=0.6, ahead_m=3.0, static=None, margin_m=0.08):
     """Distance (m) from the robot footprint to the nearest lethal live cell in front of it (x > 0 in the robot
-    frame, |y| <= half width + lateral_m, up to ahead_m beyond the bumper); inf if none. pose: (x, y, yaw) in map."""
+    frame, |y| <= half width + lateral_m, up to ahead_m beyond the bumper); inf if none. pose: (x, y, yaw) in map.
+    static ((GridSpec, mask) in the map frame): what it explains (the wall or the hedge beside the path) counts only
+    where the robot would run into it: beyond the bumper, |y| <= half width + margin_m."""
     grid, lethal, T = live["grid"], live["lethal"], live["T_grid_map"]
     if not lethal.any():
         return float("inf")
@@ -715,6 +895,11 @@ def front_clearance(pose, live, p, lateral_m=0.6, ahead_m=3.0):
     c, s = math.cos(yaw), math.sin(yaw)
     u, v = c * X + s * Y, -s * X + c * Y
     m = (u > 0) & (u <= hl + ahead_m) & (np.abs(v) <= hw + lateral_m)
+    if static is not None:
+        k = np.nonzero(m & ((u <= hl) | (np.abs(v) > hw + margin_m)))[0]
+        if len(k):
+            P = transform_xy(np.linalg.inv(T), np.c_[X[k] + q[0], Y[k] + q[1]])       # live grid frame -> map
+            m[k[explained_by_static(P, static)]] = False
     if not m.any():
         return float("inf")
     du = np.maximum(u[m] - hl, 0.0)
@@ -822,6 +1007,34 @@ def intrusions_in_sweep(route, s0, s1, live, p, margin, intrude_m, robot_pose=No
         return None, 0
     s_cell = route.s[idx][k[bad]]
     return float(max(np.min(s_cell) - p["robot_length_m"] / 2.0, s0)), int(bad.sum())
+
+
+def blocking_cells(route, s, live, p, static=None, join_m=1.2, reach_m=1.5):
+    """Map xy (K, 2) of the live obstacle that blocks the route at arc length s: the lethal cells the footprint (grown by
+    0.2 m) meets over the next reach_m, and those joined to them by gaps narrower than join_m that are not the static
+    map's own obstacles (static: (GridSpec, mask), see explained_by_static)."""
+    from scipy import ndimage
+    from umh_map_builder.elevation import disk
+    grid, Tg = live["grid"], live["T_grid_map"]
+    P = route.poses(max(s - 0.5, 0.0), s + reach_m)
+    if len(P) == 0 or not live["lethal"].any():
+        return np.zeros((0, 2))
+    Q = np.c_[transform_xy(Tg, P[:, :2]), P[:, 2] + math.atan2(Tg[1, 0], Tg[0, 0])]
+    hit = sweep(Q, grid, p, -0.2) & live["lethal"]
+    if not hit.any():
+        return np.zeros((0, 2))
+    jj, ii = np.nonzero(live["lethal"])
+    C = transform_xy(np.linalg.inv(Tg), np.c_[grid.x0 + (ii + 0.5) * grid.res, grid.y0 + (jj + 0.5) * grid.res])
+    keep = hit[jj, ii]
+    if static is not None:
+        keep |= ~explained_by_static(C, static)
+    else:
+        keep[:] = True
+    jj, ii, C = jj[keep], ii[keep], C[keep]
+    m = np.zeros(grid.shape, bool)
+    m[jj, ii] = True
+    lab, _ = ndimage.label(ndimage.binary_dilation(m, structure=disk(join_m / 2.0 / grid.res)), np.ones((3, 3), bool))
+    return C[np.isin(lab[jj, ii], np.unique(lab[hit]))]
 
 
 def static_obstacle_mask(cls, reasons, res, tolerance_m=0.5):
@@ -1044,6 +1257,13 @@ def plan_detour(route, s_robot, robot_xy, s_block, grid, lethal, unknown, T_grid
         if max_half is not None:
             hw = np.minimum(hw, max_half)
         corr = corridor_mask(grid, xy, hw)
+    if getattr(cs, "centre", None) is not None and corr.any():
+        # on the navigation grid the robot's centre stays on its usable cells (or on the route itself), also where the
+        # corridor is wider: beyond them may be the limit of the campus
+        jj, ii = np.nonzero(corr & ~corridor_mask(grid, xy, np.full(len(xy), grid.res)))
+        C = transform_xy(np.linalg.inv(T_grid_map), np.c_[grid.x0 + (ii + 0.5) * res, grid.y0 + (jj + 0.5) * res])
+        off = ~cs.centre_at(C)
+        corr[jj[off], ii[off]] = False
     infl = int(math.ceil(p["detour_inflate_m"] / res))
     blocked = ndimage.binary_dilation(lethal, iterations=infl) if lethal.any() else np.zeros(grid.shape, bool)
     cost = np.ones(grid.shape)

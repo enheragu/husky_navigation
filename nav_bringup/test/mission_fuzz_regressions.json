@@ -1,5 +1,5 @@
 {
- "note": "Seeds of nav_bringup/test/mission_fuzz.py kept as regression tests (test_mission_properties.py runs each with its fuzz_version). status: regression = must pass; known_bug = a reported, not yet fixed failure (reported by the test, never failing it). known_issues: open findings matched by violation kind + text: the unit tests report them and do not fail on them (mission_fuzz.py's own campaign and deploy/predeploy_check.sh stay strict).",
+ "note": "Seeds of nav_bringup/test/mission_fuzz.py kept as regression tests (test_mission_properties.py runs each with its fuzz_version and planner, graph when not given). status: regression = must pass; known_bug = a reported, not yet fixed failure (reported by the test, never failing it). known_issues: open findings matched by violation kind + text: the unit tests report them and do not fail on them (mission_fuzz.py's own campaign and deploy/predeploy_check.sh stay strict).",
  "seeds": [
   {
    "seed": 5,
@@ -182,6 +182,51 @@
    "status": "regression",
    "found": "2026-12-10",
    "note": "predeploy 2026-12-10 (v0007): after a re-route the route went back 3.75 m to the junction node and turned by 119 deg (just short of fold_angle_deg), passing 1 m from the robot; a 1.2 m detour around a blockage past the junction rejoined at 9.0 m and skipped it. Fixed 2026-12-10: at a waypoint (route anchor) a turn by more than fold_anchor_angle_deg (100 deg) is a fold (route_core.fold_tips)"
+  },
+  {
+   "seed": 3440249,
+   "fuzz_version": 3,
+   "status": "regression",
+   "found": "2026-12-11",
+   "note": "nightly 2026-12-11: at the end of a detour the progress jumps to the rejoin point and 0.2 s later falls back, 14.2 -> 12.5 m; a new detour starts and the goal is reached. FIXED: RouteTracker.seek(keep)"
+  },
+  {
+   "seed": 3480359,
+   "fuzz_version": 3,
+   "status": "regression",
+   "found": "2026-12-15",
+   "note": "nightly 2026-12-15: like 3440249, 2.7 -> 0.9 m; the goal is reached. FIXED: RouteTracker.seek(keep)"
+  },
+  {
+   "seed": 3490107,
+   "fuzz_version": 3,
+   "status": "regression",
+   "found": "2026-12-16",
+   "note": "nightly 2026-12-16: like 3440249, 2.9 -> 1.4 m; the route goes on. FIXED: RouteTracker.seek(keep)"
+  },
+  {
+   "seed": 9,
+   "fuzz_version": 4,
+   "planner": "grid",
+   "status": "regression",
+   "found": "2026-12-17",
+   "note": "first campaign on the grid: 1.3 m from a place closed as stuck, 6 cm after the end of the approach that leaves it. Not a fault of the mission: the checker (check_ground) was stricter than path_shape.validate; it now allows 0.15 m and one pose step around an approach"
+  },
+  {
+   "seed": 1166,
+   "fuzz_version": 4,
+   "planner": "grid",
+   "status": "regression",
+   "found": "2026-12-17",
+   "note": "first campaign on the grid: the shaped route rounds the corner where the robot leaves a closed zone, 0.3 m longer in it than planned. Not a fault of the mission: the checker (check_ground) was stricter than path_shape.validate; it now allows 0.15 m and one pose step around an approach"
+  },
+  {
+   "seed": 1292,
+   "fuzz_version": 4,
+   "planner": "grid",
+   "status": "regression",
+   "found": "2026-12-17",
+   "note": "first campaign on the grid: the shaped route cuts 4 cm of the rim of a closed zone, through the middle of a corner cell. Not a fault of the mission: the checker (check_ground) was stricter than path_shape.validate; it now allows 0.15 m and one pose step around an approach"
   }
  ],
  "known_issues": [

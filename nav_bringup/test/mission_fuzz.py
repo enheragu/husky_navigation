@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """Randomized property tests of the ROS-free route manager core (mission.py + route_core.py + cmd_gate.py), Python 3.8+.
 
-One seed = one synthetic campus graph (4 x 3 blocks of ~30 m, random widths, inferred edges, a dead-end spur; from
-generator v3 the paths are paved bands of their width between walls: a static c-space for the route shaping and the
-narrow-passage mode, walls in the live layer and for the robot), one
-random route request (via points / drawn line / edge sequence, multi-stop, inferred allowed or not, optional final
-heading) and a random event stream played against the REAL Mission and CmdGate through a copy of route_manager_node's
-glue (obs dict, command execution, STOP / pause / resume / cancel), with stand-ins for what the ROS graph provides:
-a kinematic skid-steer robot, a path-following controller (move_base_flex + TEB: pure pursuit, stops in front of truth
-obstacles, fails after a patience, random failures), a live layer (24 m window in a rotated "odom" frame rasterised from
-the truth obstacles), twist_mux (joystick > autonomy, e_stop lock) and an operator (dead-man L2 on axis 2, takeovers,
-GUI STOP / pause / resume / cancel / new goal).
+One seed = one synthetic campus graph (4 x 3 blocks of ~30 m, random widths, inferred edges, a dead-end spur) and the
+navigation grid of its paths, planned on the grid or on the graph (--planner; the same seed has the same world, start
+and request with both; from generator v3 the paths are paved bands of their width between walls: a static c-space for
+the route shaping and the narrow-passage mode, walls in the live layer and for the robot; from v4 the narrow places
+the autonomy keeps out of, min_free_width_m, which the operator crosses with the joystick)), one random route request
+(via points / drawn line / edge sequence, multi-stop, inferred allowed or not, optional final heading) and a random
+event stream played against the REAL Mission and CmdGate through a copy of route_manager_node's glue (obs dict,
+command execution, STOP / pause / resume / cancel), with stand-ins for what the ROS graph provides: a kinematic
+skid-steer robot, a path-following controller (move_base_flex + TEB: pure pursuit, stops in front of truth obstacles,
+fails after a patience, random failures), a live layer (24 m window in a rotated "odom" frame rasterised from the
+truth obstacles), twist_mux (joystick > autonomy, e_stop lock) and an operator (dead-man L2 on axis 2, takeovers, GUI
+STOP / pause / resume / cancel / new goal).
 
 Events: people / boxes / walls across the corridor appearing ahead of the robot and vanishing (or staying), crossing
 people, dead-man release / press, controller silent, takeovers (the operator drives the robot, maybe off the route),
@@ -30,14 +32,16 @@ Invariants checked at every step (violation kinds):
   motion          gate output zero while the dead-man is released / STOP latched / localization not OK|DEGRADED or
                   stale / joystick in use / e_stop; controller idle whenever the mission is not ACTIVE; autonomy speed
                   <= max_speed, <= degraded_speed while DEGRADED
-  reroutes        re-route counter and excluded edges <= max_reroutes
+  reroutes        re-route counter and closed zones <= max_reroutes
+  ground          (grid) every route stays on cells its request may use and off the closed zones, but for the approach of a
+                  robot that stands off them; every detour on cells the robot may use at all
   progress        progress never goes back more than rejoin_back_m (+ tolerance) between ticks unless a new route was
                   issued (re-route / rejoin connector) or the operator drove the robot
   waypoint        a fold of the route (a waypoint it turns back at) is passed only after the robot was within
                   goal_stuck_tol_m (+ 0.5 m) of it, unless the operator drove the robot
   stuck           "no progress" is reported only when the progress on the current route really grew less than
                   stuck_min_progress_m (+ 1 m) in the last stuck_s
-  reroute         no re-route of an edge already excluded in the same mission (a wasted re-route); no "no
+  reroute         (graph) no re-route of an edge already closed in the same mission (a wasted re-route); no "no
                   alternative" because the blocked point lies on a route segment without a graph edge (approach /
                   connector); no re-route longer than max(reroute_max_factor x the remaining length, the remaining +
                   reroute_max_extra_m) unless the operator accepted it (the operator stand-in accepts a waiting long
@@ -73,15 +77,17 @@ import numpy as np  # noqa: E402
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import sim_scan  # noqa: E402,F401  (sys.path for the repo's packages)
+import grid_world  # noqa: E402
 if os.environ.get("NAV_BRINGUP_SRC"):            # test another copy of the core (e.g. a scratch revert of a fix)
     sys.path.insert(0, os.environ["NAV_BRINGUP_SRC"])
 
 from nav_bringup import cmd_gate as CG  # noqa: E402
 from nav_bringup import mission as M  # noqa: E402
+from nav_bringup import path_shape as PS  # noqa: E402
 from nav_bringup import route_core as RC  # noqa: E402
 from umh_map_builder.elevation import GridSpec  # noqa: E402
 
-FUZZ_VERSION = 3            # bump when the generator changes: regression seeds are tied to a version (2 kept)
+FUZZ_VERSION = 4            # bump when the generator changes: regression seeds are tied to a version (2, 3 kept)
 DT = 0.1                    # simulation step (gate, controller, robot); the mission ticks every 2nd step (5 Hz)
 GEOREF = {"lat0_deg": 38.2765, "lon0_deg": -0.6880, "alt0_m": 100.0}
 HL, HW = 0.495, 0.335       # robot half length / width
@@ -356,8 +362,8 @@ class Scene(object):
 # ------------------------------------------------------------------------------------------------ the run
 class Run(object):
     def __init__(self, seed, verbose=False, horizon=None, mission_params=None, fault=None, stop_on_violation=False,
-                 version=FUZZ_VERSION):
-        self.seed = seed
+                 version=FUZZ_VERSION, planner="grid"):
+        self.seed, self.planner = seed, planner
         self.version = int(version)
         self.t = 0.0
         self.rerouted_edges = set()
@@ -366,16 +372,18 @@ class Run(object):
         self.op_rng = np.random.RandomState(seed + 104729)     # the operator's answers (no shift of the seed's events)
         self.lr_wait = None         # the operator accepts the waiting long re-route at this time (inf: never)
         self.accept_t = -1e9        # ... and accepted it at this time
+        self.cross = None           # crossing a narrow place: (place, from this time, until this time)
         self.verbose = verbose
         self.trace = []
         self.violations = []
         mp, rp, routing, gp = load_config()
         if rng.random() < 0.3:
             mp = dict(mp, blocked_no_alternative="fail")
-        mp = dict(mp)
+        mp = dict(mp) if self.version >= 4 else dict(mp, min_free_width_m=0.0)
         mp.update(mission_params or {})
         self.graph = campus_graph(rng)
-        self.router = RC.GraphRouter(self.graph, rp, routing)
+        self.gen_router = RC.GraphRouter(self.graph, rp, routing)      # makes the requests, whatever plans them
+        self.router = self.gen_router if planner == "graph" else self.grid_router(rp, routing)
         self.mission = M.Mission(self.router, mp, rp, log=self._log)
         self.p = self.mission.p
         gp = dict(gp, deadman_axis=2, deadman_axis_threshold=-0.5)
@@ -417,35 +425,52 @@ class Run(object):
         self.pending = []           # scheduled operator actions (t, fn, label)
         self.calm = False
 
+    def bands(self, edges, half=None):
+        """(GridSpec, mask): the paths of the edges as paved bands of their p10 width, or of this half width."""
+        P = np.vstack([e["points"][:, :2] for e in self.graph["edges"]])
+        g = GridSpec.covering(P.min(0) - 6.0, P.max(0) + 6.0, 0.2)
+        walk = np.zeros(g.shape, bool)
+        for e in edges:
+            Q = e["points"][:, :2]
+            walk |= RC.corridor_mask(g, Q, np.full(len(Q), half or max(float(e["width_p10_m"]) / 2.0, 0.45)))
+        return g, walk
+
+    def grid_router(self, rp, routing):
+        """The navigation grid of the same paths: driven along the middle of the driven edges, known beside it, seen on
+        the others."""
+        drv = [e for e in self.graph["edges"] if e["driven"]]
+        g, free = self.bands(self.graph["edges"])
+        r = grid_world.router(free, g.x0, g.y0, g.res, rp, routing, GEOREF, "vFUZZ", seen=free & ~self.bands(drv)[1],
+                              driven=self.bands(drv, 0.2)[1])
+        r._graph = self.gen_router                                 # requests by edge ids
+        return r
+
     def static_world(self):
         """Generator v3: the paths are paved bands of their p10 width (narrow edges 0.9-1.4 m) between walls; a static
         configuration space of it for the route shaping / narrow-passage mode (Mission.set_cspace) and the static
         obstacle masks (near cap, narrow checks); the walls are also in the live layer and stop the robot."""
         from scipy import ndimage
-        P = np.vstack([e["points"][:, :2] for e in self.graph["edges"]])
-        g = GridSpec.covering(P.min(0) - 6.0, P.max(0) + 6.0, 0.2)
-        walk = np.zeros(g.shape, bool)
-        for e in self.graph["edges"]:
-            Q = e["points"][:, :2]
-            walk |= RC.corridor_mask(g, Q, np.full(len(Q), max(float(e["width_p10_m"]) / 2.0, 0.45)))
+        g, walk = self.bands(self.graph["edges"])
         wall = ~walk
-        if hasattr(self.mission, "set_cspace"):
-            try:
-                from nav_bringup import path_shape as PS
-                self.mission.set_cspace(PS.CSpace(g, walk, wall), [], [])
-            except ImportError:
-                pass
+        if self.planner == "graph":
+            cs = PS.CSpace(g, walk, wall)
+        else:
+            from nav_bringup import grid_router as GR
+            body, trav, centre = GR.traversable_masks(self.router)
+            cs = PS.CSpace(g, body, wall, traversable=trav)
+            cs.centre = centre
+        self.mission.set_cspace(cs, [])
         self.mission.set_static_obstacles(g, ndimage.binary_dilation(wall, iterations=2), wall)
         return (g, wall)
 
     # -------------------------------------------------------------- helpers
     def _log(self, s):
         self.trace.append((round(self.t, 1), s))
-        if "re-routed without edge" in s:
-            e = s.split("re-routed without edge", 1)[1].split()[0]
+        if "re-routed round the blockage at edge" in s:
+            e = s.split("round the blockage at edge", 1)[1].split()[0]
             if e in self.rerouted_edges:
-                self.violate("reroute", "re-routed without edge %s again (a wasted re-route: the route already "
-                             "excluded it; robot stuck on its back leg?)" % e)
+                self.violate("reroute", "re-routed without edge %s again (a wasted re-route: it was closed already; robot "
+                             "stuck on its back leg?)" % e)
             self.rerouted_edges.add(e)
 
     def note(self, s):
@@ -485,7 +510,7 @@ class Run(object):
         else:
             a, b = self.random_point_on_graph(True), self.random_point_on_graph(True)
             try:
-                rt = self.router.plan_via([a, b], allow_inferred=True)
+                rt = self.gen_router.plan_via([a, b], allow_inferred=True)
             except ValueError:
                 return dict(spec, mode="via", points=np.array([b]))
             if mode == "follow":
@@ -515,7 +540,7 @@ class Run(object):
 
     def start_goal(self):
         self.paused_prog, self.prev_prog, self.prev_route = None, None, None      # a new mission: new progress
-        self.rerouted_edges = set()             # ... and no edge excluded yet (fuzz v3 seed 299: a false "again")
+        self.rerouted_edges = set()             # ... and no edge closed yet (fuzz v3 seed 299: a false "again")
         self.prev_reroutes, self.prev_remaining = 0, None
         spec = self.make_spec()
         self.spec = spec
@@ -649,6 +674,34 @@ class Run(object):
             self.lr_wait = math.inf
             self.note("operator accepts the long re-route")
 
+    def operator_narrow_place(self):
+        """The robot waits before a narrow place: the operator, who sees it, takes it across along the route at 0.5 m/s
+        with the joystick (after 1-20 s with p 0.7, always in the calm phase; a person or a box in the way: waits, at
+        most 90 s), then presses the dead-man again."""
+        m, t = self.mission, self.t
+        if self.cross is None or self.cross[0] not in (m.route.narrow_places if m.route is not None else ()):
+            self.cross = None
+            if m.state == M.BLOCKED and m.no_alt == "narrow_place":
+                dt = self.op_rng.uniform(1.0, 20.0) if self.op_rng.random_sample() < 0.7 else math.inf
+                self.cross = (m.narrow_wait, t + dt, t + dt + 90.0)
+            return
+        q, t0, t1 = self.cross
+        if self.calm and math.isinf(t0) and t1 > 0:
+            self.cross = (q, t, t + 90.0)
+        elif t0 <= t and m.state in (M.BLOCKED, M.OVERRIDE, M.PAUSED) and not self.gate.stop["latched"]:
+            r, s = m.route, m.tracker.s
+            done = s >= min(q["s1"] + 0.3, r.length - 0.2)
+            if done or t > t1:
+                self.note("the operator %s the narrow place" % ("is past" if done else "gives up at"))
+                self.cross, self.joy, self.deadman = None if done else (q, math.inf, 0.0), None, False
+                self.pending.append((t + 1.0, self.press_deadman, "fresh dead-man press"))
+                return
+            self.joy = (t + 0.5, 0.0, 0.0)
+            x, y = float(np.interp(s + 0.1, r.s, r.x)), float(np.interp(s + 0.1, r.s, r.y))
+            P = footprint_points(x, y, r.yaw[r.index_at(s)], 0.0)
+            if not any(o.alive(t) and (o.dist(P, t) <= 0).any() for o in self.scene.obs):
+                self.robot.x, self.robot.y, self.robot.yaw = x, y, float(r.yaw[r.index_at(s)])
+
     def place_obstacle(self, kind):
         m, r, t = self.mission, self.rng, self.t
         if m.route is None or m.tracker is None:
@@ -737,9 +790,10 @@ class Run(object):
             self.violate("reason", "BLOCKED without reroute_in_s or no_alternative: %s" % m.message)
         if st in (M.FAILED, M.REFUSED) and not m.code:
             self.violate("reason", "%s without code: %s" % (st, m.message))
-        if (st == M.FAILED or (st == M.BLOCKED and m.no_alt)) and "(edge None" in (m.message or ""):
+        if (st == M.FAILED or (st == M.BLOCKED and m.no_alt)) and "(nothing to close" in (m.message or ""):
             self.violate("reroute", "gave up without a re-route: the blocked point is on a route segment without a "
                          "graph edge (%s)" % m.message)
+        self.check_ground()
         # waiting for localization while everything is fine
         fine = self.loc_status() == "OK" and t - self.joy_t > 0.6 and not self.gate.stop["latched"] and \
             self.gate.limit(t)[1] not in CG.HOLD_REASONS
@@ -755,8 +809,8 @@ class Run(object):
         if st not in M.ACTIVE and self.ctrl.state == "active":
             self.violate("motion", "controller still driving a path in %s" % st)
         # re-routes
-        if m.reroutes > p["max_reroutes"] or len(m.excluded) > p["max_reroutes"]:
-            self.violate("reroutes", "%d re-routes, excluded %s" % (m.reroutes, sorted(m.excluded)))
+        if m.reroutes > p["max_reroutes"] or len(m.closed) > p["max_reroutes"]:
+            self.violate("reroutes", "%d re-routes, closed %s" % (m.reroutes, [RC.zone_name(z) for z in m.closed]))
         # progress
         prog = fb["progress_m"]
         operator = t - self.joy_t <= 1.0
@@ -835,6 +889,32 @@ class Run(object):
         else:
             self.stall = None
 
+    def check_ground(self):
+        """On the grid, where the routes and the detours of the mission go."""
+        m = self.mission
+        if self.planner == "graph" or m.route is None:
+            return
+        if m.route is not self.ground_route:
+            self.ground_route = r = m.route
+            lim = self.router.limit(m.spec.get("allow_inferred"))
+            # (a pose within one step of an approach may still be on the cell where the approach ends)
+            on = np.array([all((r.segment_at(s + d) or {}).get("kind") != "approach" for d in (-0.25, 0.25)) for s in r.s])
+            # (path_shape.validate lets a route cut 0.1 m of a cell's corner)
+            c = PS.Ground(*m._ground().ground()).at(np.c_[r.x, r.y], 0.15)
+            # (a connector's route ahead was planned before the last zones were closed)
+            bad = np.flatnonzero(on & (c < lim))
+            if len(bad):
+                k = bad[0]
+                self.violate("ground", "route pose (%.2f, %.2f) at %.1f m on confidence %d (needs %d), %d poses" % (
+                    r.x[k], r.y[k], r.s[k], c[k], lim, len(bad)))
+        # (without the static c-space, generator 2, the detours know only the corridor's width)
+        if m.cs is not None and m.detour_path is not None and m.detour_path is not self.ground_detour:
+            self.ground_detour = D = m.detour_path
+            c = PS.Ground(*self.router.ground()).at(D, 0.15)
+            d = np.hypot(D[:, None, 0] - m.route.x, D[:, None, 1] - m.route.y).min(1)
+            if ((c < self.router.use_min) & (d > 0.45) & (np.hypot(*(D - D[0]).T) > 1.2)).any():
+                self.violate("ground", "detour off the usable ground")
+
     def check_folds(self, prog, operator):
         """Waypoints (route anchors) where the route turns back by > 120 deg: not skipped."""
         r = self.mission.route
@@ -900,6 +980,7 @@ class Run(object):
         self.wait_fine_t0 = None
         self.prev_prog = self.prev_state = self.prev_route = None
         self.fold_route, self.fold_min, self.prog_hist = None, {}, []
+        self.ground_route = self.ground_detour = None
         self.paused_prog, self.drove_since_pause = None, False
         self.wait_xy = None
         self.stall = None
@@ -958,6 +1039,7 @@ class Run(object):
                 self.gate.on_heartbeat(t, active, self.speed if active else 0.0)
                 self.check(cmds)
                 self.operator_long_reroute()
+                self.operator_narrow_place()
             # controller -> gate -> twist_mux -> robot
             c = self.ctrl.command(self.robot, self.scene, t)
             if c is not None:
@@ -1012,8 +1094,9 @@ class Run(object):
 
     def summary(self):
         m = self.mission
-        return {"seed": self.seed, "version": self.version, "result": m.state, "code": m.code, "message": m.message,
-                "t_end": round(self.t, 1), "horizon": round(self.horizon, 1), "reroutes": m.reroutes,
+        return {"seed": self.seed, "version": self.version, "planner": self.planner, "result": m.state, "code": m.code,
+                "message": m.message, "t_end": round(self.t, 1), "horizon": round(self.horizon, 1),
+                "reroutes": m.reroutes,
                 "travelled_m": round(m.travelled, 1), "max_stall_s": round(self.max_stall, 1),
                 "contacts": self.robot.contacts, "violations": self.violations,
                 "transitions": sum(1 for _, s in self.trace if s.startswith("mission:"))}
@@ -1063,7 +1146,9 @@ def main(argv=None):
     ap.add_argument("--seeds", default="0:200", help="a:b,c,... (default 0:200)")
     ap.add_argument("--seed", type=int, help="one seed (with -v: its event / transition trace)")
     ap.add_argument("--jobs", type=int, default=1)
-    ap.add_argument("--version", type=int, default=FUZZ_VERSION, help="generator version (2: no static walls)")
+    ap.add_argument("--planner", default="grid", choices=("grid", "graph"))
+    ap.add_argument("--version", type=int, default=FUZZ_VERSION, help="generator version (2: no static "
+                    "walls, 3: no narrow places)")
     ap.add_argument("--known", help="regression JSON: violations of its open known_issues are reported as known and do "
                     "not count as failing (exit code 0 if only known ones)")
     ap.add_argument("--out", help="JSON report")
@@ -1080,7 +1165,7 @@ def main(argv=None):
             mp[k] = json.loads(v)
         except ValueError:
             mp[k] = v
-    res = campaign(seeds, a.jobs, verbose=a.verbose, version=a.version, mission_params=mp or None)
+    res = campaign(seeds, a.jobs, verbose=a.verbose, version=a.version, mission_params=mp or None, planner=a.planner)
     known = []
     if a.known:
         with open(a.known) as f:
@@ -1095,7 +1180,7 @@ def main(argv=None):
                 print("%7.1f  %s" % (t, s))
     out = {"seeds": len(res), "failing": [r["seed"] for r in bad], "wall_s": round(time.time() - t0, 1),
            "known_only": [r["seed"] for r in res if r["violations"] and r not in bad],
-           "fuzz_version": a.version,
+           "fuzz_version": a.version, "planner": a.planner,
            "results": {k: sum(r["result"] == k for r in res) for k in sorted(set(r["result"] for r in res))},
            "violations": [v for r in bad for v in r["violations"]],
            "max_stall_s": max((r["max_stall_s"] for r in res), default=0.0), "runs": res}
@@ -1108,7 +1193,8 @@ def main(argv=None):
         len(res), out["wall_s"], len(bad), out["failing"][:30], len(out["known_only"]), out["results"],
         out["max_stall_s"]))
     if bad:
-        print("repro: python %s --seed <N> --version %d -v" % (os.path.relpath(__file__), a.version))
+        print("repro: python %s --seed <N> --version %d --planner %s -v" % (os.path.relpath(__file__), a.version,
+                                                                           a.planner))
     if a.out:
         with open(a.out, "w") as f:
             json.dump(out, f, indent=1, default=str)

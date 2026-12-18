@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """DEV tool: the closed-loop simulation scenarios (tools/nav_sim.py via tools/sim_run.sh) and their summary.
 
-  sim_scenarios.py <out dir> [--set base|lab|doors|shape] [--only S1,S3] [--summary-only] [--ros-port 11451]
+  sim_scenarios.py <out dir> [--set base|lab|doors|shape] [--only S1,S3] [--planner grid|graph] [--summary-only]
+                   [--ros-port 11451]
 
 Sets: base (map v0002: S1-S8, following / detour / re-route / localization / joystick / people / inferred / narrow),
 lab (map v0004: the real lab corridor between the relevo and the parking spot, narrow-passage mode, with seeded random
 boxes and people), doors (map v0004: simulated doors across the lab corridor + door annotations in a scratch file:
-automatic / glass / manual / never opening), shape (map v0004: the same routes with and without route shaping).
+automatic / glass / manual / never opening), shape (map v0004: the same routes with and without route shaping). These
+versions have no navigation grid: the stack plans them on the path graph whatever --planner says.
 Writes <out>/<name>/scenario.json, runs each scenario (one ROS master at a time) and collects
 <out>/<name>/sim_summary.json into <out>/summary.json + a markdown table on stdout."""
 import argparse
@@ -165,6 +167,7 @@ def main():
     ap.add_argument("--summary-only", action="store_true")
     ap.add_argument("--set", default="base", choices=sorted(SETS))
     ap.add_argument("--ros-port", type=int, default=11451)
+    ap.add_argument("--planner", default="", choices=("", "grid", "graph"), help="default: the stack's (route_manager.yaml)")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     only = set(a.only.split(",")) if a.only else None
@@ -180,7 +183,7 @@ def main():
         if a.summary_only:
             continue
         print("running %s ..." % sc["name"], flush=True)
-        env = dict(os.environ, ROS_PORT=str(a.ros_port), MAP_VERSION=sc.get("map_version", "v0002"))
+        env = dict(os.environ, ROS_PORT=str(a.ros_port), MAP_VERSION=sc.get("map_version", "v0002"), PLANNER=a.planner)
         nav_args = sc.get("nav_args", "")
         if sc.get("annotations"):
             # a scratch annotations file with the scenario's doors (never the map's own annotations)
